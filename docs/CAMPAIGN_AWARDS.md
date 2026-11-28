@@ -61,8 +61,9 @@ outstanding-delivery projection before admitting new deliveries. This includes p
 in-progress and completed receipts awaiting acknowledgment. A failed, stale or oversized
 projection keeps marked-item interactions held during bootstrap. Once installed, the Paper
 listener holds staged items and the identities of outstanding deliveries through ordinary
-inventory actions, hand swaps, transfer, use, pickup and dropping. Unrelated ordinary
-items remain usable. A delivery write still requires the exact recipient connection and
+inventory actions, hand swaps, transfer, use, pickup and dropping. It blocks recipe-book
+autofill that might move a held ingredient and excludes held items from ammunition selection.
+Unrelated ordinary items remain usable. A delivery write still requires the exact recipient connection and
 slot evidence. The runtime can refresh this projection after a durable disposition to
 release its pin.
 

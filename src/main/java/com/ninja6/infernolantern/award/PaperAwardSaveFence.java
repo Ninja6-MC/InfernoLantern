@@ -1,5 +1,7 @@
 package com.ninja6.infernolantern.award;
 
+import com.destroystokyo.paper.event.player.PlayerReadyArrowEvent;
+import com.destroystokyo.paper.event.player.PlayerRecipeBookClickEvent;
 import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
@@ -14,8 +16,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.Server;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -37,8 +41,13 @@ import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+import org.bukkit.inventory.CookingRecipe;
+import org.bukkit.inventory.CraftingInventory;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.RecipeChoice;
+import org.bukkit.inventory.ShapedRecipe;
+import org.bukkit.inventory.ShapelessRecipe;
 
 /** Owner-side movement protection for unresolved campaign deliveries. It supplies no save witness. */
 public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence, Listener, AutoCloseable {
@@ -121,6 +130,17 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
                 || deliveries.values().stream().anyMatch(armed -> new Slot(armed).equals(selected))) return false;
         deliveries.put(delivery.tower(), delivery);
         return true;
+    }
+
+    @Override
+    public boolean protectStage(Player player, CampaignDelivery delivery, BooleanSupplier stage) {
+        owner();
+        boolean alreadyArmed = deliveries.containsKey(delivery.tower());
+        if (!protect(player, delivery)) return false;
+        if (stage.getAsBoolean()) return true;
+        // Only this synchronous attempt's fresh pin can be released on a proved no-write.
+        if (!alreadyArmed) deliveries.remove(delivery.tower(), delivery);
+        return false;
     }
 
     private static boolean exactStage(ItemStack item, CampaignDelivery delivery) {
@@ -207,6 +227,41 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void consume(PlayerItemConsumeEvent event) {
         if (held(event.getItem())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void readyArrow(PlayerReadyArrowEvent event) {
+        if (held(event.getArrow())) event.setCancelled(true);
+    }
+
+    // Paper invokes this cancellable hook before moving ingredients out of inventory.
+    @SuppressWarnings("deprecation")
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void recipeBook(PlayerRecipeBookClickEvent event) {
+        var player = event.getPlayer();
+        var menu = player.getOpenInventory().getTopInventory();
+        if (menu instanceof CraftingInventory crafting && containsHeld(crafting.getMatrix())) {
+            event.setCancelled(true);
+            return;
+        }
+        var heldItems = Arrays.stream(player.getInventory().getStorageContents()).filter(this::held).toList();
+        if (!heldItems.isEmpty() && mayUseHeldIngredient(event.getRecipe(), heldItems)) event.setCancelled(true);
+    }
+
+    private boolean mayUseHeldIngredient(NamespacedKey recipe, List<ItemStack> heldItems) {
+        try {
+            var choices = switch (server.getRecipe(recipe)) {
+                case ShapedRecipe shaped -> shaped.getChoiceMap().values();
+                case ShapelessRecipe shapeless -> shapeless.getChoiceList();
+                case CookingRecipe<?> cooking -> List.of(cooking.getInputChoice());
+                case null, default -> List.<RecipeChoice>of();
+            };
+            return choices.isEmpty() || choices.stream()
+                    .anyMatch(choice -> choice != null && heldItems.stream().anyMatch(choice::test));
+        } catch (RuntimeException unavailable) {
+            // A recipe the API cannot describe does not establish that held stacks are safe.
+            return true;
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGH)

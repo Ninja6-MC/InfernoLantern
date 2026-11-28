@@ -175,6 +175,32 @@ class PaperAwardInventoryTest {
         }
     }
 
+    @Test void retryAfterKnownNoWriteDoesNotRequireRebootstrap() throws Exception {
+        var repository=SqliteRepository.open(directory.resolve("fence.db"),16).get(10,TimeUnit.SECONDS);
+        var callbacks=new LinkedBlockingQueue<Runnable>();
+        try (var fence=new PaperAwardSaveFence(server,sessions,repository,callbacks::add)) {
+            var adapter=new PaperAwardInventory(server,sessions,identity,id->new PaperAwardInventory.Appearance(
+                    new Stack(),new GroundPolicy(true,true)),(p,id)->true,fence);
+            var refresh=fence.refresh();
+            var callback=callbacks.poll(10,TimeUnit.SECONDS);
+            assertNotNull(callback);
+            callback.run();
+            assertTrue(refresh.get(10,TimeUnit.SECONDS));
+
+            var first=adapter.prepare(progress,UUID.randomUUID());
+            assertEquals(CampaignAwards.Stage.NO_WRITE,first.stage(()->false));
+            assertNull(slot);
+            assertEquals(0,writes);
+            var retry=adapter.prepare(progress,UUID.randomUUID());
+            assertEquals(CampaignAwards.Stage.VERIFIED,retry.stage(()->true));
+            assertEquals(CampaignAwards.Stage.NO_WRITE,retry.stage(()->false));
+            assertTrue(swapBlocked(fence));
+            assertTrue(retry.activate(()->true));
+        } finally {
+            repository.closeAsync().get(10,TimeUnit.SECONDS);
+        }
+    }
+
     private boolean swapBlocked(PaperAwardSaveFence fence) {
         var swap=new PlayerSwapHandItemsEvent(player,null,slot);
         fence.swap(swap);
