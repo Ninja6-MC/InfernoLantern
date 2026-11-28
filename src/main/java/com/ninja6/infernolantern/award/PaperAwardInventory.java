@@ -34,6 +34,11 @@ public final class PaperAwardInventory implements CampaignAwards.Inventory {
      */
     @FunctionalInterface public interface SaveFence {
         boolean protect(Player player,CampaignDelivery delivery);
+
+        /** Run the guarded stage on the owner. The callback returns false only before attempting a write. */
+        default boolean protectStage(Player player,CampaignDelivery delivery,BooleanSupplier stage) {
+            return protect(player,delivery)&&stage.getAsBoolean();
+        }
     }
 
     private final Server server;
@@ -102,10 +107,12 @@ public final class PaperAwardInventory implements CampaignAwards.Inventory {
                     &&session.id().equals(sessions.currentSession(player));
         }
         @Override public CampaignAwards.Stage stage(BooleanSupplier admission){
-            if(!current()||!saveFence.protect(player,proof)||!current()
-                    ||!empty(player.getInventory().getItem(proof.slot()))||!admission.getAsBoolean())
-                return CampaignAwards.Stage.NO_WRITE;
-            player.getInventory().setItem(proof.slot(),staged.clone());
+            if(!current()||!saveFence.protectStage(player,proof,()->{
+                if(!current()||!empty(player.getInventory().getItem(proof.slot()))||!admission.getAsBoolean())
+                    return false;
+                player.getInventory().setItem(proof.slot(),staged.clone());
+                return true;
+            }))return CampaignAwards.Stage.NO_WRITE;
             return exact(proof.staged())?CampaignAwards.Stage.VERIFIED:CampaignAwards.Stage.UNCERTAIN;
         }
         @Override public boolean verify(){return current()&&exact(proof.staged());}
