@@ -4,7 +4,8 @@ The catalog runtime owns configuration and one SQLite store. It supports
 validation, durable publication, and administrator reload for bundled models.
 A direct Java-only server can opt in to bundled Java pack delivery with an
 optional local texture override in stacked mode.
-Gameplay remains unavailable while its owner bindings are pending.
+The default catalog-only mode keeps gameplay unavailable. An explicit compact
+mode enables one native Java custody flow.
 
 ## Startup and reload
 
@@ -89,7 +90,7 @@ SQLite application identity, schema and migration history. Startup holds any
 WAL, shared-memory or rollback journal sidecars before opening the database.
 A sidecar-free store is inspected through the private driver in immutable,
 read-only mode under its owner lock. Integrity is checked before completing
-an interrupted publication link. Pending journal phases, terminal records,
+an interrupted publication link. In catalog-only mode, pending journal phases, terminal records,
 other gameplay state and unmanaged variants hold publication and reload. A
 terminal receipt alone does not establish that the physical saves match.
 
@@ -121,14 +122,51 @@ Shutdown immediately stops new reload admission and revokes queued publication.
 The database worker drains admitted work and closes asynchronously. Shutdown
 never waits on the Paper thread for SQL or reload authorization.
 
+## Native Java compact flow
+
+Enable the native catalog and configure a direct Java pack mode. Then add the
+following settings under `native-catalog`. The variant must be active in the
+published catalog, and the named, enabled plugin must register exactly one
+`PaperNativeAccess.PhysicalAccess` service for the base and drop clearance when
+placing or breaking, and for any restoration of the base.
+
+```yaml
+compact-gameplay:
+  enabled: true
+  protection-provider: ExampleProtection
+  campaigns:
+    first-lantern:
+      variant: example
+      quantity: 1
+```
+
+This opt-in slice supports one award receipt and one compact place, break, and
+pickup sequence. Use the existing award command after the target connects and
+loads the verified Java pack. The award stays fenced until an independent read
+of the saved player slot matches the journaled active item. Right-click a
+supported surface with the selected lantern. The runtime guards the compact
+base and checks the air cell above it so the break drop can stage clear of the base.
+Break the compact base and
+walk over its drop. The same tower identity advances from portable to compact
+to ground and back to portable.
+
+Clean restart admission currently covers the original saved award or the
+retrieved portable item in its exact recorded player slot. The latter also
+requires the restored compact footprint and absence of the recorded visual and
+drop. Leave the item in that slot before stopping. A restart with a placed
+structure, a ground item, an unacknowledged delivery, a moved item, or uncertain
+evidence holds the store for review. Apply catalog changes before starting a
+flow. Catalog reload is unavailable in compact mode, and the existing cascade
+holds incompatible persisted state.
+
 ## Integration and acceptance
 
 | Route | Current boundary |
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
-| Item lifecycle, placement and recovery | Requires the native token admission, world/provider checks, and matched durable evidence from their respective owners. |
+| Item lifecycle, placement and recovery | Compact Java mode covers the initial place, break, pickup, and verified portable restart. Other lifecycle paths require their native owners and matching save evidence. |
 | Switches, lighting, combat, blasts and pistons | Requires loaded component, protection-provider and owner registration. |
-| Repair, health view and campaign awards | Requires native menu/session routing and the inventory, protection and save witness bindings. |
+| Repair, health view and campaign awards | One Java campaign award is supported in compact mode. Repair and the health view still require native menu/session routing. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
 

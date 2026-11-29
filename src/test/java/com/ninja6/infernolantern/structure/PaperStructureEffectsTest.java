@@ -212,6 +212,16 @@ class PaperStructureEffectsTest {
         assertEquals(1,stand.removed);assertFalse(dropped.invulnerable);
         assertEquals(List.of(dropped.item),admitted);assertTrue(dropped.gravity);
     }
+    @Test void compactBreakStagesAboveTheSolidBase(){
+        var effects=new PaperStructureEffects(player,liveSession::get,(r,s)->permission,layout(),0,
+                new BlastTemplate(),GroundPolicy.DEFAULT,item->{},false);
+        var request=new Request(UUID.randomUUID(),towerId,2,2,1,actor,session,Action.BREAK,base,
+                new Policy(1,50,200,1000,false));
+        assertNotNull(effects.prepare(request,before()));
+        assertEquals(base.y()+1.5,dropped.item.getLocation().getY());
+        assertFalse(dropped.playerPickup);
+        assertEquals("minecraft:barrier",blocks.get(new Cell(worldId,4,70,4)));
+    }
     @Test void actualBlastAdapterCancelsStageButNeverOverwritesExternalEditing(){
         var effects=new PaperStructureEffects(blastPhysical,new BlastTemplate(),GroundPolicy.DEFAULT,
                 item->fail("No item may activate"));

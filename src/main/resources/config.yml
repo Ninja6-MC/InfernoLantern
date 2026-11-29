@@ -1,6 +1,12 @@
-# Select this mode at startup. It publishes catalog.yml and keeps gameplay unavailable.
+# Select this mode at startup to publish catalog.yml.
 native-catalog:
   enabled: false
+  compact-gameplay:
+    # One explicitly configured Java campaign and compact place/break/pickup cycle.
+    enabled: false
+    # Name of the plugin providing native structure protection decisions.
+    protection-provider: ""
+    campaigns: {}
   java-pack:
     # Enable only on a direct Java-only server with no bridge or proxy, including a remote one.
     direct-java-only: false

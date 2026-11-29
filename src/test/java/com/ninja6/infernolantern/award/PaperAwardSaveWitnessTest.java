@@ -1,0 +1,190 @@
+package com.ninja6.infernolantern.award;
+
+import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.UUID;
+import java.util.zip.GZIPOutputStream;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+class PaperAwardSaveWitnessTest {
+    private static final UUID PLAYER = UUID.randomUUID();
+    private static final UUID WORLD = UUID.randomUUID();
+    private static final UUID TOWER = UUID.randomUUID();
+    private static final int DATA_VERSION = 5023;
+    private static final int SLOT = 4;
+
+    @TempDir Path directory;
+
+    @Test
+    void comparesEveryTypedItemFieldInTheSelectedSlot() throws IOException {
+        Path file = save(player(PLAYER, DATA_VERSION, SLOT));
+        var item = PaperAwardSaveWitness.savedSlot(file, PLAYER, SLOT).orElseThrow();
+        assertTrue(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, item));
+        assertTrue(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, expected("marker", DATA_VERSION)));
+        assertFalse(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, expected("other", DATA_VERSION)));
+        assertFalse(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, expected("marker", DATA_VERSION - 1)));
+        assertTrue(PaperAwardSaveWitness.savedSlot(file, PLAYER, SLOT + 1).isEmpty());
+    }
+
+    @Test
+    void holdsDuplicateSlotsWrongIdentityVersionAndExtraGzipData() throws IOException {
+        assertTrue(PaperAwardSaveWitness.savedSlot(save(player(PLAYER, DATA_VERSION, SLOT, SLOT)), PLAYER, SLOT).isEmpty());
+        assertTrue(PaperAwardSaveWitness.savedSlot(save(player(UUID.randomUUID(), DATA_VERSION, SLOT)), PLAYER, SLOT).isEmpty());
+        assertTrue(PaperAwardSaveWitness.savedSlot(save(player(PLAYER, DATA_VERSION - 1, SLOT)), PLAYER, SLOT).isEmpty());
+        byte[] valid = player(PLAYER, DATA_VERSION, SLOT);
+        assertTrue(PaperAwardSaveWitness.savedSlot(save(Arrays.copyOf(valid, valid.length + 1)), PLAYER, SLOT).isEmpty());
+    }
+
+    @Test
+    void holdsSameTowerInAnotherSlotEvenWhenStagedOrInAnOffhand() throws IOException {
+        Path file = save(markedPlayer(UUID.randomUUID(), false, false));
+        var expected = PaperAwardSaveWitness.savedSlot(file, PLAYER, SLOT).orElseThrow();
+        assertTrue(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, expected));
+
+        assertFalse(PaperAwardSaveWitness.matchesSavedSlot(save(markedPlayer(TOWER, false, false)), PLAYER, SLOT, expected));
+        assertFalse(PaperAwardSaveWitness.matchesSavedSlot(save(markedPlayer(TOWER, true, false)), PLAYER, SLOT, expected));
+        assertTrue(PaperAwardSaveWitness.savedSlot(save(markedPlayer(TOWER, true, true)), PLAYER, SLOT).isEmpty());
+    }
+
+    @Test
+    void acceptsOnlyTheUniquePrimarySaveFile() throws IOException {
+        assumeTrue(directory.getFileSystem().supportedFileAttributeViews().contains("unix"));
+        byte[] bytes = player(PLAYER, DATA_VERSION, SLOT);
+        Path actual = directory.resolve("copy.dat");
+        Files.write(actual, bytes);
+        assertTrue(PaperAwardSaveWitness.savedSlot(actual, PLAYER, SLOT).isEmpty());
+        Path expected = directory.resolve(PLAYER + ".dat");
+        Files.createLink(expected, actual);
+        assertTrue(PaperAwardSaveWitness.savedSlot(expected, PLAYER, SLOT).isEmpty());
+        Files.delete(expected);
+        Files.createSymbolicLink(expected, actual);
+        assertTrue(PaperAwardSaveWitness.savedSlot(expected, PLAYER, SLOT).isEmpty());
+    }
+
+    private Path save(byte[] data) throws IOException {
+        Path file = directory.resolve(PLAYER + ".dat");
+        return Files.write(file, data);
+    }
+
+    private static byte[] player(UUID player, int version, int... slots) throws IOException {
+        return player(player, version, out -> {
+            inventory(out, slots.length);
+            for (int slot : slots) {
+                slot(out, slot);
+                fields(out, "marker");
+                out.writeByte(0);
+            }
+        });
+    }
+
+    private static byte[] markedPlayer(UUID otherTower, boolean staged, boolean offhand) throws IOException {
+        return player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, offhand ? 1 : 2);
+            slot(out, SLOT);
+            markedItem(out, TOWER, false);
+            if (offhand) {
+                name(out, 10, "equipment");
+                name(out, 10, "offhand");
+                markedItem(out, otherTower, staged);
+                out.writeByte(0);
+            } else {
+                slot(out, SLOT + 1);
+                markedItem(out, otherTower, staged);
+            }
+        });
+    }
+
+    private static byte[] player(UUID player, int version, Fields items) throws IOException {
+        return compound(out -> {
+            name(out, 3, "DataVersion");
+            out.writeInt(version);
+            name(out, 11, "UUID");
+            out.writeInt(4);
+            out.writeLong(player.getMostSignificantBits());
+            out.writeLong(player.getLeastSignificantBits());
+            name(out, 4, "WorldUUIDMost");
+            out.writeLong(WORLD.getMostSignificantBits());
+            name(out, 4, "WorldUUIDLeast");
+            out.writeLong(WORLD.getLeastSignificantBits());
+            items.write(out);
+        });
+    }
+
+    private static void inventory(DataOutputStream out, int count) throws IOException {
+        name(out, 9, "Inventory");
+        out.writeByte(10);
+        out.writeInt(count);
+    }
+
+    private static void slot(DataOutputStream out, int slot) throws IOException {
+        name(out, 1, "Slot");
+        out.writeByte(slot);
+    }
+
+    private static void markedItem(DataOutputStream out, UUID tower, boolean staged) throws IOException {
+        itemType(out);
+        name(out, 10, "minecraft:custom_data");
+        name(out, 10, "PublicBukkitValues");
+        name(out, 8, "infernolantern:item_tower");
+        out.writeUTF(tower.toString());
+        if (staged) {
+            name(out, 8, "infernolantern:item_delivery");
+            out.writeUTF(UUID.randomUUID().toString());
+        }
+        out.writeInt(0); // Persistent values, custom data, components, and item compound endings.
+    }
+
+    private static ResourceBytes expected(String component, int version) throws IOException {
+        return new ResourceBytes(compound(out -> {
+            name(out, 3, "DataVersion");
+            out.writeInt(version);
+            fields(out, component);
+        }));
+    }
+
+    private static void fields(DataOutputStream out, String component) throws IOException {
+        itemType(out);
+        name(out, 8, "named");
+        out.writeUTF(component);
+        out.writeByte(0);
+    }
+
+    private static void itemType(DataOutputStream out) throws IOException {
+        name(out, 8, "id");
+        out.writeUTF("minecraft:lantern");
+        name(out, 3, "count");
+        out.writeInt(1);
+        name(out, 10, "components");
+    }
+
+    private static byte[] compound(Fields fields) throws IOException {
+        var buffer = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(new GZIPOutputStream(buffer))) {
+            name(out, 10, "");
+            fields.write(out);
+            out.writeByte(0);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static void name(DataOutputStream out, int type, String key) throws IOException {
+        out.writeByte(type);
+        out.writeUTF(key);
+    }
+
+    @FunctionalInterface
+    private interface Fields {
+        void write(DataOutputStream out) throws IOException;
+    }
+}
