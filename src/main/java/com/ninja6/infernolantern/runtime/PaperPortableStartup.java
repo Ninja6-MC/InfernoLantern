@@ -6,7 +6,10 @@ import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Ground;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
+import com.ninja6.infernolantern.repository.RepositoryRecords.State;
+import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import org.bukkit.Chunk;
 import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Item;
@@ -20,7 +23,9 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +41,12 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     public PaperPortableStartup(JavaPlugin plugin) { this.plugin = plugin; }
 
     private record Expected(Path file, ResourceBytes item) {}
+    private record Footprint(State placed, Ground drop) {
+        private Anchor anchor() {
+            var position = placed.tower().position();
+            return new Anchor(position.world(), position.x() >> 4, position.z() >> 4);
+        }
+    }
 
     @Override
     public boolean matches(NativePortableCustody.Checkpoint checkpoint) throws Exception {
@@ -68,34 +79,45 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         if (identity.read(source).filter(ItemLifecycle.token(sourceState.tower())::equals).isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        if (!checkpoint.retrieved()) return CompletableFuture.completedFuture(new Expected(file, checkpoint.item()));
-
-        var placed = checkpoint.history().get(1).intent().after();
-        var dropped = checkpoint.history().get(2).intent().after().ground();
-        var position = placed.tower().position();
-        var world = server.getWorld(position.world());
-        int chunkX = position.x() >> 4;
-        int chunkZ = position.z() >> 4;
-        if (world == null || !position.world().equals(dropped.world())
-                || chunkX != dropped.chunkX() || chunkZ != dropped.chunkZ()) {
-            return CompletableFuture.completedFuture(null);
-        }
-        return world.getChunkAtAsync(chunkX, chunkZ, false).thenApply(chunk -> {
-            if (closed || !server.isPrimaryThread() || server.getPlayer(checkpoint.holder()) != null
-                    || !restored(checkpoint, chunk)) return null;
+        var footprints = new ArrayList<Footprint>();
+        for (var rollback : checkpoint.rollbacks()) footprints.add(new Footprint(rollback.intent().after(), null));
+        ResourceBytes item = checkpoint.item();
+        if (checkpoint.retrieved()) {
+            footprints.add(new Footprint(checkpoint.history().get(1).intent().after(),
+                    checkpoint.history().get(2).intent().after().ground()));
             var token = ItemLifecycle.token(checkpoint.tower().state().tower());
-            var item = identity.create(source, token, GroundPolicy.DEFAULT);
-            return new Expected(file, new ResourceBytes(item.serializeAsBytes()));
+            item = new ResourceBytes(identity.create(source, token, GroundPolicy.DEFAULT).serializeAsBytes());
+        }
+        var expected = new Expected(file, item);
+        if (footprints.isEmpty()) return CompletableFuture.completedFuture(expected);
+
+        var chunks = new LinkedHashMap<Anchor, CompletableFuture<Chunk>>();
+        for (var footprint : footprints) {
+            var anchor = footprint.anchor();
+            var world = server.getWorld(anchor.world());
+            var drop = footprint.drop();
+            if (world == null || drop != null && (!anchor.world().equals(drop.world())
+                    || anchor.chunkX() != drop.chunkX() || anchor.chunkZ() != drop.chunkZ())) {
+                return CompletableFuture.completedFuture(null);
+            }
+            chunks.computeIfAbsent(anchor, key -> world.getChunkAtAsync(key.chunkX(), key.chunkZ(), false));
+        }
+        return CompletableFuture.allOf(chunks.values().toArray(CompletableFuture<?>[]::new)).thenApply(ignored -> {
+            if (closed || !server.isPrimaryThread() || server.getPlayer(checkpoint.holder()) != null) return null;
+            for (var footprint : footprints) {
+                if (!restored(footprint.placed(), footprint.drop(), chunks.get(footprint.anchor()).join())) return null;
+            }
+            return expected;
         });
     }
 
-    private static boolean restored(NativePortableCustody.Checkpoint checkpoint, Chunk chunk) {
-        if (chunk == null || !chunk.isLoaded()) return false;
-        var placed = checkpoint.history().get(1).intent().after();
-        var dropped = checkpoint.history().get(2).intent().after().ground();
+    static boolean restored(State placed, Ground drop, Chunk chunk) {
+        if (chunk == null || !chunk.isLoaded() || !placed.tower().position().world().equals(chunk.getWorld().getUID())) {
+            return false;
+        }
         var entities = chunk.getEntities();
-        String tower = checkpoint.tower().state().tower().id().toString();
-        if (Arrays.stream(entities).anyMatch(entity -> entity.getUniqueId().equals(dropped.entity())
+        String tower = placed.tower().id().toString();
+        if (Arrays.stream(entities).anyMatch(entity -> drop != null && entity.getUniqueId().equals(drop.entity())
                 || tower.equals(entity.getPersistentDataContainer().get(STRUCTURE_TOWER, PersistentDataType.STRING))
                 || entity instanceof Item item && tower.equals(item.getItemStack().getPersistentDataContainer()
                         .get(ITEM_TOWER, PersistentDataType.STRING)))) return false;

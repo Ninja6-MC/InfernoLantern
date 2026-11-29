@@ -13,6 +13,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -20,6 +21,9 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 /** Read-only expectation for the single-award compact lifecycle. */
 public final class NativePortableCustody {
     private static final List<String> RETRIEVAL = List.of(CampaignDelivery.KIND, "structure-place", "structure-break", "item-pickup");
+    private static final int MAX_COMPENSATED_PLACEMENTS = 16;
+    private static final int MAX_HISTORY = RETRIEVAL.size() + MAX_COMPENSATED_PLACEMENTS;
+    private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final List<String> EMPTY_TABLES = List.of("ground_representations", "manifest_components",
             "structure_cells", "repair_escrows", "catalog_award_holds");
 
@@ -29,9 +33,11 @@ public final class NativePortableCustody {
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
      * A pickup witness must derive the resulting portable item from the source and final generation.
      */
-    public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower, List<Operation> history) {
+    public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
+                             List<Operation> history, List<Operation> rollbacks) {
         public Checkpoint {
             history = List.copyOf(history);
+            rollbacks = List.copyOf(rollbacks);
         }
 
         public boolean retrieved() {
@@ -48,8 +54,8 @@ public final class NativePortableCustody {
     static boolean matches(Path file, Connection connection, Witness witness) {
         try {
             byte[] before = fingerprint(file);
-            Checkpoint checkpoint = read(connection);
-            return witness.matches(checkpoint) && Arrays.equals(before, fingerprint(file));
+            var checkpoint = read(connection);
+            return (checkpoint.isEmpty() || witness.matches(checkpoint.get())) && Arrays.equals(before, fingerprint(file));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return false;
@@ -82,7 +88,7 @@ public final class NativePortableCustody {
         return digest.digest();
     }
 
-    private static Checkpoint read(Connection connection) throws Exception {
+    private static Optional<Checkpoint> read(Connection connection) throws Exception {
         try (var query = connection.createStatement()) {
             for (String table : EMPTY_TABLES) {
                 try (var rows = query.executeQuery("SELECT 1 FROM " + table + " LIMIT 1")) {
@@ -101,7 +107,10 @@ public final class NativePortableCustody {
         UUID towerId;
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM towers LIMIT 2")) {
-            require(row.next());
+            if (!row.next()) {
+                verifyUnstartedAward(connection);
+                return Optional.empty();
+            }
             towerId = uuid(row, "id");
             require("PORTABLE".equals(row.getObject("form")) && row.getObject("active_operation") == null
                     && row.getObject("hp") instanceof Number && row.getObject("maximum_hp") instanceof Number);
@@ -112,10 +121,13 @@ public final class NativePortableCustody {
         var tower = SqliteRepository.loadTower(connection, towerId);
         require(tower != null && tower.mutationReady());
         var award = readAward(connection, tower.state().tower());
-        var history = readHistory(connection, tower);
+        var journal = readHistory(connection, tower);
+        var history = journal.completed();
         var delivery = verifyAward(history.getFirst(), award, towerId);
+        for (Operation rollback : journal.rollbacks()) verifyPlacementRollback(rollback, delivery);
         if (history.size() == 1) {
-            return new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower, history);
+            return Optional.of(new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower,
+                    history, journal.rollbacks()));
         }
 
         var place = shape(history.get(1));
@@ -124,80 +136,139 @@ public final class NativePortableCustody {
         require(place.inventory() != null && place.inventory().slot() < 36
                 && place.inventory().bytes().equals(delivery.active()) && place.anchor().equals(broken.anchor())
                 && pickup.inventory() != null && pickup.inventory().slot() < 36);
-        return new Checkpoint(pickup.inventory().actor(), pickup.inventory().slot(), pickup.inventory().bytes(),
-                tower, history);
+        return Optional.of(new Checkpoint(pickup.inventory().actor(), pickup.inventory().slot(),
+                pickup.inventory().bytes(), tower, history, journal.rollbacks()));
     }
 
-    private static Award readAward(Connection connection, Tower tower) throws Exception {
-        Award award;
+    private static Award readAward(Connection connection) throws Exception {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM awards LIMIT 2")) {
             require(row.next());
-            award = new Award(uuid(row, "id"), text(row, "source_key"), uuid(row, "recipient"),
+            var award = new Award(uuid(row, "id"), text(row, "source_key"), uuid(row, "recipient"),
                     text(row, "variant_id"), integer(row, "quantity"),
                     AwardStatus.valueOf(text(row, "status")), integer(row, "row_version"));
             require(integer(row, "payload_version") == 1 && !row.next());
+            require(award.quantity() == 1 && CampaignDelivery.matches(award));
+            return award;
         }
-        require(award.quantity() == 1 && award.status() == AwardStatus.DELIVERED
-                && CampaignDelivery.matches(award) && tower.variantId().equals(award.variantId())
+    }
+
+    private static void verifyUnstartedAward(Connection connection) throws Exception {
+        var award = readAward(connection);
+        require(award.status() == AwardStatus.PENDING && award.rowVersion() == 0);
+        try (var query = connection.createStatement()) {
+            for (String table : List.of("operations", "award_towers")) {
+                try (var rows = query.executeQuery("SELECT 1 FROM " + table + " LIMIT 1")) {
+                    require(!rows.next());
+                }
+            }
+        }
+        verifyProgress(connection, award, 0);
+    }
+
+    private static Award readAward(Connection connection, Tower tower) throws Exception {
+        var award = readAward(connection);
+        require(award.status() == AwardStatus.DELIVERED && tower.variantId().equals(award.variantId())
                 && tower.id().equals(CampaignDelivery.towerId(award.id(), 0)));
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM award_towers LIMIT 2")) {
             require(row.next() && uuid(row, "award_id").equals(award.id())
                     && uuid(row, "tower_id").equals(tower.id()) && !row.next());
         }
+        verifyProgress(connection, award, 1);
+        return award;
+    }
+
+    private static void verifyProgress(Connection connection, Award award, int delivered) throws Exception {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM campaign_progress LIMIT 2")) {
-            require(row.next() && uuid(row, "award_id").equals(award.id()) && integer(row, "delivered") == 1
+            require(row.next() && uuid(row, "award_id").equals(award.id()) && integer(row, "delivered") == delivered
                     && row.getObject("next_tower") == null && row.getObject("operation_id") == null && !row.next());
         }
-        try (var query = connection.prepareStatement("SELECT 1 FROM variants WHERE id=? AND status='ACTIVE'")) {
+        try (var query = connection.prepareStatement("SELECT 1 FROM variants v JOIN catalog_managed_variants m"
+                + " ON v.id=m.variant_id WHERE v.id=? AND v.status='ACTIVE'")) {
             query.setString(1, award.variantId());
             try (var row = query.executeQuery()) {
                 require(row.next());
             }
         }
-        return award;
     }
 
-    private static List<Operation> readHistory(Connection connection, TowerSnapshot tower) throws Exception {
+    private record History(List<Operation> completed, List<Operation> rollbacks) {}
+
+    private static History readHistory(Connection connection, TowerSnapshot tower) throws Exception {
         var operations = new ArrayList<Operation>(RETRIEVAL.size());
-        try (var query = connection.createStatement();
-             var rows = query.executeQuery("SELECT id,tower_id,kind,phase,expected_version,expected_generation,"
+        var rollbacks = new ArrayList<Operation>();
+        State state = null;
+        long expectedVersion = 0;
+        try (var query = connection.prepareStatement("SELECT id,tower_id,kind,phase,expected_version,expected_generation,"
                      + "expected_revision,row_version,effects_version,typeof(before_state) AS before_type,"
                      + "typeof(after_state) AS after_type,typeof(effects) AS effects_type,typeof(evidence) AS evidence_type,"
                      + "length(before_state) AS before_size,length(after_state) AS after_size,"
                      + "length(CAST(effects AS BLOB)) AS effects_size,length(CAST(evidence AS BLOB)) AS evidence_size"
-                     + " FROM operations ORDER BY expected_version LIMIT 5")) {
-            while (rows.next()) {
-                int index = operations.size();
-                require(index < RETRIEVAL.size() && RETRIEVAL.get(index).equals(rows.getObject("kind"))
-                        && "COMPLETE".equals(rows.getObject("phase"))
-                        && tower.state().tower().id().equals(uuid(rows, "tower_id")));
-                require("blob".equals(rows.getObject("before_type")) && "blob".equals(rows.getObject("after_type"))
-                        && "text".equals(rows.getObject("effects_type")) && "text".equals(rows.getObject("evidence_type")));
-                for (String field : List.of("expected_version", "expected_generation", "expected_revision")) {
-                    integer(rows, field);
+                     + " FROM operations ORDER BY expected_version LIMIT ?")) {
+            query.setInt(1, MAX_HISTORY + 1);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    int index = operations.size();
+                    require(index + rollbacks.size() < MAX_HISTORY && index < RETRIEVAL.size()
+                            && RETRIEVAL.get(index).equals(rows.getObject("kind"))
+                            && tower.state().tower().id().equals(uuid(rows, "tower_id")));
+                    boolean compensated = "ROLLED_BACK".equals(rows.getObject("phase"));
+                    long receiptVersion = integer(rows, "row_version");
+                    if (compensated) {
+                        require(index == 1 && rollbacks.size() < MAX_COMPENSATED_PLACEMENTS
+                                && (receiptVersion == 2 || receiptVersion == 3));
+                    } else {
+                        require("COMPLETE".equals(rows.getObject("phase")) && receiptVersion == (index == 0 ? 3 : 2));
+                    }
+                    var op = readOperation(connection, rows, index, expectedVersion);
+                    require(state == null || state.equals(op.before()));
+                    if (compensated) {
+                        rollbacks.add(op);
+                    } else {
+                        operations.add(op);
+                        state = op.intent().after();
+                    }
+                    expectedVersion = Math.addExact(expectedVersion, 2);
                 }
-                require(integer(rows, "row_version") == (index == 0 ? 3 : 2)
-                        && integer(rows, "effects_version") == (index == 0 ? 1 : 2));
-                for (String field : List.of("before_size", "after_size", "effects_size", "evidence_size")) {
-                    require(integer(rows, field) > 0 && integer(rows, field) <= MAX_PAYLOAD);
-                }
-                Operation op = SqliteRepository.loadOperation(connection, uuid(rows, "id"));
-                if (index != 0) {
-                    Operation previous = operations.getLast();
-                    require(previous.intent().after().equals(op.before())
-                            && op.intent().expectedRowVersion() == previous.intent().expectedRowVersion() + 2);
-                }
-                operations.add(op);
             }
         }
         require(operations.size() == 1 || operations.size() == RETRIEVAL.size());
-        Operation last = operations.getLast();
-        require(last.intent().after().equals(tower.state())
-                && last.intent().expectedRowVersion() + 2 == tower.rowVersion());
-        return List.copyOf(operations);
+        require(tower.state().equals(state) && expectedVersion == tower.rowVersion());
+        return new History(operations, rollbacks);
+    }
+
+    private static Operation readOperation(Connection connection, ResultSet rows, int index, long expectedVersion) throws Exception {
+        require("blob".equals(rows.getObject("before_type")) && "blob".equals(rows.getObject("after_type"))
+                && "text".equals(rows.getObject("effects_type")) && "text".equals(rows.getObject("evidence_type")));
+        require(integer(rows, "expected_version") == expectedVersion
+                && integer(rows, "effects_version") == (index == 0 ? 1 : 2));
+        for (String field : List.of("before_size", "after_size", "effects_size", "evidence_size")) {
+            long size = integer(rows, field);
+            require(size > 0 && size <= MAX_PAYLOAD);
+        }
+        var op = SqliteRepository.loadOperation(connection, uuid(rows, "id"));
+        require(integer(rows, "expected_generation") == op.before().tower().generation()
+                && integer(rows, "expected_revision") == op.before().tower().deploymentRevision());
+        return op;
+    }
+
+    private static void verifyPlacementRollback(Operation rollback, CampaignDelivery delivery) throws IOException {
+        require(COMPENSATED.equals(rollback.evidence()));
+        var source = shape(rollback).inventory();
+        require(source != null && source.actor().equals(delivery.recipient()) && source.slot() == delivery.slot()
+                && source.bytes().equals(delivery.active()) && source.deliveryOperation() == null);
+        var placed = rollback.intent().after();
+        var base = placed.tower().position();
+        var components = placed.components();
+        require(components.size() == 2 && components.stream().allMatch(component ->
+                base.world().equals(component.world()) && base.x() == component.x()
+                        && base.y() == component.y() && base.z() == component.z()));
+        require(components.stream().filter(component -> component.kind() == ComponentKind.BLOCK
+                && !component.originalState().equals(component.expectedState())).count() == 1
+                && components.stream().filter(component -> component.kind() == ComponentKind.ENTITY
+                && "minecraft:armor_stand".equals(component.entityType())).count() == 1);
     }
 
     private static CampaignDelivery verifyAward(Operation op, Award award, UUID tower) throws IOException {

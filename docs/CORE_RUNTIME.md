@@ -153,11 +153,14 @@ to ground and back to portable.
 Clean restart admission currently covers the original saved award or the
 retrieved portable item in its exact recorded player slot. The latter also
 requires the restored compact footprint and absence of the recorded visual and
-drop. Leave the item in that slot before stopping. A restart with a placed
-structure, a ground item, an unacknowledged delivery, a moved item, or uncertain
-evidence holds the store for review. Apply catalog changes before starting a
-flow. Catalog reload is unavailable in compact mode, and the existing cascade
-holds incompatible persisted state.
+drop. A registered pending award with no admitted delivery can also reopen for
+retry. After compensation of a placement from the awarded slot, startup checks
+the restored footprint and absence of the staged visual for each of up to
+16 compensated attempts. Leave the portable item in its recorded slot before
+stopping. A restart with a placed structure, a ground item, an unacknowledged
+delivery, a moved item, or uncertain evidence holds the store for review.
+Apply catalog changes before starting a flow. Catalog reload is unavailable in
+compact mode, and the existing cascade holds incompatible persisted state.
 
 ## Integration and acceptance
 
