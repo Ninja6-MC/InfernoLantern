@@ -87,8 +87,11 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         nativeFreeze = freeze;
         configureJavaPack();
         compactSettings = readCompactSettings();
+        var heldGuard = new PaperHeldReservationGuard();
+        nativeHeldGuard = heldGuard;
+        getServer().getPluginManager().registerEvents(heldGuard, this);
         if (compactSettings != null) {
-            custodyStartup = new PaperPortableStartup(this);
+            custodyStartup = new PaperPortableStartup(this, heldGuard);
             getServer().getPluginManager().registerEvents(custodyStartup, this);
         }
         Path directory = getDataFolder().toPath();
@@ -104,16 +107,13 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             else getServer().getScheduler().runTask(this, task);
         });
         catalogDispatch = dispatch;
-        var heldGuard = new PaperHeldReservationGuard();
-        nativeHeldGuard = heldGuard;
-        getServer().getPluginManager().registerEvents(heldGuard, this);
         nativeCatalog = new NativeCatalogRuntime(directory, cleanup, catalogIo, nativeScheduler,
                 javaPackConfig != null && javaPackConfig.localOverride(),
                 cells -> dispatch.check(() -> heldGuard.publish(cells)), custodyStartup);
         nativeCatalog.startup().thenAccept(result -> dispatch.check(() -> {
-            if (custodyStartup != null) custodyStartup.close();
             updateJavaPacks(result);
             if (result != NativeCatalogRuntime.Result.PUBLISHED) {
+                if (custodyStartup != null) custodyStartup.close();
                 getLogger().warning("Native catalog startup did not publish. Check the catalog and storage status.");
             } else {
                 startCompactGameplay();
@@ -149,12 +149,29 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     }
 
     private void startCompactGameplay() {
-        if (compactSettings == null || javaPacks == null || gameplay != null) return;
+        if (compactSettings == null || javaPacks == null || gameplay != null) {
+            if (custodyStartup != null) custodyStartup.close();
+            return;
+        }
+        var startup = custodyStartup;
+        var resumed = startup.placedState();
+        if (resumed == null) startup.close();
         try {
             gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
                     () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(), catalogIo);
-            gameplay.start();
+            var dispatch = catalogDispatch;
+            var guard = nativeHeldGuard;
+            gameplay.start(resumed, startup::recheckPlaced).whenComplete((ready, failure) -> dispatch.check(() -> {
+                startup.close();
+                if (failure == null && Boolean.TRUE.equals(ready)) {
+                    if (resumed != null) guard.publish(Set.of());
+                } else {
+                    getLogger().warning("Native compact gameplay startup failed.");
+                }
+                return true;
+            }));
         } catch (RuntimeException unavailable) {
+            startup.close();
             if (gameplay != null) gameplay.close();
             gameplay = null;
             getLogger().warning("Native compact gameplay could not start.");

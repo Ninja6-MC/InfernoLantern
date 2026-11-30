@@ -15,6 +15,7 @@ import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.pack.PackPlan;
+import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
@@ -28,6 +29,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** Owns the compact routes on the same repository and catalog as the native command. */
@@ -73,18 +75,16 @@ public final class PaperNativeGameplay implements AutoCloseable {
                 });
     }
 
-    public void start() {
+    public CompletableFuture<Boolean> start(State resumed, BooleanSupplier recheck) {
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(fence, plugin);
-        fence.refresh().thenAccept(installed -> {
-            if (closed || !installed) return;
-            compact.start();
+        return fence.refresh().thenApply(installed -> {
+            if (closed || !installed || !recheck.getAsBoolean()) return false;
+            compact.start(resumed);
             manager.registerEvents(ground, plugin);
             command.bind(awards, this::finishAward);
             ready = true;
-        }).exceptionally(failure -> {
-            plugin.getLogger().warning("Native compact gameplay startup failed.");
-            return null;
+            return true;
         });
     }
 

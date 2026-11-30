@@ -14,8 +14,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -27,8 +29,9 @@ public final class NativePortableCustody {
     private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
-    private static final List<String> EMPTY_TABLES = List.of("ground_representations", "manifest_components",
-            "structure_cells", "repair_escrows", "catalog_award_holds");
+    private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
+    private static final Set<String> NATIVE_PLACEMENT_TERRAIN = Set.of("minecraft:air", "minecraft:cave_air", "minecraft:void_air");
+    private static final List<String> EMPTY_TABLES = List.of("ground_representations", "repair_escrows", "catalog_award_holds");
 
     private NativePortableCustody() {}
 
@@ -36,13 +39,17 @@ public final class NativePortableCustody {
     public record Cycle(Operation placement, Operation breaking, Operation pickup,
                         RecoveryEnvelope.Inventory placementSource, RecoveryEnvelope.Inventory pickupSource) {}
 
+    /** The final completed placement, its consumed item, and its staged stand helmet. */
+    public record Placed(Operation placement, RecoveryEnvelope.Inventory source, ResourceBytes helmet) {}
+
     /**
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
      * A pickup witness must derive the resulting portable item from the source and final generation.
      * A later compensated placement in that generation records the newest holder and slot.
+     * At a placed checkpoint the holder and slot identify the consumed placement source.
      */
     public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
-                             List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles) {
+                             List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles, Placed placed) {
         public Checkpoint {
             history = List.copyOf(history);
             rollbacks = List.copyOf(rollbacks);
@@ -133,12 +140,14 @@ public final class NativePortableCustody {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM towers LIMIT 2")) {
             if (!row.next()) {
+                requireNoSpatialState(connection);
                 verifyUnstartedAward(connection);
                 return Optional.empty();
             }
             towerId = uuid(row, "id");
             Object form = row.getObject("form");
-            require(("PORTABLE".equals(form) || "LOST".equals(form)) && row.getObject("active_operation") == null
+            require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form))
+                    && row.getObject("active_operation") == null
                     && row.getObject("hp") instanceof Number && row.getObject("maximum_hp") instanceof Number);
             for (String field : List.of("generation", "deployment_revision", "light", "defence",
                     "expand_after", "repair_after", "row_version")) integer(row, field);
@@ -146,6 +155,8 @@ public final class NativePortableCustody {
         }
         var tower = SqliteRepository.loadTower(connection, towerId);
         require(tower != null && tower.mutationReady());
+        boolean compact = tower.state().tower().form() == Form.COMPACT;
+        if (!compact) requireNoSpatialState(connection);
         var award = readAward(connection);
         boolean pending = tower.state().tower().form() == Form.LOST;
         require(award.status() == (pending ? AwardStatus.PENDING : AwardStatus.DELIVERED)
@@ -161,7 +172,7 @@ public final class NativePortableCustody {
         var history = journal.completed();
         var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
         require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
-        var cycles = verifyCycles(history, delivery);
+        var cycles = verifyCycles(compact ? history.subList(0, history.size() - 1) : history, delivery);
         var pickup = cycles.isEmpty() ? null : cycles.getLast().pickupSource();
         UUID holder = pickup == null ? delivery.recipient() : pickup.actor();
         int slot = pickup == null ? delivery.slot() : pickup.slot();
@@ -173,7 +184,69 @@ public final class NativePortableCustody {
             }
         }
         ResourceBytes item = pickup == null ? delivery.active() : pickup.bytes();
-        return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles));
+        Placed placed = null;
+        if (compact) {
+            placed = verifySettledPlacement(connection, history.getLast(), tower);
+            if (pickup == null) require(placed.source().bytes().equals(item));
+            holder = placed.source().actor();
+            slot = placed.source().slot();
+        }
+        return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed));
+    }
+
+    private static void requireNoSpatialState(Connection connection) throws SQLException, IOException {
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT 1 FROM manifest_components UNION ALL SELECT 1 FROM structure_cells LIMIT 1")) {
+            require(!rows.next());
+        }
+    }
+
+    private static Placed verifySettledPlacement(Connection connection, Operation placement, TowerSnapshot tower)
+            throws IOException {
+        require(VERIFIED_STRUCTURE.equals(placement.evidence()));
+        var context = shape(placement);
+        var source = context.inventory();
+        require(source != null && source.slot() < 36 && source.deliveryOperation() == null);
+        var base = tower.state().tower().position();
+        var cell = new Cell(base.world(), base.x(), base.y(), base.z());
+        var components = tower.state().components();
+        require(components.size() == 2 && components.stream().allMatch(component ->
+                cell.equals(new Cell(component.world(), component.x(), component.y(), component.z()))));
+        var block = components.getFirst();
+        var stand = components.getLast();
+        require(block.kind() == ComponentKind.BLOCK && "cell.0".equals(block.id())
+                && "minecraft:iron_block".equals(block.expectedState())
+                && NATIVE_PLACEMENT_TERRAIN.contains(block.originalState())
+                && stand.kind() == ComponentKind.ENTITY && "visual.0".equals(stand.id())
+                && "minecraft:armor_stand".equals(stand.entityType()));
+        require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new).equals(Set.of(cell)));
+
+        String original = context.original().content();
+        int evidenceAt = original.indexOf('\n');
+        require(evidenceAt > 0);
+        verifyPlacementRequest(original.substring(0, evidenceAt), placement.intent(), source.actor(), base);
+        var encoder = Base64.getEncoder();
+        String physical = original.substring(evidenceAt + 1);
+        String prefix = "Source=" + encoder.encodeToString(source.bytes().copy()) + ";captured={" + cell + "="
+                + block.originalState() + "};blocks=[" + block + "];visualTemplates=[";
+        String suffix = "];beforeVisuals=[];stagedVisuals=[" + stand.entity() + "];stagedGround=none";
+        require(physical.startsWith(prefix) && physical.endsWith(suffix)
+                && physical.length() > prefix.length() + suffix.length());
+        String encoded = physical.substring(prefix.length(), physical.length() - suffix.length());
+        byte[] helmet = Base64.getDecoder().decode(encoded);
+        require(encoder.encodeToString(helmet).equals(encoded));
+        return new Placed(placement, source, new ResourceBytes(helmet));
+    }
+
+    private static void verifyPlacementRequest(String request, Intent intent, UUID actor, Position base) throws IOException {
+        String prefix = "Request[operation=" + intent.id() + ", tower=" + intent.towerId()
+                + ", rowVersion=" + intent.expectedRowVersion() + ", generation=" + intent.expectedGeneration()
+                + ", revision=" + intent.expectedDeploymentRevision() + ", actor=" + actor + ", session=";
+        require(request.startsWith(prefix) && request.length() >= prefix.length() + 36);
+        String session = request.substring(prefix.length(), prefix.length() + 36);
+        require(UUID.fromString(session).toString().equals(session));
+        String suffix = request.substring(prefix.length() + 36);
+        require(suffix.startsWith(", action=PLACE, base=" + base + ", policy=Policy[") && suffix.endsWith("]]"));
     }
 
     private static List<Cycle> verifyCycles(List<Operation> history, CampaignDelivery delivery) throws IOException {
@@ -300,8 +373,9 @@ public final class NativePortableCustody {
             }
         }
         boolean pending = award.status() == AwardStatus.PENDING;
+        int finalStep = tower.state().tower().form() == Form.COMPACT ? 1 : 0;
         require(pending ? cancellations > 0 && operations.isEmpty()
-                : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == 0);
+                : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == finalStep);
         require(award.rowVersion() == 2L * cancellations + (pending ? 0 : 2));
         require(tower.state().equals(state) && expectedVersion == tower.rowVersion());
         return new History(operations, rollbacks);

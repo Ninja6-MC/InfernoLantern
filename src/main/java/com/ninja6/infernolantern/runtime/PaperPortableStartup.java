@@ -6,12 +6,15 @@ import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
+import com.ninja6.infernolantern.repository.NativePortableCustody.Placed;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Ground;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
+import com.ninja6.infernolantern.structure.PaperStructureEffects;
 import org.bukkit.Chunk;
 import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Item;
@@ -26,32 +29,40 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-/** Verifies offline inventory custody and previously occupied compact footprints during startup. */
+/** Verifies offline inventory custody and the current and historical compact footprints during startup. */
 public final class PaperPortableStartup implements NativePortableCustody.Witness, Listener, AutoCloseable {
     private static final NamespacedKey ITEM_TOWER = new NamespacedKey("infernolantern", "item_tower");
     private static final NamespacedKey STRUCTURE_TOWER = new NamespacedKey("infernolantern", "structure_tower");
     private final JavaPlugin plugin;
+    private final PaperHeldReservationGuard guard;
     private volatile UUID holder;
     private volatile boolean closed;
+    private Active active;
 
-    public PaperPortableStartup(JavaPlugin plugin) { this.plugin = plugin; }
+    public PaperPortableStartup(JavaPlugin plugin, PaperHeldReservationGuard guard) {
+        this.plugin = plugin;
+        this.guard = guard;
+    }
 
     private record Expected(Path file, ResourceBytes item) {}
+    private record Active(Placed placement, List<Footprint> footprints, Chunk chunk) {}
     record Footprint(long version, State placed, Ground drop) {
-        private Anchor anchor() {
-            var position = placed.tower().position();
-            return new Anchor(position.world(), position.x() >> 4, position.z() >> 4);
-        }
+        private Anchor anchor() { return PaperPortableStartup.anchor(placed); }
+    }
+
+    private static Anchor anchor(State state) {
+        var position = state.tower().position();
+        return new Anchor(position.world(), position.x() >> 4, position.z() >> 4);
     }
 
     @Override
@@ -70,8 +81,12 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             }
         });
         Expected observation = expected.get(30, TimeUnit.SECONDS);
-        return !closed && observation != null && PaperAwardSaveWitness.matchesSavedSlot(
-                observation.file(), checkpoint.holder(), checkpoint.slot(), observation.item());
+        if (closed || observation == null) return false;
+        return checkpoint.placed() == null
+                ? PaperAwardSaveWitness.matchesSavedSlot(observation.file(), checkpoint.holder(),
+                        checkpoint.slot(), observation.item())
+                : PaperAwardSaveWitness.matchesSavedAbsence(observation.file(), checkpoint.holder(),
+                        checkpoint.tower().state().tower().id());
     }
 
     private CompletableFuture<Expected> inspect(NativePortableCustody.Checkpoint checkpoint) {
@@ -83,13 +98,26 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         ResourceBytes item = verifyItems(checkpoint, footprints);
         if (item == null) return CompletableFuture.completedFuture(null);
         var expected = new Expected(file, item);
-        if (footprints.isEmpty()) return CompletableFuture.completedFuture(expected);
+        Placed placed = checkpoint.placed();
+        if (footprints.isEmpty() && placed == null) return CompletableFuture.completedFuture(expected);
 
         footprints.sort(Comparator.comparingLong(Footprint::version));
         var byChunk = new LinkedHashMap<Anchor, List<Footprint>>();
         for (var footprint : footprints) {
             byChunk.computeIfAbsent(footprint.anchor(), key -> new ArrayList<>()).add(footprint);
         }
+        Anchor placedAnchor = null;
+        if (placed != null) {
+            if (!placed.source().bytes().equals(item)) return CompletableFuture.completedFuture(null);
+            State state = placed.placement().intent().after();
+            var position = state.tower().position();
+            if (!guard.publish(Set.of(new Cell(position.world(), position.x(), position.y(), position.z()),
+                    new Cell(position.world(), position.x(), Math.addExact(position.y(), 1), position.z()))))
+                return CompletableFuture.completedFuture(null);
+            placedAnchor = anchor(state);
+            byChunk.computeIfAbsent(placedAnchor, key -> new ArrayList<>());
+        }
+        Anchor current = placedAnchor;
         var chunks = new LinkedHashMap<Anchor, CompletableFuture<Chunk>>();
         for (var anchor : byChunk.keySet()) {
             var world = server.getWorld(anchor.world());
@@ -99,7 +127,13 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         return CompletableFuture.allOf(chunks.values().toArray(CompletableFuture<?>[]::new)).thenApply(ignored -> {
             if (closed || !server.isPrimaryThread() || server.getPlayer(checkpoint.holder()) != null) return null;
             for (var entry : byChunk.entrySet()) {
-                if (!restored(entry.getValue(), chunks.get(entry.getKey()).join())) return null;
+                Placed candidate = entry.getKey().equals(current) ? placed : null;
+                if (!matchesFootprints(entry.getValue(), candidate, chunks.get(entry.getKey()).join())) return null;
+            }
+            if (current != null) {
+                Chunk chunk = chunks.get(current).join();
+                if (!chunk.addPluginChunkTicket(plugin)) return null;
+                active = new Active(placed, List.copyOf(byChunk.get(current)), chunk);
             }
             return expected;
         });
@@ -136,11 +170,16 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     static boolean restored(List<Footprint> footprints, Chunk chunk) {
+        return matchesFootprints(footprints, null, chunk);
+    }
+
+    private static boolean matchesFootprints(List<Footprint> footprints, Placed placed, Chunk chunk) {
         if (chunk == null || !chunk.isLoaded()) return false;
         var anchor = new Anchor(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
         var terrain = new LinkedHashMap<Cell, String>();
         var removed = new HashSet<UUID>();
-        String tower = footprints.getFirst().placed().tower().id().toString();
+        State current = placed == null ? null : placed.placement().intent().after();
+        String tower = (current == null ? footprints.getFirst().placed() : current).tower().id().toString();
         for (var footprint : footprints) {
             if (!anchor.equals(footprint.anchor())) return false;
             var drop = footprint.drop();
@@ -159,17 +198,46 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 }
             }
         }
-        var entities = chunk.getEntities();
-        if (Arrays.stream(entities).anyMatch(entity -> removed.contains(entity.getUniqueId())
-                || tower.equals(entity.getPersistentDataContainer().get(STRUCTURE_TOWER, PersistentDataType.STRING))
-                || entity instanceof Item item && tower.equals(item.getItemStack().getPersistentDataContainer()
-                        .get(ITEM_TOWER, PersistentDataType.STRING)))) return false;
+        Component visual = null;
+        if (current != null) {
+            if (!anchor.equals(anchor(current))) return false;
+            for (var component : current.components()) {
+                if (component.kind() == ComponentKind.BLOCK) {
+                    terrain.put(new Cell(component.world(), component.x(), component.y(), component.z()),
+                            component.expectedState());
+                } else {
+                    visual = component;
+                }
+            }
+            if (visual == null) return false;
+        }
+        boolean found = false;
+        for (var entity : chunk.getEntities()) {
+            if (removed.contains(entity.getUniqueId())) return false;
+            if (visual != null && visual.entity().equals(entity.getUniqueId())) {
+                if (found || !PaperStructureEffects.matchesPublishedVisual(entity, visual, current.tower(),
+                        placed.placement().intent().id(), placed.helmet())) return false;
+                found = true;
+            } else if (tower.equals(entity.getPersistentDataContainer().get(STRUCTURE_TOWER, PersistentDataType.STRING))
+                    || entity instanceof Item item && tower.equals(item.getItemStack().getPersistentDataContainer()
+                            .get(ITEM_TOWER, PersistentDataType.STRING))) return false;
+        }
+        if (visual != null && !found) return false;
         for (var entry : terrain.entrySet()) {
             Cell cell = entry.getKey();
             String actual = chunk.getBlock(cell.x() & 15, cell.y(), cell.z() & 15).getBlockData().getAsString();
             if (!actual.equals(entry.getValue())) return false;
         }
         return true;
+    }
+
+    /** Recheck on the owner immediately before handing the reservation to the gameplay routes. */
+    public boolean recheckPlaced() {
+        return active == null || matchesFootprints(active.footprints(), active.placement(), active.chunk());
+    }
+
+    public State placedState() {
+        return active == null ? null : active.placement().placement().intent().after();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -184,6 +252,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     public void close() {
         closed = true;
         holder = null;
+        if (active != null) {
+            active.chunk().removePluginChunkTicket(plugin);
+            active = null;
+        }
         HandlerList.unregisterAll(this);
     }
 }
