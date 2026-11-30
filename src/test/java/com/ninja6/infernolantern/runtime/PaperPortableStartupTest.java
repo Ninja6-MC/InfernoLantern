@@ -22,18 +22,42 @@ class PaperPortableStartupTest {
     void restoredFootprintRequiresOriginalTerrainAndAbsentStagedVisual() {
         UUID world = UUID.randomUUID();
         UUID visual = UUID.randomUUID();
+        var footprints = List.of(new PaperPortableStartup.Footprint(2,
+                placed(world, UUID.randomUUID(), visual, "minecraft:air"), null));
+        assertTrue(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:air")));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:iron_block")));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:air", entity(visual))));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(UUID.randomUUID(), "minecraft:air")));
+    }
+
+    @Test
+    void reusedCellUsesLatestTerrainAndChecksEntitiesFromBothCycles() {
+        UUID world = UUID.randomUUID();
+        UUID tower = UUID.randomUUID();
+        UUID firstVisual = UUID.randomUUID();
+        UUID secondVisual = UUID.randomUUID();
+        UUID firstDrop = UUID.randomUUID();
+        UUID secondDrop = UUID.randomUUID();
+        var footprints = List.of(
+                new PaperPortableStartup.Footprint(2, placed(world, tower, firstVisual, "minecraft:air"),
+                        new Ground(firstDrop, world, 0, 0, UUID.randomUUID(), "active")),
+                new PaperPortableStartup.Footprint(8, placed(world, tower, secondVisual, "minecraft:cave_air"),
+                        new Ground(secondDrop, world, 0, 0, UUID.randomUUID(), "active")));
+        assertTrue(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:cave_air")));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:air")));
+        for (var leftover : List.of(firstVisual, secondVisual, firstDrop, secondDrop)) {
+            assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:cave_air", entity(leftover))));
+        }
+    }
+
+    private static State placed(UUID world, UUID tower, UUID visual, String terrain) {
         var base = new Position(world, 4, 70, 5, "north");
-        var placed = new State(new Tower(UUID.randomUUID(), "test", 0, 100, Form.COMPACT, 2, 1, null,
+        return new State(new Tower(tower, "test", 0, 100, Form.COMPACT, 2, 1, null,
                 base, false, false, 0, 0), null, List.of(
                 new Component("base", ComponentKind.BLOCK, world, 4, 70, 5,
-                        "minecraft:air", "minecraft:iron_block", null, null),
+                        terrain, "minecraft:iron_block", null, null),
                 new Component("visual", ComponentKind.ENTITY, world, 4, 70, 5,
                         null, null, visual, "minecraft:armor_stand")));
-
-        assertTrue(PaperPortableStartup.restored(placed, null, chunk(world, "minecraft:air")));
-        assertFalse(PaperPortableStartup.restored(placed, null, chunk(world, "minecraft:iron_block")));
-        assertFalse(PaperPortableStartup.restored(placed, null, chunk(world, "minecraft:air", entity(visual))));
-        assertFalse(PaperPortableStartup.restored(placed, null, chunk(UUID.randomUUID(), "minecraft:air")));
     }
 
     private static Chunk chunk(UUID world, String state, Entity... entities) {

@@ -514,7 +514,7 @@ public final class SqliteRepository {
         require(CampaignDelivery.KIND.equals(intent.kind())||!campaignOwnsTower(intent.towerId()),"Campaign delivery still owns the identity");
         TowerSnapshot tower=ownedTower(intent.towerId(),intent.expectedRowVersion(),null);Tower before=tower.state().tower(),after=intent.after().tower();
         if(portableWitness!=null&&!CampaignDelivery.KIND.equals(intent.kind())){
-            require(NativePortableCustody.admits(intent,tower.state()),"Operation is outside the native portable custody flow");
+            require(NativePortableCustody.admits(connection,intent,tower.state()),"Operation is outside the native portable custody flow");
         }
         boolean managed=catalogManaged(before.variantId());
         if(STRUCTURE_BLAST.equals(intent.kind())||STRUCTURE_EXIT_BLAST.equals(intent.kind())){
