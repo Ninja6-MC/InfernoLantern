@@ -5,6 +5,7 @@ import com.destroystokyo.paper.event.player.PlayerRecipeBookClickEvent;
 import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.MAX_PAGE;
@@ -63,6 +64,7 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
     private final Consumer<Runnable> onOwner;
     private final PaperItemIdentity identity = new PaperItemIdentity();
     private final Map<UUID, CampaignDelivery> deliveries = new HashMap<>();
+    private final Map<UUID, CommitPermit> saveWitnesses = new HashMap<>();
     private boolean ready;
     private boolean closed;
     private long revision;
@@ -83,6 +85,8 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
         owner();
         if (closed) return CompletableFuture.completedFuture(false);
         ready = false;
+        saveWitnesses.values().forEach(CommitPermit::revoke);
+        saveWitnesses.clear();
         long expected = ++revision;
         var installed = new CompletableFuture<Boolean>();
         repository.outstandingCampaignDeliveries(CAPTURE_LIMIT).whenComplete((items, failure) -> {
@@ -145,6 +149,21 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
 
     private static boolean exactStage(ItemStack item, CampaignDelivery delivery) {
         return !empty(item) && Arrays.equals(item.serializeAsBytes(), delivery.staged().copy());
+    }
+
+    CommitPermit armSaveWitness(Player player, CampaignDelivery delivery) {
+        owner();
+        if (!ready || closed || !player.isConnected() || !delivery.recipient().equals(player.getUniqueId())
+                || !delivery.session().equals(sessions.currentSession(player))
+                || !delivery.equals(deliveries.get(delivery.tower()))) return null;
+        var permit = new CommitPermit();
+        return saveWitnesses.putIfAbsent(delivery.tower(), permit) == null ? permit : null;
+    }
+
+    void disarmSaveWitness(CampaignDelivery delivery, CommitPermit permit) {
+        owner();
+        permit.revoke();
+        saveWitnesses.remove(delivery.tower(), permit);
     }
 
     private static boolean empty(ItemStack item) {
@@ -271,6 +290,11 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void death(PlayerDeathEvent event) {
+        for (CampaignDelivery delivery : deliveries.values()) {
+            if (!delivery.recipient().equals(event.getEntity().getUniqueId())) continue;
+            CommitPermit permit = saveWitnesses.remove(delivery.tower());
+            if (permit != null) permit.revoke();
+        }
         if (event.getKeepInventory()) return;
         var drops = event.getDrops().iterator();
         while (drops.hasNext()) {
@@ -302,6 +326,8 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
         owner();
         closed = true;
         ready = false;
+        saveWitnesses.values().forEach(CommitPermit::revoke);
+        saveWitnesses.clear();
         deliveries.clear();
         HandlerList.unregisterAll(this);
     }

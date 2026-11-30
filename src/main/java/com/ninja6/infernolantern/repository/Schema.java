@@ -44,6 +44,13 @@ final class Schema {
         initialize(c,APPLICATION_ID);
     }
     static void initialize(Connection c,int applicationId)throws SQLException{
+        initialize(c,applicationId,true);
+    }
+    /** The native owner already matched the immutable store and retained its startup lock. */
+    static void initializeMatchedNative(Connection c)throws SQLException{
+        initialize(c,NATIVE_APPLICATION_ID,false);
+    }
+    private static void initialize(Connection c,int applicationId,boolean catalogOnly)throws SQLException{
         int app=pragma(c,"application_id"),version=pragma(c,"user_version");
         boolean empty;
         try(var s=c.createStatement();var r=s.executeQuery("SELECT count(*)"+USER_OBJECTS)){empty=r.next()&&r.getInt(1)==0;}
@@ -52,7 +59,7 @@ final class Schema {
         if(version>0){
             verifyMigrations(c,version);
             verifyTables(c,version);
-            if(applicationId==NATIVE_APPLICATION_ID)requireCatalogOnly(c);
+            if(applicationId==NATIVE_APPLICATION_ID&&catalogOnly)requireCatalogOnly(c);
         } else if(app==applicationId&&!empty)throw new SQLException("Missing migration metadata");
         c.setAutoCommit(false);
         try(var s=c.createStatement()){

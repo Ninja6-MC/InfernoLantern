@@ -9,7 +9,9 @@ import org.bukkit.entity.Player;
 
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 /** Approved command surface. A validated runtime owner must explicitly supply the award service. */
 public final class CampaignAwardCommand {
@@ -20,6 +22,7 @@ public final class CampaignAwardCommand {
     private final OverrideSessions sessions;
     private final Executor owner;
     private CampaignAwards awards;
+    private Function<CampaignAwards.Result, CompletableFuture<CampaignAwards.Result>> finish;
 
     public CampaignAwardCommand(Server server,OverrideSessions sessions,Executor owner) {
         this.server=Objects.requireNonNull(server);
@@ -29,8 +32,14 @@ public final class CampaignAwardCommand {
 
     /** Bind only after the shared catalog, item lifecycle, and session readiness are in service. */
     public void bind(CampaignAwards service){
+        bind(service,CompletableFuture::completedFuture);
+    }
+
+    public void bind(CampaignAwards service,
+                      Function<CampaignAwards.Result, CompletableFuture<CampaignAwards.Result>> afterAward){
         requireOwner();
         if(awards!=null)throw new IllegalStateException("Campaign awards are already bound");
+        finish=Objects.requireNonNull(afterAward);
         awards=Objects.requireNonNull(service);
     }
 
@@ -38,6 +47,7 @@ public final class CampaignAwardCommand {
         requireOwner();
         if(awards!=null)awards.close();
         awards=null;
+        finish=null;
     }
 
     public boolean available(CommandSender sender){return sender.hasPermission(PERMISSION);}
@@ -57,7 +67,8 @@ public final class CampaignAwardCommand {
         UUID recipient=recipient(args[2]);
         if(recipient==null){sender.sendMessage("No exact known player matched that name.");return;}
         CommitPermit authority=session==null?new CommitPermit():session.connectionPermit();
-        service.award(args[1],recipient,authority).whenCompleteAsync((result,failure)->{
+        var afterAward=finish;
+        service.award(args[1],recipient,authority).thenCompose(afterAward).whenCompleteAsync((result,failure)->{
             if(awards!=service||!available(sender)||actor!=null&&!session.id().equals(sessions.currentSession(actor)))return;
             if(failure!=null){sender.sendMessage("The award result is unavailable. Check the stored receipt before retrying.");return;}
             sender.sendMessage(switch(result.stop()){

@@ -2,6 +2,7 @@ package com.ninja6.infernolantern;
 
 import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.award.CampaignAwardCommand;
+import com.ninja6.infernolantern.award.CampaignAwards;
 import com.ninja6.infernolantern.prototype.RenderingPrototype;
 import com.ninja6.infernolantern.prototype.PrototypeBucketGuard;
 import com.ninja6.infernolantern.prototype.PrototypeCellGuard;
@@ -12,12 +13,15 @@ import com.ninja6.infernolantern.item.PaperItemFreeze;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.runtime.PaperHeldReservationGuard;
+import com.ninja6.infernolantern.runtime.PaperNativeGameplay;
+import com.ninja6.infernolantern.runtime.PaperPortableStartup;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryException.CommitRevoked;
 import com.ninja6.infernolantern.scheduling.PaperWorldScheduler;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Listener;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -26,8 +30,10 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
@@ -46,6 +52,9 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     private OverrideSessions override;
     private CampaignAwardCommand awards;
     private NativeCatalogRuntime nativeCatalog;
+    private PaperNativeGameplay gameplay;
+    private PaperPortableStartup custodyStartup;
+    private CompactSettings compactSettings;
     private PaperHeldReservationGuard nativeHeldGuard;
     private PaperItemFreeze nativeFreeze;
     private JavaPackConfig javaPackConfig;
@@ -60,7 +69,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        if (!startRuntime(getConfig().getBoolean("native-catalog.enabled"), this::startNativeCatalog, this::startPrototypes)) return;
+        if (!startRuntime(getConfig().getBoolean("native-catalog.enabled"), ignored -> startNativeCatalog(
+                new PaperItemFreeze(this::gameplayReady)), this::startPrototypes)) return;
         override = new OverrideSessions();
         override.start(getServer().getOnlinePlayers());
         getServer().getPluginManager().registerEvents(override, this);
@@ -76,6 +86,11 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     private void startNativeCatalog(PaperItemFreeze freeze) {
         nativeFreeze = freeze;
         configureJavaPack();
+        compactSettings = readCompactSettings();
+        if (compactSettings != null) {
+            custodyStartup = new PaperPortableStartup(this);
+            getServer().getPluginManager().registerEvents(custodyStartup, this);
+        }
         Path directory = getDataFolder().toPath();
         var cleanup = installNativePreservation(directory, freeze, listener -> getServer().getPluginManager().registerEvents(listener, this));
         nativeScheduler = new PaperWorldScheduler(this);
@@ -94,15 +109,59 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(heldGuard, this);
         nativeCatalog = new NativeCatalogRuntime(directory, cleanup, catalogIo, nativeScheduler,
                 javaPackConfig != null && javaPackConfig.localOverride(),
-                cells -> dispatch.check(() -> heldGuard.publish(cells)));
+                cells -> dispatch.check(() -> heldGuard.publish(cells)), custodyStartup);
         nativeCatalog.startup().thenAccept(result -> dispatch.check(() -> {
+            if (custodyStartup != null) custodyStartup.close();
             updateJavaPacks(result);
             if (result != NativeCatalogRuntime.Result.PUBLISHED) {
                 getLogger().warning("Native catalog startup did not publish. Check the catalog and storage status.");
+            } else {
+                startCompactGameplay();
             }
             return true;
         }));
     }
+
+    private record CompactSettings(Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider) {}
+
+    private CompactSettings readCompactSettings() {
+        final String key = "native-catalog.compact-gameplay";
+        if (!getConfig().getBoolean(key + ".enabled")) return null;
+        try {
+            Object provider = getConfig().get(key + ".protection-provider");
+            var configured = getConfig().getConfigurationSection(key + ".campaigns");
+            if (javaPackConfig == null || !(provider instanceof String name)
+                    || !name.matches("[A-Za-z0-9_.-]{1,64}") || configured == null) {
+                throw new IllegalArgumentException("Compact gameplay requires Java pack, protection and campaign settings");
+            }
+            Map<String, Object> campaignFields = new HashMap<>();
+            configured.getValues(false).forEach((id, fields) -> campaignFields.put(id,
+                    fields instanceof ConfigurationSection section ? section.getValues(false) : fields));
+            var campaigns = CampaignAwards.parse(campaignFields);
+            if (campaigns.size() != 1 || campaigns.values().iterator().next().quantity() != 1) {
+                throw new IllegalArgumentException("Compact gameplay requires one single-item campaign");
+            }
+            return new CompactSettings(campaigns, name);
+        } catch (IllegalArgumentException invalid) {
+            getLogger().warning("Native compact gameplay configuration rejected. Check Java pack, protection and campaign settings.");
+            return null;
+        }
+    }
+
+    private void startCompactGameplay() {
+        if (compactSettings == null || javaPacks == null || gameplay != null) return;
+        try {
+            gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
+                    () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(), catalogIo);
+            gameplay.start();
+        } catch (RuntimeException unavailable) {
+            if (gameplay != null) gameplay.close();
+            gameplay = null;
+            getLogger().warning("Native compact gameplay could not start.");
+        }
+    }
+
+    private boolean gameplayReady() { return gameplay != null && gameplay.ready(); }
 
     private void configureJavaPack() {
         javaPackConfig = null;
@@ -244,6 +303,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (gameplay != null) gameplay.close();
+        if (custodyStartup != null) custodyStartup.close();
         if (awards != null) awards.close();
         if (override != null) override.close();
         if (nativeHeldGuard != null) nativeHeldGuard.close();
@@ -261,6 +322,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         nativeScheduler = null;
         catalogIo = null;
         nativeFreeze = null;
+        gameplay = null;
+        custodyStartup = null;
         items = null;
         prototype = null;
     }
@@ -276,6 +339,10 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         }
         if (nativeCatalog == null) {
             sender.sendMessage("Native catalog mode is disabled. Select it in config.yml and restart.");
+            return;
+        }
+        if (compactSettings != null) {
+            sender.sendMessage("Restart to publish catalog changes in compact gameplay mode.");
             return;
         }
         CommitPermit authority = new CommitPermit();
@@ -364,7 +431,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             }
             case "status" -> {
                 if (!sender.hasPermission("infernolantern.admin.status")) sender.sendMessage("You do not have permission to inspect status.");
-                else if (nativeCatalog != null) sender.sendMessage("Native runtime: " + nativeCatalog.status()
+                else if (nativeCatalog != null) sender.sendMessage("Native runtime: " + nativeCatalog.status(gameplayReady())
                         + ". Java pack delivery: " + (javaPacks == null ? javaPackStatus : javaPacks.status()) + ".");
                 else sender.sendMessage("Rendering prototype: " + (getConfig().getBoolean("prototype.enabled") ? "enabled" : "disabled")
                         + "; active fixtures=" + prototype.count() + "; cleanup cells=" + prototype.pendingCleanupCells() + prototype.combatStatus() + ". Runtime feasibility evidence pending. Item prototype: " + items.status() + ".");

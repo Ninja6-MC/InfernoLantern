@@ -269,10 +269,18 @@ public final class PaperStructureEffects implements WorldEffects {
         Ground ground=null;
         if(dropping){
             Cell base=cell(0,0,0);available(base);
+            Location dropLocation = new Location(world(), base.x() + 0.5, base.y() + 0.5, base.z() + 0.5);
+            if (r.action() == Action.BREAK) {
+                // A staged item inside the still-solid compact base is pushed away by Paper even without gravity.
+                Cell headroom = cell(0, 1, 0);
+                available(headroom);
+                if (!air(Bukkit.createBlockData(state(headroom)).getMaterial())) return null;
+                dropLocation.setY(headroom.y() + 0.5);
+            }
             ItemToken token=new ItemToken(ItemToken.SCHEMA,before.state().tower().variantId(),r.tower(),Math.incrementExact(r.generation()));
             ItemStack item=identity.create(appearance,token,groundPolicy);
             if(identity.read(item).filter(token::equals).isEmpty())return null;
-            stagedDrop=world().dropItem(new Location(world(),base.x()+.5,base.y()+.5,base.z()+.5),item,e->{
+            stagedDrop=world().dropItem(dropLocation,item,e->{
                 e.setCanPlayerPickup(false);e.setCanMobPickup(false);e.setInvulnerable(true);e.setGravity(false);e.setUnlimitedLifetime(true);e.setVelocity(new org.bukkit.util.Vector());
                 e.getPersistentDataContainer().set(STAGED,PersistentDataType.BYTE,(byte)1);
                 e.getPersistentDataContainer().set(PaperItemIdentity.OPERATION,PersistentDataType.STRING,r.operation().toString());

@@ -33,8 +33,9 @@ public final class SqliteRepository {
     private Connection connection;
     private String validatedEngineVersion;
     private final Thread worker;
-    private final boolean catalogOnly;
+    private final boolean nativeStore;
     private final Consumer<HeldReservations> onHeld;
+    private final NativePortableCustody.Witness portableWitness;
 
     /** A verified startup projection. Closing releases the owner's read lease asynchronously. */
     public static final class HeldReservations {
@@ -59,10 +60,12 @@ public final class SqliteRepository {
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
     }
-    private SqliteRepository(Path file,int capacity,boolean catalogOnly,Consumer<HeldReservations> onHeld) {
+    private SqliteRepository(Path file,int capacity,boolean nativeStore,Consumer<HeldReservations> onHeld,
+            NativePortableCustody.Witness portableWitness) {
         if(capacity<1||capacity>100_000)throw new IllegalArgumentException("Queue capacity");
-        this.catalogOnly=catalogOnly;
+        this.nativeStore=nativeStore;
         this.onHeld=onHeld;
+        this.portableWitness=portableWitness;
         queue=new ArrayBlockingQueue<>(capacity);
         observationSlots=new Semaphore(capacity);
         worker=new Thread(()->run(file),"infernolantern-repository");
@@ -70,21 +73,26 @@ public final class SqliteRepository {
         worker.start();
     }
     public static CompletableFuture<SqliteRepository> open(Path file,int queueCapacity) {
-        return open(file,queueCapacity,false,null);
+        return open(file,queueCapacity,false,null,null);
     }
     /** Dedicated native store. Gameplay writes remain closed upstream until their routes are bound. */
     public static CompletableFuture<SqliteRepository> openCatalogOnly(Path file,int queueCapacity) {
-        return open(file,queueCapacity,true,null);
+        return open(file,queueCapacity,true,null,null);
     }
     /** The observer owns closure for each delivered hold, even if publication is rejected. */
     public static CompletableFuture<SqliteRepository> openCatalogOnly(Path file,int queueCapacity,
             Consumer<HeldReservations> observer) {
-        return open(file,queueCapacity,true,Objects.requireNonNull(observer));
+        return open(file,queueCapacity,true,Objects.requireNonNull(observer),null);
     }
-    private static CompletableFuture<SqliteRepository> open(Path file,int queueCapacity,boolean catalogOnly,
-            Consumer<HeldReservations> observer) {
+    /** The dedicated native owner may reopen only catalog state or independently matched portable custody. */
+    public static CompletableFuture<SqliteRepository> openNativePortable(Path file,int queueCapacity,
+            Consumer<HeldReservations> observer,NativePortableCustody.Witness witness) {
+        return open(file,queueCapacity,true,observer,Objects.requireNonNull(witness));
+    }
+    private static CompletableFuture<SqliteRepository> open(Path file,int queueCapacity,boolean nativeStore,
+            Consumer<HeldReservations> observer,NativePortableCustody.Witness witness) {
         Objects.requireNonNull(file);
-        try { return new SqliteRepository(file.toAbsolutePath(),queueCapacity,catalogOnly,observer).ready; }
+        try { return new SqliteRepository(file.toAbsolutePath(),queueCapacity,nativeStore,observer,witness).ready; }
         catch(RuntimeException e) { return CompletableFuture.failedFuture(e); }
     }
     private void run(Path file) {
@@ -93,9 +101,9 @@ public final class SqliteRepository {
         Path registeredOwner=null;
         try {
             Path parent=file.getParent();
-            boolean existingNative=catalogOnly&&NativeStoreFiles.checkStartupPaths(file);
+            boolean existingNative=nativeStore&&NativeStoreFiles.checkStartupPaths(file);
             if(parent!=null)Files.createDirectories(parent);
-            if(catalogOnly){
+            if(nativeStore){
                 Path owner=parent.toRealPath().resolve(file.getFileName()+".owner");
                 if(!NATIVE_OWNERS.add(owner))throw new IOException("Native storage already has an owner");
                 registeredOwner=owner;
@@ -116,6 +124,8 @@ public final class SqliteRepository {
                     if(!hold.cells().isEmpty())reservations.release.join();
                     return;
                 }
+                if(inspect&&portableWitness!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
+                    throw new IOException("Native database changed during startup inspection");
                 NativeStoreFiles.prepare(file,nativeOwner,candidate->{
                     try(var initialized=PrivateSqlite.open(candidate)){
                         Schema.initialize(initialized,Schema.NATIVE_APPLICATION_ID);
@@ -128,7 +138,8 @@ public final class SqliteRepository {
                 if(!rows.next())throw new SQLException("Missing validated SQLite version");
                 validatedEngineVersion=rows.getString(1);
             }
-            Schema.initialize(connection,catalogOnly?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
+            if(portableWitness!=null)Schema.initializeMatchedNative(connection);
+            else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
             ready.complete(this);
             while(fatal==null) {
@@ -154,6 +165,11 @@ public final class SqliteRepository {
             try {
                 Schema.inspectNative(inspection);
             } catch(NativeStartupHold hold){
+                if(hold.reason()==NativeStartupHold.Reason.RECORDED_STATE&&portableWitness!=null
+                        &&NativePortableCustody.matches(file,inspection,portableWitness)){
+                    validateStoredRows();
+                    return null;
+                }
                 var cells=onHeld!=null&&Files.size(file)<=NativeReservationSnapshot.MAX_DATABASE_BYTES
                         ?NativeReservationSnapshot.inspect(inspection).orElse(null):null;
                 return new ExistingHold(hold,cells);
@@ -190,7 +206,7 @@ public final class SqliteRepository {
         connection.setAutoCommit(false);
         try {
             T result=action.call();
-            if(catalogOnly)Schema.requireCatalogOnly(connection);
+            if(nativeStore&&portableWitness==null)Schema.requireCatalogOnly(connection);
             // Revocation may win while the request waits for the SQLite writer or executes SQL.
             if(permit!=null)permit.requireValid();
             connection.commit();
@@ -281,6 +297,11 @@ public final class SqliteRepository {
         }
         return submit(()->transaction(()->{
             CatalogSnapshot current=loadCatalog();require(current.equals(expected),"Catalog publication changed");
+            if(portableWitness!=null&&!configuration.equals(current.configuration())){
+                try(var query=connection.createStatement();var rows=query.executeQuery("SELECT 1 FROM towers LIMIT 1")){
+                    require(!rows.next(),"Catalog change needs portable custody review");
+                }
+            }
             observationCatalog=new Object();
             var existing=new HashMap<String,Variant>();for(Variant v:current.variants())existing.put(v.id(),v);
             var all=new TreeSet<String>(existing.keySet());all.addAll(wanted.keySet());
@@ -492,6 +513,9 @@ public final class SqliteRepository {
         if(existing!=null){require(allowReceipt,"Operation is already admitted");require(existing.intent().equals(intent),"Operation identity reused with different intent");return existing;}
         require(CampaignDelivery.KIND.equals(intent.kind())||!campaignOwnsTower(intent.towerId()),"Campaign delivery still owns the identity");
         TowerSnapshot tower=ownedTower(intent.towerId(),intent.expectedRowVersion(),null);Tower before=tower.state().tower(),after=intent.after().tower();
+        if(portableWitness!=null&&!CampaignDelivery.KIND.equals(intent.kind())){
+            require(NativePortableCustody.admits(intent,tower.state()),"Operation is outside the native portable custody flow");
+        }
         boolean managed=catalogManaged(before.variantId());
         if(STRUCTURE_BLAST.equals(intent.kind())||STRUCTURE_EXIT_BLAST.equals(intent.kind())){
             var recipe=RecoveryEnvelope.decode(intent.effects()).orElse(null);
@@ -834,9 +858,16 @@ public final class SqliteRepository {
                         "Campaign receipt identity mismatch");
                 return existing;
             }
+            if(portableWitness!=null){
+                require(quantity==1,"Native portable custody supports one award item");
+                try(var query=connection.createStatement();var rows=query.executeQuery("SELECT 1 FROM awards LIMIT 1")){
+                    require(!rows.next(),"Native portable custody already has an award");
+                }
+            }
             require(loadCatalog().revision()==catalogRevision,"Catalog changed before award registration");
             Variant variant=loadVariant(variantId);
             require(variant!=null&&catalogManaged(variantId),"Missing managed campaign variant");
+            if(portableWitness!=null)require(variant.status()==VariantStatus.ACTIVE,"Native portable variant is inactive");
             try(var p=statement("SELECT 1 FROM awards WHERE source_key=? AND recipient=? LIMIT 1",source,recipient);
                     var rows=p.executeQuery()){
                 require(!rows.next(),"Existing award provenance requires review");

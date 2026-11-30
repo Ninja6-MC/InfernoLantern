@@ -96,10 +96,9 @@ item harness. It does not adopt historical award rows, modify their quantities o
 items. Older builds reject the future schema. Preserve the evidence before considering
 migration and do not open preserved test data with this candidate for live acceptance.
 
-The command, service and Paper inventory adapter are available for an explicit shared
-runtime binding. The current plugin entry point reports awards unavailable until that
-binding. A production owner must supply the published catalog, known player sessions,
-authorized pending-resume scheduling, exact appearance and pack readiness, and the
-production item lifecycle, persistent interaction fence, and independent save reconciliation. The prototype remains separate.
+The [native Java compact mode](CORE_RUNTIME.md#native-java-compact-flow) binds the
+command to one configured single-item campaign. It uses the published catalog,
+Java pack readiness, the Paper inventory fence, and an independent player-save
+reader on the pinned Paper build. Catalog-only and prototype modes leave campaign awards unavailable.
 Local SQLite and Paper-adapter tests do not establish live crash recovery or client
 acceptance.

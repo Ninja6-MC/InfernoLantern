@@ -5,6 +5,7 @@ import com.ninja6.infernolantern.pack.PackPlan;
 import com.ninja6.infernolantern.prototype.PrototypeLedger.CleanupInspection;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryException;
+import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteRepository.HeldReservations;
@@ -31,6 +32,7 @@ import java.util.function.Supplier;
 /** Owns one catalog-only native store and serializes startup and reload. */
 public final class NativeCatalogRuntime implements AutoCloseable {
     public enum Result { PUBLISHED, REJECTED, UNAVAILABLE, BUSY }
+    public record Owner(SqliteRepository repository, CatalogService catalog) {}
 
     public record JavaPack(PackPlan plan, CommitPermit availability, boolean localOverride) {
         public JavaPack(PackPlan plan, CommitPermit availability) {
@@ -72,10 +74,17 @@ public final class NativeCatalogRuntime implements AutoCloseable {
 
     public NativeCatalogRuntime(Path directory, CleanupInspection cleanup, Executor io, WorldScheduler scheduler,
             boolean localJavaOverride, Function<Set<Cell>, CompletableFuture<Boolean>> publishReservations) {
+        this(directory, cleanup, io, scheduler, localJavaOverride, publishReservations, null);
+    }
+
+    public NativeCatalogRuntime(Path directory, CleanupInspection cleanup, Executor io, WorldScheduler scheduler,
+            boolean localJavaOverride, Function<Set<Cell>, CompletableFuture<Boolean>> publishReservations,
+            NativePortableCustody.Witness witness) {
         this(directory, cleanup, io, scheduler,
                 () -> BundledModels.load(localJavaOverride ? directory.resolve(JavaTextureOverride.FILE) : null),
                 observer -> {
                     Path store = directory.resolve("native-runtime/lanterns.db");
+                    if (witness != null) return SqliteRepository.openNativePortable(store, QUEUE_CAPACITY, observer, witness);
                     return publishReservations == null ? SqliteRepository.openCatalogOnly(store, QUEUE_CAPACITY)
                             : SqliteRepository.openCatalogOnly(store, QUEUE_CAPACITY, observer);
                 }, publishReservations);
@@ -118,6 +127,11 @@ public final class NativeCatalogRuntime implements AutoCloseable {
     }
 
     public CompletableFuture<Result> startup() { return startup; }
+
+    /** A gameplay owner can bind only after both storage admission and catalog publication. */
+    public Owner owner() {
+        return state == State.PUBLISHED ? new Owner(opening.join(), service.join()) : null;
+    }
 
     private synchronized void acceptReservations(HeldReservations held,
             Function<Set<Cell>, CompletableFuture<Boolean>> publishReservations) {
@@ -244,6 +258,10 @@ public final class NativeCatalogRuntime implements AutoCloseable {
     }
 
     public String status() {
+        return status(false);
+    }
+
+    public String status(boolean gameplayReady) {
         return switch (state) {
             case OPENING -> "opening";
             case CLEANUP_BLOCKED -> cleanupStatus();
@@ -257,7 +275,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
             case UNPUBLISHED -> "no published catalog for this startup";
             case PUBLISHED -> "catalog published";
             case CLOSED -> "closed";
-        } + "; native gameplay unavailable";
+        } + (gameplayReady && state == State.PUBLISHED ? "; native compact gameplay ready" : "; native gameplay unavailable");
     }
 
     private String reservationStatus() {

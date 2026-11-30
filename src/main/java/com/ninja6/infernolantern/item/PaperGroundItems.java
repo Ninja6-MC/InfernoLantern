@@ -36,11 +36,16 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     private boolean closed;
     public PaperGroundItems(JavaPlugin plugin, SqliteRepository repository, ItemLifecycle lifecycle, WorldScheduler scheduler,
                             Function<String, GroundPolicy> policies) {
+        this(plugin, repository, lifecycle, scheduler, policies, true);
+    }
+    /** Lets a shared runtime register the specific interaction router before the generic guard. */
+    public PaperGroundItems(JavaPlugin plugin, SqliteRepository repository, ItemLifecycle lifecycle, WorldScheduler scheduler,
+                            Function<String, GroundPolicy> policies, boolean registerListener) {
         this.plugin = Objects.requireNonNull(plugin); this.lifecycle = Objects.requireNonNull(lifecycle);
         this.repository = Objects.requireNonNull(repository);
         this.scheduler = Objects.requireNonNull(scheduler); this.policies = Objects.requireNonNull(policies);
         Bukkit.getOnlinePlayers().forEach(p -> sessions.put(p.getUniqueId(), UUID.randomUUID()));
-        plugin.getServer().getPluginManager().registerEvents(this, plugin);
+        if (registerListener) plugin.getServer().getPluginManager().registerEvents(this, plugin);
         // Chunk/entity load notifications handle later availability; never scan/load all saved chunks.
         for (World world : Bukkit.getWorlds()) for (Chunk chunk : world.getLoadedChunks())
             for (Entity entity : chunk.getEntities()) if (entity instanceof Item item) inspectLoaded(item);
