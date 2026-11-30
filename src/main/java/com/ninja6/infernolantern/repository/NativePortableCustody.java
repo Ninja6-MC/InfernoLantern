@@ -1,5 +1,7 @@
 package com.ninja6.infernolantern.repository;
 
+import com.ninja6.infernolantern.catalog.CatalogCodec;
+import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 
 import java.io.IOException;
@@ -21,8 +23,9 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 /** Read-only expectation for the single-award compact lifecycle. */
 public final class NativePortableCustody {
     private static final List<String> RETRIEVAL = List.of(CampaignDelivery.KIND, "structure-place", "structure-break", "item-pickup");
-    private static final int MAX_COMPENSATED_PLACEMENTS = 16;
-    private static final int MAX_HISTORY = RETRIEVAL.size() + MAX_COMPENSATED_PLACEMENTS;
+    private static final int MAX_RETRIES = 16;
+    private static final int MAX_HISTORY = RETRIEVAL.size() + MAX_RETRIES;
+    private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final List<String> EMPTY_TABLES = List.of("ground_representations", "manifest_components",
             "structure_cells", "repair_escrows", "catalog_award_holds");
@@ -112,7 +115,8 @@ public final class NativePortableCustody {
                 return Optional.empty();
             }
             towerId = uuid(row, "id");
-            require("PORTABLE".equals(row.getObject("form")) && row.getObject("active_operation") == null
+            Object form = row.getObject("form");
+            require(("PORTABLE".equals(form) || "LOST".equals(form)) && row.getObject("active_operation") == null
                     && row.getObject("hp") instanceof Number && row.getObject("maximum_hp") instanceof Number);
             for (String field : List.of("generation", "deployment_revision", "light", "defence",
                     "expand_after", "repair_after", "row_version")) integer(row, field);
@@ -120,10 +124,21 @@ public final class NativePortableCustody {
         }
         var tower = SqliteRepository.loadTower(connection, towerId);
         require(tower != null && tower.mutationReady());
-        var award = readAward(connection, tower.state().tower());
-        var journal = readHistory(connection, tower);
+        var award = readAward(connection);
+        boolean pending = tower.state().tower().form() == Form.LOST;
+        require(award.status() == (pending ? AwardStatus.PENDING : AwardStatus.DELIVERED)
+                && tower.state().tower().variantId().equals(award.variantId())
+                && towerId.equals(CampaignDelivery.towerId(award.id(), 0)));
+        verifyAwardLink(connection, award, towerId);
+        var definition = verifyProgress(connection, award, pending ? 0 : 1, pending ? towerId : null);
+        var dormant = new State(new Tower(towerId, definition.id(), 0, definition.maximumHp(), Form.LOST,
+                0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
+        var journal = readHistory(connection, tower, award, dormant);
+        if (pending) return Optional.empty();
+
         var history = journal.completed();
-        var delivery = verifyAward(history.getFirst(), award, towerId);
+        var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
+        require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
         for (Operation rollback : journal.rollbacks()) verifyPlacementRollback(rollback, delivery);
         if (history.size() == 1) {
             return Optional.of(new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower,
@@ -163,43 +178,44 @@ public final class NativePortableCustody {
                 }
             }
         }
-        verifyProgress(connection, award, 0);
+        verifyProgress(connection, award, 0, null);
     }
 
-    private static Award readAward(Connection connection, Tower tower) throws Exception {
-        var award = readAward(connection);
-        require(award.status() == AwardStatus.DELIVERED && tower.variantId().equals(award.variantId())
-                && tower.id().equals(CampaignDelivery.towerId(award.id(), 0)));
+    private static void verifyAwardLink(Connection connection, Award award, UUID tower) throws Exception {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM award_towers LIMIT 2")) {
             require(row.next() && uuid(row, "award_id").equals(award.id())
-                    && uuid(row, "tower_id").equals(tower.id()) && !row.next());
+                    && uuid(row, "tower_id").equals(tower) && !row.next());
         }
-        verifyProgress(connection, award, 1);
-        return award;
     }
 
-    private static void verifyProgress(Connection connection, Award award, int delivered) throws Exception {
+    private static Definition verifyProgress(Connection connection, Award award, int delivered, UUID nextTower) throws Exception {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM campaign_progress LIMIT 2")) {
             require(row.next() && uuid(row, "award_id").equals(award.id()) && integer(row, "delivered") == delivered
-                    && row.getObject("next_tower") == null && row.getObject("operation_id") == null && !row.next());
+                    && (nextTower == null ? row.getObject("next_tower") == null : uuid(row, "next_tower").equals(nextTower))
+                    && row.getObject("operation_id") == null && !row.next());
         }
-        try (var query = connection.prepareStatement("SELECT 1 FROM variants v JOIN catalog_managed_variants m"
+        try (var query = connection.prepareStatement("SELECT v.payload_version, v.definition FROM variants v JOIN catalog_managed_variants m"
                 + " ON v.id=m.variant_id WHERE v.id=? AND v.status='ACTIVE'")) {
             query.setString(1, award.variantId());
             try (var row = query.executeQuery()) {
                 require(row.next());
+                var definition = CatalogCodec.definition(new Document(Math.toIntExact(integer(row, "payload_version")),
+                        text(row, "definition")));
+                require(definition.id().equals(award.variantId()));
+                return definition;
             }
         }
     }
 
     private record History(List<Operation> completed, List<Operation> rollbacks) {}
 
-    private static History readHistory(Connection connection, TowerSnapshot tower) throws Exception {
+    private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant) throws Exception {
         var operations = new ArrayList<Operation>(RETRIEVAL.size());
         var rollbacks = new ArrayList<Operation>();
-        State state = null;
+        int cancellations = 0;
+        State state = dormant;
         long expectedVersion = 0;
         try (var query = connection.prepareStatement("SELECT id,tower_id,kind,phase,expected_version,expected_generation,"
                      + "expected_revision,row_version,effects_version,typeof(before_state) AS before_type,"
@@ -211,21 +227,27 @@ public final class NativePortableCustody {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     int index = operations.size();
-                    require(index + rollbacks.size() < MAX_HISTORY && index < RETRIEVAL.size()
+                    require(index + rollbacks.size() + cancellations < MAX_HISTORY && index < RETRIEVAL.size()
                             && RETRIEVAL.get(index).equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
-                    boolean compensated = "ROLLED_BACK".equals(rows.getObject("phase"));
+                    boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
                     long receiptVersion = integer(rows, "row_version");
-                    if (compensated) {
-                        require(index == 1 && rollbacks.size() < MAX_COMPENSATED_PLACEMENTS
-                                && (receiptVersion == 2 || receiptVersion == 3));
+                    if (rolledBack) {
+                        require(cancellations + rollbacks.size() < MAX_RETRIES
+                                && (index == 0 && receiptVersion == 2 || index == 1 && (receiptVersion == 2 || receiptVersion == 3)));
                     } else {
                         require("COMPLETE".equals(rows.getObject("phase")) && receiptVersion == (index == 0 ? 3 : 2));
                     }
                     var op = readOperation(connection, rows, index, expectedVersion);
-                    require(state == null || state.equals(op.before()));
-                    if (compensated) {
-                        rollbacks.add(op);
+                    require(state.equals(op.before()));
+                    if (rolledBack) {
+                        if (index == 0) {
+                            require(NO_WRITE.equals(op.evidence()));
+                            verifyCampaignTransition(op, award, dormant);
+                            cancellations++;
+                        } else {
+                            rollbacks.add(op);
+                        }
                     } else {
                         operations.add(op);
                         state = op.intent().after();
@@ -234,7 +256,10 @@ public final class NativePortableCustody {
                 }
             }
         }
-        require(operations.size() == 1 || operations.size() == RETRIEVAL.size());
+        boolean pending = award.status() == AwardStatus.PENDING;
+        require(pending ? cancellations > 0 && operations.isEmpty()
+                : operations.size() == 1 || operations.size() == RETRIEVAL.size());
+        require(award.rowVersion() == 2L * cancellations + (pending ? 0 : 2));
         require(tower.state().equals(state) && expectedVersion == tower.rowVersion());
         return new History(operations, rollbacks);
     }
@@ -271,19 +296,14 @@ public final class NativePortableCustody {
                 && "minecraft:armor_stand".equals(component.entityType())).count() == 1);
     }
 
-    private static CampaignDelivery verifyAward(Operation op, Award award, UUID tower) throws IOException {
-        Tower before = op.before().tower(), after = op.intent().after().tower();
+    private static CampaignDelivery verifyCampaignTransition(Operation op, Award award, State dormant) throws IOException {
+        Tower before = dormant.tower();
+        var issued = new Tower(before.id(), before.variantId(), 0, before.maximumHp(), Form.PORTABLE, 1, 0,
+                null, null, before.light(), before.defence(), 0, 0);
         CampaignDelivery delivery = CampaignDelivery.decode(op.intent().effects());
-        require(delivery.award().equals(award.id()) && delivery.tower().equals(tower)
+        require(delivery.award().equals(award.id()) && delivery.tower().equals(before.id())
                 && delivery.operation().equals(op.intent().id()) && delivery.recipient().equals(award.recipient())
-                && before.form() == Form.LOST && before.generation() == 0 && after.form() == Form.PORTABLE
-                && after.generation() == 1 && after.deploymentRevision() == 0 && before.deploymentRevision() == 0
-                && before.variantId().equals(award.variantId()) && after.variantId().equals(award.variantId())
-                && before.hp() == 0 && after.hp() == 0 && before.maximumHp() == after.maximumHp()
-                && before.light() == after.light() && before.defence() == after.defence()
-                && before.expandAfter() == 0 && after.expandAfter() == 0
-                && before.repairAfter() == 0 && after.repairAfter() == 0
-                && op.evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
+                && op.before().equals(dormant) && op.intent().after().equals(new State(issued, null, List.of())));
         return delivery;
     }
 
