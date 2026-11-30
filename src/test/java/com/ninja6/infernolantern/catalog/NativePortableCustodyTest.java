@@ -264,25 +264,73 @@ class NativePortableCustodyTest {
         }
     }
 
-    @Test void retryLimitDoesNotStrandADormantAward() throws Exception {
+    @Test void noWriteCancellationsDoNotBlockADormantAwardOrUsePhysicalHistoryCapacity() throws Exception {
         var file = directory.resolve("lanterns.db");
         var repo = open(file, checkpoint -> fail("A fresh store has no physical custody"));
-        CampaignProgress exhausted;
+        CampaignProgress cancelled;
         try {
             var pending = register(repo);
             for (int attempt = 0; attempt < 16; attempt++) pending = cancel(repo, pending);
-            exhausted = pending;
-            assertThrows(ExecutionException.class, () -> deliver(repo, exhausted, true));
-            assertEquals(exhausted, get(repo.campaignAward(exhausted.award().id())).orElseThrow());
+            cancelled = pending;
         } finally {
             get(repo.closeAsync());
         }
         var reopened = open(file, checkpoint -> fail("A cancelled delivery must not create physical custody"));
+        CampaignProgress later;
         try {
-            assertEquals(exhausted, get(reopened.campaignAward(exhausted.award().id())).orElseThrow());
+            var pending = get(reopened.campaignAward(cancelled.award().id())).orElseThrow();
+            assertEquals(cancelled, pending);
+            for (int attempt = 16; attempt < 32; attempt++) pending = cancel(reopened, pending);
+            later = pending;
         } finally {
             get(reopened.closeAsync());
         }
+        var retried = open(file, checkpoint -> fail("A cancelled delivery must not create physical custody"));
+        CampaignDelivery delivered;
+        try {
+            assertEquals(later, get(retried.campaignAward(later.award().id())).orElseThrow());
+            delivered = deliver(retried, later, true);
+            assertEquals(cancelled.nextTower(), delivered.tower());
+            retrieve(retried, delivered.tower());
+            retrieve(retried, delivered.tower());
+        } finally {
+            get(retried.closeAsync());
+        }
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var portable = open(file, checkpoint::complete);
+        try {
+            var saved = get(checkpoint);
+            assertEquals(delivered.tower(), saved.tower().state().tower().id());
+            assertEquals(7, saved.tower().state().tower().generation());
+            assertEquals(78, saved.tower().rowVersion());
+            assertEquals(7, saved.history().size());
+            assertEquals(2, saved.cycles().size());
+        } finally {
+            get(portable.closeAsync());
+        }
+    }
+
+    @Test void malformedTailOfNoWriteHistoryCannotReachTheWitness() throws Exception {
+        var file = directory.resolve("lanterns.db");
+        var repo = open(file, checkpoint -> fail("A fresh store has no physical custody"));
+        UUID last;
+        try {
+            var pending = register(repo);
+            for (int attempt = 0; attempt < 16; attempt++) pending = cancel(repo, pending);
+            var proof = delivery(pending, 0);
+            get(repo.beginCampaignDelivery(pending, proof, 1, permit()));
+            get(repo.cancelCampaignDelivery(proof));
+            last = proof.operation();
+        } finally {
+            get(repo.closeAsync());
+        }
+        try (var database = SqliteTestConnections.open(file);
+             var edit = database.prepareStatement("UPDATE operations SET evidence=? WHERE id=?")) {
+            edit.setString(1, "Unrecognized cancellation evidence");
+            edit.setString(2, last.toString());
+            assertEquals(1, edit.executeUpdate());
+        }
+        assertPreservedHold(file, checkpoint -> fail("Unrecognized cancellation must not reach the witness"));
     }
 
     @Test void uncertainRetryAfterNoWriteCancellationRemainsHeld() throws Exception {
@@ -349,15 +397,19 @@ class NativePortableCustodyTest {
         }
     }
 
-    @Test void compensatedSecondPlacementUsesThePrecedingPickupSlot() throws Exception {
+    @Test void compensatedPlacementUsesTheLatestExactMovedSourceUntilTheNextPickup() throws Exception {
         var file = directory.resolve("lanterns.db");
         var repo = open(file, checkpoint -> fail("A fresh store has no physical custody"));
         var secondActive = new ResourceBytes(new byte[]{4});
+        var newHolder = UUID.randomUUID();
+        Operation priorRollback;
         Operation rollback;
+        CampaignDelivery delivery;
         try {
-            var delivery = award(repo, true);
+            delivery = award(repo, true);
             retrieve(repo, delivery.tower());
-            rollback = rollbackPlacement(repo, delivery.tower(), COMPENSATED, false, secondActive, 4);
+            priorRollback = rollbackPlacement(repo, delivery.tower(), COMPENSATED, false, secondActive, ACTOR, 5);
+            rollback = rollbackPlacement(repo, delivery.tower(), COMPENSATED, false, secondActive, newHolder, 6);
         } finally {
             get(repo.closeAsync());
         }
@@ -366,12 +418,26 @@ class NativePortableCustodyTest {
         try {
             var saved = get(checkpoint);
             assertEquals(4, saved.tower().state().tower().generation());
-            assertEquals(4, saved.slot());
-            assertEquals(List.of(rollback), saved.rollbacks());
+            assertEquals(newHolder, saved.holder());
+            assertEquals(6, saved.slot());
+            assertEquals(GROUND, saved.item());
+            assertEquals(List.of(priorRollback, rollback), saved.rollbacks());
             assertEquals(secondActive, RecoveryEnvelope.decode(rollback.intent().effects())
                     .orElseThrow().inventory().bytes());
+            retrieve(reopened, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), secondActive, 6, GROUND, 7);
         } finally {
             get(reopened.closeAsync());
+        }
+        var secondCheckpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var completed = open(file, secondCheckpoint::complete);
+        try {
+            var saved = get(secondCheckpoint);
+            assertEquals(7, saved.tower().state().tower().generation());
+            assertEquals(ACTOR, saved.holder());
+            assertEquals(7, saved.slot());
+            assertEquals(List.of(priorRollback, rollback), saved.rollbacks());
+        } finally {
+            get(completed.closeAsync());
         }
     }
 
@@ -387,13 +453,13 @@ class NativePortableCustodyTest {
         assertPreservedHold(file, checkpoint -> fail("Unverified rollback must not reach the witness"));
     }
 
-    @Test void truncatedCompensationHistoryCannotReachTheWitness() throws Exception {
+    @Test void legacyCompensationOverflowCannotReachTheWitness() throws Exception {
         var file = directory.resolve("lanterns.db");
         var repo = open(file, checkpoint -> fail("A fresh store has no physical custody"));
         Operation last;
         try {
             var delivery = deliver(repo, cancel(repo, register(repo)), true);
-            for (int attempt = 0; attempt < 14; attempt++) {
+            for (int attempt = 0; attempt < 15; attempt++) {
                 rollbackPlacement(repo, delivery.tower(), COMPENSATED, false);
             }
             last = rollbackPlacement(repo, delivery.tower(), COMPENSATED, false);
@@ -488,11 +554,11 @@ class NativePortableCustodyTest {
 
     private static Operation rollbackPlacement(SqliteRepository repo, UUID towerId,
             String evidence, boolean applied) throws Exception {
-        return rollbackPlacement(repo, towerId, evidence, applied, ACTIVE, 0);
+        return rollbackPlacement(repo, towerId, evidence, applied, ACTIVE, ACTOR, 0);
     }
 
     private static Operation rollbackPlacement(SqliteRepository repo, UUID towerId,
-            String evidence, boolean applied, ResourceBytes sourceBytes, int sourceSlot) throws Exception {
+            String evidence, boolean applied, ResourceBytes sourceBytes, UUID sourceActor, int sourceSlot) throws Exception {
         var before = get(repo.tower(towerId)).orElseThrow();
         var tower = before.state().tower();
         var position = new Position(WORLD, 4, 70, 4, "north");
@@ -503,7 +569,7 @@ class NativePortableCustodyTest {
         var after = new State(tower(tower, Form.COMPACT, tower.generation() + 1,
                 tower.deploymentRevision() + 1, position), null,
                 List.of(block, visual));
-        var source = new RecoveryEnvelope.Inventory(ACTOR, sourceSlot, sourceBytes, null);
+        var source = new RecoveryEnvelope.Inventory(sourceActor, sourceSlot, sourceBytes, null);
         var effects = RecoveryEnvelope.structure("structure-place", ANCHOR, new Document(1, "place"), source);
         var id = UUID.randomUUID();
         var intent = new Intent(id, towerId, before.rowVersion(), tower.generation(), tower.deploymentRevision(),

@@ -23,8 +23,8 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 /** Read-only expectation for the single-award compact lifecycle. */
 public final class NativePortableCustody {
     private static final List<String> COMPACT_CYCLE = List.of("structure-place", "structure-break", "item-pickup");
-    private static final int MAX_RETRIES = 16;
-    private static final int MAX_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_RETRIES;
+    private static final int MAX_COMPENSATED_PLACEMENTS = 16;
+    private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final List<String> EMPTY_TABLES = List.of("ground_representations", "manifest_components",
@@ -39,6 +39,7 @@ public final class NativePortableCustody {
     /**
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
      * A pickup witness must derive the resulting portable item from the source and final generation.
+     * A later compensated placement in that generation records the newest holder and slot.
      */
     public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
                              List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles) {
@@ -72,28 +73,28 @@ public final class NativePortableCustody {
         }
     }
 
-    static boolean admits(Intent intent, State before) {
+    static boolean admits(Connection connection, Intent intent, State before) throws SQLException {
         if (intent.kind().equals("structure-activation-review")) return intent.after().equals(before);
         long generation = before.tower().generation();
         if (generation == 0) return false;
         int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
-        long version = intent.expectedRowVersion();
-        // A terminal operation advances the tower twice. Reserve room for every remaining step
-        // before changing custody, including break and pickup when admitting a placement.
-        if (!COMPACT_CYCLE.get(step).equals(intent.kind()) || version % 2 != 0
-                || version / 2 > MAX_HISTORY - (COMPACT_CYCLE.size() - step)) return false;
+        if (!COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
         var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
-        return recipe != null && RecoveryEnvelope.supports(shape, recipe);
+        return recipe != null && RecoveryEnvelope.supports(shape, recipe) && hasPhysicalRoom(connection, step);
     }
 
-    /** Placement and award preparation can each produce another terminal rollback receipt. */
-    static boolean hasRetryRoom(Connection connection) throws SQLException {
-        try (var query = connection.prepareStatement(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM operations WHERE phase='ROLLED_BACK' LIMIT ?)")) {
-            query.setInt(1, MAX_RETRIES);
+    /** Reserve room for all remaining physical steps before changing custody. */
+    private static boolean hasPhysicalRoom(Connection connection, int step) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
+                FROM (SELECT kind,phase FROM operations WHERE NOT (kind=? AND phase='ROLLED_BACK') LIMIT ?)
+                """)) {
+            query.setString(1, CampaignDelivery.KIND);
+            query.setInt(2, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
-                return result.next() && result.getInt(1) < MAX_RETRIES;
+                return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
+                        && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
             }
         }
     }
@@ -161,15 +162,18 @@ public final class NativePortableCustody {
         var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
         require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
         var cycles = verifyCycles(history, delivery);
-        for (Operation rollback : journal.rollbacks()) verifyPlacementRollback(rollback, delivery, cycles);
-        if (cycles.isEmpty()) {
-            return Optional.of(new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower,
-                    history, journal.rollbacks(), cycles));
+        var pickup = cycles.isEmpty() ? null : cycles.getLast().pickupSource();
+        UUID holder = pickup == null ? delivery.recipient() : pickup.actor();
+        int slot = pickup == null ? delivery.slot() : pickup.slot();
+        for (Operation rollback : journal.rollbacks()) {
+            var source = verifyPlacementRollback(rollback, delivery);
+            if (rollback.before().tower().generation() == tower.state().tower().generation()) {
+                holder = source.actor();
+                slot = source.slot();
+            }
         }
-
-        var pickup = cycles.getLast().pickupSource();
-        return Optional.of(new Checkpoint(pickup.actor(), pickup.slot(),
-                pickup.bytes(), tower, history, journal.rollbacks(), cycles));
+        ResourceBytes item = pickup == null ? delivery.active() : pickup.bytes();
+        return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles));
     }
 
     private static List<Cycle> verifyCycles(List<Operation> history, CampaignDelivery delivery) throws IOException {
@@ -251,7 +255,7 @@ public final class NativePortableCustody {
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
-        int cancellations = 0;
+        long cancellations = 0;
         State state = dormant;
         long expectedVersion = 0;
         try (var query = connection.prepareStatement("SELECT id,tower_id,kind,phase,expected_version,expected_generation,"
@@ -259,34 +263,34 @@ public final class NativePortableCustody {
                      + "typeof(after_state) AS after_type,typeof(effects) AS effects_type,typeof(evidence) AS evidence_type,"
                      + "length(before_state) AS before_size,length(after_state) AS after_size,"
                      + "length(CAST(effects AS BLOB)) AS effects_size,length(CAST(evidence AS BLOB)) AS evidence_size"
-                     + " FROM operations ORDER BY expected_version LIMIT ?")) {
-            query.setInt(1, MAX_HISTORY + 1);
+                     + " FROM operations ORDER BY expected_version")) {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     int index = operations.size();
                     int step = (index - 1) % COMPACT_CYCLE.size();
                     String kind = index == 0 ? CampaignDelivery.KIND : COMPACT_CYCLE.get(step);
-                    require(index + rollbacks.size() + cancellations < MAX_HISTORY
+                    boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
+                    boolean noWrite = index == 0 && rolledBack;
+                    require((noWrite || index + rollbacks.size() < MAX_PHYSICAL_HISTORY)
                             && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
-                    boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
                     long receiptVersion = integer(rows, "row_version");
                     if (rolledBack) {
-                        require(cancellations + rollbacks.size() < MAX_RETRIES
-                                && (index == 0 && receiptVersion == 2 || step == 0 && (receiptVersion == 2 || receiptVersion == 3)));
+                        require(noWrite ? receiptVersion == 2
+                                : step == 0 && rollbacks.size() < MAX_COMPENSATED_PLACEMENTS
+                                        && (receiptVersion == 2 || receiptVersion == 3));
                     } else {
                         require("COMPLETE".equals(rows.getObject("phase")) && receiptVersion == (index == 0 ? 3 : 2));
                     }
                     var op = readOperation(connection, rows, index, expectedVersion);
                     require(state.equals(op.before()));
-                    if (rolledBack) {
-                        if (index == 0) {
-                            require(NO_WRITE.equals(op.evidence()));
-                            verifyCampaignTransition(op, award, dormant);
-                            cancellations++;
-                        } else {
-                            rollbacks.add(op);
-                        }
+                    if (noWrite) {
+                        // Verify the no-write prefix without retaining its rows in the physical history.
+                        require(NO_WRITE.equals(op.evidence()));
+                        verifyCampaignTransition(op, award, dormant);
+                        cancellations++;
+                    } else if (rolledBack) {
+                        rollbacks.add(op);
                     } else {
                         operations.add(op);
                         state = op.intent().after();
@@ -318,19 +322,14 @@ public final class NativePortableCustody {
         return op;
     }
 
-    private static void verifyPlacementRollback(Operation rollback, CampaignDelivery delivery, List<Cycle> cycles) throws IOException {
+    private static RecoveryEnvelope.Inventory verifyPlacementRollback(Operation rollback, CampaignDelivery delivery)
+            throws IOException {
         require(COMPENSATED.equals(rollback.evidence()));
         var source = shape(rollback).inventory();
-        require(source != null && source.deliveryOperation() == null);
-        long generation = rollback.before().tower().generation();
-        if (generation == 1) {
-            require(source.actor().equals(delivery.recipient()) && source.slot() == delivery.slot()
-                    && source.bytes().equals(delivery.active()));
-        } else {
-            int previous = Math.toIntExact((generation - 1) / COMPACT_CYCLE.size()) - 1;
-            var pickup = cycles.get(previous).pickupSource();
-            require(source.actor().equals(pickup.actor()) && source.slot() == pickup.slot());
-        }
+        require(source != null && source.slot() < 36 && source.deliveryOperation() == null);
+        if (rollback.before().tower().generation() == 1) require(source.bytes().equals(delivery.active()));
+        // The Paper witness compares a later rollback's source bytes to the exact item
+        // reconstructed from the previous pickup. The portable item may have moved in between.
         var placed = rollback.intent().after();
         var base = placed.tower().position();
         var components = placed.components();
@@ -341,6 +340,7 @@ public final class NativePortableCustody {
                 && !component.originalState().equals(component.expectedState())).count() == 1
                 && components.stream().filter(component -> component.kind() == ComponentKind.ENTITY
                 && "minecraft:armor_stand".equals(component.entityType())).count() == 1);
+        return source;
     }
 
     private static CampaignDelivery verifyCampaignTransition(Operation op, Award award, State dormant) throws IOException {

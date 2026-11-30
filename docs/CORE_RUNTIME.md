@@ -156,13 +156,16 @@ each placement consumed the exact item issued or retrieved before it, each
 recorded compact footprint is restored, and the recorded visuals and drops
 are absent. If cycles reuse a cell, the newest recorded original block state
 sets its expected terrain. A pending award can reopen for retry if delivery never began or every
-attempt was cancelled before writing to inventory. After compensation of a
-placement from the recorded portable slot, startup checks the restored
-footprint and absence of the staged visual. The 20-record restart inspection
-bound includes up to 16 no-write cancellations and compensated placements combined.
-The runtime admits a new placement only if the remaining journal capacity can
-hold a full cycle. Leave the portable
-item in its recorded slot before stopping. A restart with a placed structure,
+attempt was cancelled before writing to inventory. A compensated placement
+records the exact slot where the lantern was restored. Startup checks that
+slot when it is the latest custody record, the restored footprint, and the
+absence of the staged visual.
+
+The 20-record physical custody inspection bound includes up to 16 compensated
+placements. Proven no-write award cancellations remain in the journal and do
+not consume that physical history capacity. The runtime admits a new
+placement only if the remaining journal capacity can hold a full cycle.
+Leave the portable item in its recorded slot before stopping. A restart with a placed structure,
 a ground item, an unacknowledged delivery, a moved item, or uncertain evidence
 holds the store for review.
 Apply catalog changes before starting a flow. Catalog reload is unavailable in
