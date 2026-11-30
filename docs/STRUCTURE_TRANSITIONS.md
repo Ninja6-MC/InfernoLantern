@@ -1,6 +1,6 @@
 # Journaled Structure Transition Foundation
 
-Task #10 is **partial**. `StructureLifecycle` implements the transaction service and `PaperStructureEffects` supplies reusable owner-thread effects. The [native Java compact mode](CORE_RUNTIME.md#native-java-compact-flow) uses them for one compact placement and ordinary break. Expansion, compaction, and administrative recovery still require native integration. Configuration/catalog, access/session override and HP/repair modules own their respective policies. Task #9 and G1 acceptance remain open.
+Task #10 is **partial**. `StructureLifecycle` implements the transaction service and `PaperStructureEffects` supplies reusable owner-thread effects. The [native Java compact mode](CORE_RUNTIME.md#native-java-compact-flow) uses them for repeated compact placement and ordinary break. Expansion, compaction, and administrative recovery still require native integration. Configuration/catalog, access/session override and HP/repair modules own their respective policies. Task #9 and G1 acceptance remain open.
 
 Keep the quarantined test environment separate from the compact mode. Task #11 owns the recovery matrix and separately reviewed reconciliation implementation.
 

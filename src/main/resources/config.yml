@@ -2,7 +2,7 @@
 native-catalog:
   enabled: false
   compact-gameplay:
-    # One explicitly configured Java campaign and compact place/break/pickup cycle.
+    # One explicitly configured Java campaign with reusable compact lantern custody.
     enabled: false
     # Name of the plugin providing native structure protection decisions.
     protection-provider: ""

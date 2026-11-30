@@ -22,9 +22,9 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 
 /** Read-only expectation for the single-award compact lifecycle. */
 public final class NativePortableCustody {
-    private static final List<String> RETRIEVAL = List.of(CampaignDelivery.KIND, "structure-place", "structure-break", "item-pickup");
+    private static final List<String> COMPACT_CYCLE = List.of("structure-place", "structure-break", "item-pickup");
     private static final int MAX_RETRIES = 16;
-    private static final int MAX_HISTORY = RETRIEVAL.size() + MAX_RETRIES;
+    private static final int MAX_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_RETRIES;
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final List<String> EMPTY_TABLES = List.of("ground_representations", "manifest_components",
@@ -32,19 +32,24 @@ public final class NativePortableCustody {
 
     private NativePortableCustody() {}
 
+    /** The completed compact transitions and their captured inventory evidence. */
+    public record Cycle(Operation placement, Operation breaking, Operation pickup,
+                        RecoveryEnvelope.Inventory placementSource, RecoveryEnvelope.Inventory pickupSource) {}
+
     /**
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
      * A pickup witness must derive the resulting portable item from the source and final generation.
      */
     public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
-                             List<Operation> history, List<Operation> rollbacks) {
+                             List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles) {
         public Checkpoint {
             history = List.copyOf(history);
             rollbacks = List.copyOf(rollbacks);
+            cycles = List.copyOf(cycles);
         }
 
         public boolean retrieved() {
-            return history.size() == RETRIEVAL.size();
+            return !cycles.isEmpty();
         }
     }
 
@@ -70,11 +75,27 @@ public final class NativePortableCustody {
     static boolean admits(Intent intent, State before) {
         if (intent.kind().equals("structure-activation-review")) return intent.after().equals(before);
         long generation = before.tower().generation();
-        if (generation < 1 || generation >= RETRIEVAL.size()
-                || !RETRIEVAL.get((int) generation).equals(intent.kind())) return false;
+        if (generation == 0) return false;
+        int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
+        long version = intent.expectedRowVersion();
+        // A terminal operation advances the tower twice. Reserve room for every remaining step
+        // before changing custody, including break and pickup when admitting a placement.
+        if (!COMPACT_CYCLE.get(step).equals(intent.kind()) || version % 2 != 0
+                || version / 2 > MAX_HISTORY - (COMPACT_CYCLE.size() - step)) return false;
         var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
         return recipe != null && RecoveryEnvelope.supports(shape, recipe);
+    }
+
+    /** Placement and award preparation can each produce another terminal rollback receipt. */
+    static boolean hasRetryRoom(Connection connection) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM operations WHERE phase='ROLLED_BACK' LIMIT ?)")) {
+            query.setInt(1, MAX_RETRIES);
+            try (var result = query.executeQuery()) {
+                return result.next() && result.getInt(1) < MAX_RETRIES;
+            }
+        }
     }
 
     private static byte[] fingerprint(Path file) throws Exception {
@@ -139,20 +160,36 @@ public final class NativePortableCustody {
         var history = journal.completed();
         var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
         require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
-        for (Operation rollback : journal.rollbacks()) verifyPlacementRollback(rollback, delivery);
-        if (history.size() == 1) {
+        var cycles = verifyCycles(history, delivery);
+        for (Operation rollback : journal.rollbacks()) verifyPlacementRollback(rollback, delivery, cycles);
+        if (cycles.isEmpty()) {
             return Optional.of(new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower,
-                    history, journal.rollbacks()));
+                    history, journal.rollbacks(), cycles));
         }
 
-        var place = shape(history.get(1));
-        var broken = shape(history.get(2));
-        var pickup = shape(history.get(3));
-        require(place.inventory() != null && place.inventory().slot() < 36
-                && place.inventory().bytes().equals(delivery.active()) && place.anchor().equals(broken.anchor())
-                && pickup.inventory() != null && pickup.inventory().slot() < 36);
-        return Optional.of(new Checkpoint(pickup.inventory().actor(), pickup.inventory().slot(),
-                pickup.inventory().bytes(), tower, history, journal.rollbacks()));
+        var pickup = cycles.getLast().pickupSource();
+        return Optional.of(new Checkpoint(pickup.actor(), pickup.slot(),
+                pickup.bytes(), tower, history, journal.rollbacks(), cycles));
+    }
+
+    private static List<Cycle> verifyCycles(List<Operation> history, CampaignDelivery delivery) throws IOException {
+        var cycles = new ArrayList<Cycle>();
+        for (int at = 1; at < history.size(); at += COMPACT_CYCLE.size()) {
+            var placement = history.get(at);
+            var breaking = history.get(at + 1);
+            var pickup = history.get(at + 2);
+            var place = shape(placement);
+            var broken = shape(breaking);
+            var picked = shape(pickup);
+            require(place.inventory() != null && place.inventory().slot() < 36
+                    && picked.inventory() != null && picked.inventory().slot() < 36
+                    && place.anchor().equals(broken.anchor()) && place.anchor().equals(picked.anchor()));
+            if (at == 1) require(place.inventory().bytes().equals(delivery.active()));
+            // For later placements, the Paper witness reconstructs the preceding pickup's exact
+            // portable item from its captured ground item before comparing these source bytes.
+            cycles.add(new Cycle(placement, breaking, pickup, place.inventory(), picked.inventory()));
+        }
+        return List.copyOf(cycles);
     }
 
     private static Award readAward(Connection connection) throws Exception {
@@ -212,7 +249,7 @@ public final class NativePortableCustody {
     private record History(List<Operation> completed, List<Operation> rollbacks) {}
 
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant) throws Exception {
-        var operations = new ArrayList<Operation>(RETRIEVAL.size());
+        var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
         int cancellations = 0;
         State state = dormant;
@@ -227,14 +264,16 @@ public final class NativePortableCustody {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     int index = operations.size();
-                    require(index + rollbacks.size() + cancellations < MAX_HISTORY && index < RETRIEVAL.size()
-                            && RETRIEVAL.get(index).equals(rows.getObject("kind"))
+                    int step = (index - 1) % COMPACT_CYCLE.size();
+                    String kind = index == 0 ? CampaignDelivery.KIND : COMPACT_CYCLE.get(step);
+                    require(index + rollbacks.size() + cancellations < MAX_HISTORY
+                            && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
                     boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
                     long receiptVersion = integer(rows, "row_version");
                     if (rolledBack) {
                         require(cancellations + rollbacks.size() < MAX_RETRIES
-                                && (index == 0 && receiptVersion == 2 || index == 1 && (receiptVersion == 2 || receiptVersion == 3)));
+                                && (index == 0 && receiptVersion == 2 || step == 0 && (receiptVersion == 2 || receiptVersion == 3)));
                     } else {
                         require("COMPLETE".equals(rows.getObject("phase")) && receiptVersion == (index == 0 ? 3 : 2));
                     }
@@ -258,7 +297,7 @@ public final class NativePortableCustody {
         }
         boolean pending = award.status() == AwardStatus.PENDING;
         require(pending ? cancellations > 0 && operations.isEmpty()
-                : operations.size() == 1 || operations.size() == RETRIEVAL.size());
+                : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == 0);
         require(award.rowVersion() == 2L * cancellations + (pending ? 0 : 2));
         require(tower.state().equals(state) && expectedVersion == tower.rowVersion());
         return new History(operations, rollbacks);
@@ -279,11 +318,19 @@ public final class NativePortableCustody {
         return op;
     }
 
-    private static void verifyPlacementRollback(Operation rollback, CampaignDelivery delivery) throws IOException {
+    private static void verifyPlacementRollback(Operation rollback, CampaignDelivery delivery, List<Cycle> cycles) throws IOException {
         require(COMPENSATED.equals(rollback.evidence()));
         var source = shape(rollback).inventory();
-        require(source != null && source.actor().equals(delivery.recipient()) && source.slot() == delivery.slot()
-                && source.bytes().equals(delivery.active()) && source.deliveryOperation() == null);
+        require(source != null && source.deliveryOperation() == null);
+        long generation = rollback.before().tower().generation();
+        if (generation == 1) {
+            require(source.actor().equals(delivery.recipient()) && source.slot() == delivery.slot()
+                    && source.bytes().equals(delivery.active()));
+        } else {
+            int previous = Math.toIntExact((generation - 1) / COMPACT_CYCLE.size()) - 1;
+            var pickup = cycles.get(previous).pickupSource();
+            require(source.actor().equals(pickup.actor()) && source.slot() == pickup.slot());
+        }
         var placed = rollback.intent().after();
         var base = placed.tower().position();
         var components = placed.components();

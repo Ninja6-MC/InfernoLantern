@@ -515,6 +515,8 @@ public final class SqliteRepository {
         TowerSnapshot tower=ownedTower(intent.towerId(),intent.expectedRowVersion(),null);Tower before=tower.state().tower(),after=intent.after().tower();
         if(portableWitness!=null&&!CampaignDelivery.KIND.equals(intent.kind())){
             require(NativePortableCustody.admits(intent,tower.state()),"Operation is outside the native portable custody flow");
+            if(intent.kind().equals("structure-place"))
+                require(NativePortableCustody.hasRetryRoom(connection),"Native portable custody retry history is full");
         }
         boolean managed=catalogManaged(before.variantId());
         if(STRUCTURE_BLAST.equals(intent.kind())||STRUCTURE_EXIT_BLAST.equals(intent.kind())){
@@ -973,6 +975,8 @@ public final class SqliteRepository {
             require(expected.equals(current)&&current.award().status()==AwardStatus.PENDING&&current.operation()==null
                     &&current.award().recipient().equals(proof.recipient())&&current.plannedTower().equals(proof.tower()),
                     "Stale campaign admission");
+            if(portableWitness!=null)
+                require(NativePortableCustody.hasRetryRoom(connection),"Native portable custody retry history is full");
             require(loadCatalog().revision()==catalogRevision,"Catalog changed before delivery");
             Variant variant=loadVariant(current.award().variantId());
             require(variant!=null&&catalogManaged(variant.id())&&variant.status()==VariantStatus.ACTIVE,"Unavailable campaign variant");
