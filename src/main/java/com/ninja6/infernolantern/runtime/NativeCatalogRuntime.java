@@ -122,7 +122,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
                 if (state != State.CLEANUP_BLOCKED) setState(startupFailure(failure));
                 return CompletableFuture.completedFuture(Result.UNAVAILABLE);
             }
-            return publish(lifetime, () -> CompletableFuture.completedFuture(true), opening.join().resumedCompact());
+            return publish(lifetime, () -> CompletableFuture.completedFuture(true), opening.join().resumedWorldCustody());
         }).thenCompose(result -> result);
     }
 
@@ -133,14 +133,14 @@ public final class NativeCatalogRuntime implements AutoCloseable {
         return state == State.PUBLISHED ? new Owner(opening.join(), service.join()) : null;
     }
 
-    /** The startup reservation stays guarded when the placed handoff cannot prove custody. */
-    public synchronized void holdPlaced() {
+    /** Keep the native owner while the world startup handoff is on hold. */
+    public synchronized void holdWorldCustody() {
         if (state == State.CLOSED) return;
         lifetime.revoke();
         reservationStatus = ReservationStatus.GUARDED;
         state = State.RECORDS_BLOCKED;
         service.thenAccept(CatalogService::close);
-        opening.thenAccept(SqliteRepository::holdResumedCompact);
+        opening.thenAccept(SqliteRepository::holdResumedWorldCustody);
     }
 
     private synchronized void acceptReservations(HeldReservations held,
@@ -200,19 +200,19 @@ public final class NativeCatalogRuntime implements AutoCloseable {
     }
 
     private CompletableFuture<Result> publish(CommitPermit permit, Supplier<CompletableFuture<Boolean>> recheck,
-            boolean resumedCompact) {
+            boolean resumedWorldCustody) {
         return CompletableFuture.supplyAsync(() -> read(permit), io)
                 .thenCompose(text -> recheck.get().thenApply(allowed -> {
                     if (!allowed) throw new IllegalStateException("Reload authority changed");
                     return text;
                 }))
-                .thenComposeAsync(text -> service.thenCompose(catalog -> resumedCompact
+                .thenComposeAsync(text -> service.thenCompose(catalog -> resumedWorldCustody
                         ? catalog.resumeYaml(text, permit) : catalog.reloadYaml(text, permit)), io)
                 .handle((result, failure) -> {
                     try {
                         if (state == State.CLOSED) return Result.UNAVAILABLE;
-                        if (resumedCompact && (failure != null || !result.published() || !result.effectsReconciled())) {
-                            holdPlaced();
+                        if (resumedWorldCustody && (failure != null || !result.published() || !result.effectsReconciled())) {
+                            holdWorldCustody();
                             return Result.UNAVAILABLE;
                         }
                         if (storageFailure(failure)) {

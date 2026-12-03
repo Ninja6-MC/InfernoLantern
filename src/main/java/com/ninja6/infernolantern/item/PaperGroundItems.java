@@ -45,10 +45,10 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         this.repository = Objects.requireNonNull(repository);
         this.scheduler = Objects.requireNonNull(scheduler); this.policies = Objects.requireNonNull(policies);
         Bukkit.getOnlinePlayers().forEach(p -> sessions.put(p.getUniqueId(), UUID.randomUUID()));
-        if (registerListener) plugin.getServer().getPluginManager().registerEvents(this, plugin);
-        // Chunk/entity load notifications handle later availability; never scan/load all saved chunks.
-        for (World world : Bukkit.getWorlds()) for (Chunk chunk : world.getLoadedChunks())
-            for (Entity entity : chunk.getEntities()) if (entity instanceof Item item) inspectLoaded(item);
+        if (registerListener) {
+            plugin.getServer().getPluginManager().registerEvents(this, plugin);
+            inspectExistingDrops(null);
+        }
         pulse = Bukkit.getScheduler().runTaskTimer(plugin, this::physics, 1, 1);
     }
     private static ItemLifecycle.Effects checked(Function<ItemLifecycle.Claim, Boolean> apply, Function<ItemLifecycle.Claim, Boolean> verify) {
@@ -79,6 +79,23 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     public void inspectCommittedDrop(Item item) {
         if (!Bukkit.isPrimaryThread() || closed) throw new IllegalStateException("Ground adapter unavailable on owning thread");
         inspectLoaded(Objects.requireNonNull(item));
+    }
+
+    /** The startup witness has already matched the saved drop and its repository receipt. */
+    public void resumeCommittedDrop(Item item) {
+        if (!Bukkit.isPrimaryThread() || closed) throw new IllegalStateException("Ground adapter unavailable on owning thread");
+        item.setCanMobPickup(false);
+        trackPhysics(item);
+    }
+
+    /** Scan loaded chunks after startup has matched custody, leaving the witnessed drop untouched. */
+    public void inspectExistingDrops(UUID witnessed) {
+        if (!Bukkit.isPrimaryThread() || closed) throw new IllegalStateException("Ground adapter unavailable on owning thread");
+        for (World world : Bukkit.getWorlds()) for (Chunk chunk : world.getLoadedChunks()) {
+            for (Entity entity : chunk.getEntities()) {
+                if (entity instanceof Item item && !item.getUniqueId().equals(witnessed)) inspectLoaded(item);
+            }
+        }
     }
     private void inspectLoaded(Item item) {
         track(item);
@@ -114,7 +131,14 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         if (!identity.marked(item.getItemStack())) return;
         item.setCanMobPickup(false);
         if (item.getPersistentDataContainer().has(STAGED)) item.setUnlimitedLifetime(true);
-        else identity.read(item.getItemStack()).ifPresent(token -> item.setUnlimitedLifetime(!policy(token).despawns()));
+        else identity.read(item.getItemStack()).ifPresent(token -> {
+            boolean unlimited = !policy(token).despawns();
+            if (item.isUnlimitedLifetime() != unlimited) item.setUnlimitedLifetime(unlimited);
+        });
+        trackPhysics(item);
+    }
+
+    private void trackPhysics(Item item) {
         if (known.add(item.getUniqueId())) physics.add(item.getUniqueId());
     }
     /** Bounded technical work per tick; no gameplay item-count limit and no unrelated entities. */

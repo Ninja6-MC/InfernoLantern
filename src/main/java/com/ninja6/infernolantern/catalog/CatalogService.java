@@ -51,7 +51,7 @@ public final class CatalogService implements AutoCloseable {
         for(Definition definition:candidate.variants().values())validator.validate(definition);
         return candidate;
     }
-    /** Adopt the exact durable catalog while placed custody is still being admitted. */
+    /** Adopt the exact durable catalog while world custody is still being admitted. */
     public CompletableFuture<Reload> resumeYaml(String text,CommitPermit permit) {
         final Document expected;
         try {expected=CatalogCodec.candidate(validate(CatalogYaml.read(text)));}
@@ -60,7 +60,7 @@ public final class CatalogService implements AutoCloseable {
         return repository.catalog().thenCompose(saved->{
             permit.requireValid();
             if(saved.revision()==0||!expected.equals(saved.configuration()))
-                throw new RepositoryException.Conflict("Placed custody requires the saved catalog configuration");
+                throw new RepositoryException.Conflict("World custody requires the saved catalog configuration");
             return publishSnapshot(saved);
         }).whenComplete((result,failure)->busy.set(false));
     }

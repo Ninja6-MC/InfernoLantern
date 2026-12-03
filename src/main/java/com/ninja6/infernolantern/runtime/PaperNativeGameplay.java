@@ -29,7 +29,6 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** Owns the compact routes on the same repository and catalog as the native command. */
@@ -75,13 +74,16 @@ public final class PaperNativeGameplay implements AutoCloseable {
                 });
     }
 
-    public CompletableFuture<Boolean> start(State resumed, BooleanSupplier recheck) {
+    public CompletableFuture<Boolean> start(State resumed, PaperPortableStartup startup) {
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(fence, plugin);
         return fence.refresh().thenApply(installed -> {
-            if (closed || !installed || !recheck.getAsBoolean()) return false;
+            if (closed || !installed || !startup.recheckWorldCustody()) return false;
+            var dropped = startup.groundItem();
             compact.start(resumed);
+            ground.inspectExistingDrops(dropped == null ? null : dropped.getUniqueId());
             manager.registerEvents(ground, plugin);
+            if (dropped != null) ground.resumeCommittedDrop(dropped);
             command.bind(awards, this::finishAward);
             ready = true;
             return true;

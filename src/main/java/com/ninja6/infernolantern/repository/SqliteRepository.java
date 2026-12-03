@@ -28,13 +28,13 @@ public final class SqliteRepository {
     private volatile Object observationCatalog = new Object();
     private final CompletableFuture<SqliteRepository> ready = new CompletableFuture<>();
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
-    private final CompletableFuture<Void> compactHoldRelease = new CompletableFuture<>();
+    private final CompletableFuture<Void> worldCustodyHoldRelease = new CompletableFuture<>();
     private volatile boolean closing;
-    private boolean holdingCompact;
+    private boolean holdingWorldCustody;
     private volatile Throwable fatal;
     private Connection connection;
     private String validatedEngineVersion;
-    private boolean resumedCompact;
+    private boolean resumedWorldCustody;
     private final Thread worker;
     private final boolean nativeStore;
     private final Consumer<HeldReservations> onHeld;
@@ -141,7 +141,7 @@ public final class SqliteRepository {
                 if(!rows.next())throw new SQLException("Missing validated SQLite version");
                 validatedEngineVersion=rows.getString(1);
             }
-            if(resumedCompact)Schema.initializeResumedCompact(connection);
+            if(resumedWorldCustody)Schema.initializeResumedWorldCustody(connection);
             else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
@@ -152,12 +152,12 @@ public final class SqliteRepository {
                 boolean park;
                 synchronized(admission) {
                     if(closing&&queue.isEmpty())break;
-                    park=holdingCompact&&queue.isEmpty();
+                    park=holdingWorldCustody&&queue.isEmpty();
                 }
                 if(park) {
                     try {connection.close();connection=null;}
                     catch(SQLException unavailable){failure=unavailable;}
-                    compactHoldRelease.join();
+                    worldCustodyHoldRelease.join();
                     break;
                 }
             }
@@ -182,7 +182,7 @@ public final class SqliteRepository {
                 if(hold.reason()==NativeStartupHold.Reason.RECORDED_STATE&&portableWitness!=null
                         &&NativePortableCustody.matches(file,inspection,checkpoint->{
                             boolean matched=portableWitness.matches(checkpoint);
-                            resumedCompact=matched&&checkpoint.placed()!=null;
+                            resumedWorldCustody=matched&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
                             return matched;
                         })){
                     validateStoredRows();
@@ -202,7 +202,7 @@ public final class SqliteRepository {
         var future=new CompletableFuture<T>();
         synchronized(admission){
             if(closing||fatal!=null)future.completeExceptionally(new RepositoryException("Repository is closing or failed"));
-            else if(holdingCompact)future.completeExceptionally(new RepositoryException("Repository is on hold"));
+            else if(holdingWorldCustody)future.completeExceptionally(new RepositoryException("Repository is on hold"));
             else if(!queue.offer(new Job<>(action,future)))future.completeExceptionally(new RejectedExecutionException("Repository request queue is full; retry later"));
         }
         return future;
@@ -210,20 +210,20 @@ public final class SqliteRepository {
     /** Stop admission, drain accepted requests, then close on the database thread. Never join on a world thread. */
     public CompletableFuture<Void> closeAsync() {
         synchronized(admission){closing=true;}
-        compactHoldRelease.complete(null);
+        worldCustodyHoldRelease.complete(null);
         observations.keySet().forEach(this::invalidateObservations);
         return closed;
     }
 
     /** Stop database access while preserving the native owner lock until the Paper guard closes. */
-    public void holdResumedCompact() {
-        if(!resumedCompact)throw new IllegalStateException("No resumed compact custody");
-        synchronized(admission) {holdingCompact=true;}
+    public void holdResumedWorldCustody() {
+        if(!resumedWorldCustody)throw new IllegalStateException("No resumed world custody");
+        synchronized(admission) {holdingWorldCustody=true;}
         observations.keySet().forEach(this::invalidateObservations);
     }
 
     /** Immutable startup diagnostic, published with the successfully opened repository. */
-    public boolean resumedCompact() { return resumedCompact; }
+    public boolean resumedWorldCustody() { return resumedWorldCustody; }
 
     public String validatedEngineVersion(){return validatedEngineVersion;}
     public int queuedRequests() {return queue.size();}

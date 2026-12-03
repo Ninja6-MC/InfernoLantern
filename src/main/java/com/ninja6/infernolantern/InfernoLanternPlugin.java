@@ -153,32 +153,33 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     private void startCompactGameplay() {
         var startup = custodyStartup;
         var resumed = startup == null ? null : startup.placedState();
+        boolean worldCustody = startup != null && startup.hasWorldCustody();
         if (compactSettings == null || javaPacks == null || gameplay != null) {
             if (startup != null) startup.close();
-            if (resumed != null) holdCompactStartup();
+            if (worldCustody) holdCompactStartup();
             return;
         }
-        if (resumed == null) startup.close();
+        if (!worldCustody) startup.close();
         try {
             gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
                     () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(), catalogIo);
             var dispatch = catalogDispatch;
             var guard = nativeHeldGuard;
-            gameplay.start(resumed, startup::recheckPlaced).whenComplete((ready, failure) -> dispatch.check(() -> {
+            gameplay.start(resumed, startup).whenComplete((ready, failure) -> dispatch.check(() -> {
                 startup.close();
                 if (failure == null && Boolean.TRUE.equals(ready)) {
-                    if (resumed != null) guard.publish(Set.of());
+                    if (worldCustody) guard.publish(Set.of());
                 } else {
                     gameplay.close();
                     gameplay = null;
-                    if (resumed != null) holdCompactStartup();
+                    if (worldCustody) holdCompactStartup();
                     getLogger().warning("Native compact gameplay startup failed.");
                 }
                 return true;
             }));
         } catch (RuntimeException unavailable) {
             startup.close();
-            if (resumed != null) holdCompactStartup();
+            if (worldCustody) holdCompactStartup();
             if (gameplay != null) gameplay.close();
             gameplay = null;
             getLogger().warning("Native compact gameplay could not start.");
@@ -186,7 +187,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     }
 
     private void holdCompactStartup() {
-        nativeCatalog.holdPlaced();
+        nativeCatalog.holdWorldCustody();
         updateJavaPacks(NativeCatalogRuntime.Result.UNAVAILABLE);
     }
 
