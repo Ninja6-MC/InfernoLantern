@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.catalog;
 
+import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
@@ -22,6 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ninja6.infernolantern.catalog.CatalogTestSupport.*;
@@ -149,7 +151,7 @@ class NativePortableCustodyTest {
         Operation placement;
         try {
             var delivery = award(repo, true);
-            placement = completeNativePlacement(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, newActor, 7));
+            placement = completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, newActor, 7));
         } finally {
             get(repo.closeAsync());
         }
@@ -160,10 +162,10 @@ class NativePortableCustodyTest {
         });
         byte[] settled = Files.readAllBytes(file);
         var inspected = open(file, saved -> saved.placed() != null);
-        assertTrue(inspected.resumedCompact());
+        assertTrue(inspected.resumedWorldCustody());
         try {
             get(inspected.catalog());
-            inspected.holdResumedCompact();
+            inspected.holdResumedWorldCustody();
             assertThrows(ExecutionException.class, () -> get(inspected.catalog()));
             assertThrows(ExecutionException.class, () -> open(file, saved -> saved.placed() != null));
         } finally {
@@ -199,7 +201,7 @@ class NativePortableCustodyTest {
         try {
             var delivery = award(repo, true);
             retrieve(repo, delivery.tower());
-            completeNativePlacement(repo, nativePlacementIntent(repo, delivery.tower(), position, secondActive, ACTOR, 8));
+            completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, secondActive, ACTOR, 8));
         } finally {
             get(repo.closeAsync());
         }
@@ -216,6 +218,211 @@ class NativePortableCustodyTest {
             assertEquals(8, saved.placed().source().slot());
         } finally {
             get(reopened.closeAsync());
+        }
+    }
+
+    @Test void reopensTheExactSettledGroundDropAndFinishesPickup() throws Exception {
+        var file = directory.resolve("settled-drop.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+        var position = new Position(WORLD, 20, 70, 4, "north");
+        UUID placer = UUID.randomUUID();
+        Operation placement;
+        Operation breaking;
+        try {
+            var delivery = award(repo, true);
+            placement = completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, placer, 7));
+            breaking = completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
+        } finally {
+            get(repo.closeAsync());
+        }
+        assertPreservedHold(file, checkpoint -> checkpoint.dropped() == null);
+        byte[] settled = Files.readAllBytes(file);
+        var inspected = open(file, checkpoint -> checkpoint.dropped() != null);
+        try {
+            assertTrue(inspected.resumedWorldCustody());
+            get(inspected.catalog());
+        } finally {
+            get(inspected.closeAsync());
+        }
+        assertArrayEquals(settled, Files.readAllBytes(file));
+
+        var observed = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, observed::complete);
+        try {
+            var saved = get(observed);
+            assertEquals(3, saved.history().size());
+            assertFalse(saved.retrieved());
+            assertNull(saved.placed());
+            assertEquals(placement, saved.dropped().placement().placement());
+            assertEquals(HELMET, saved.dropped().placement().helmet());
+            assertEquals(breaking, saved.dropped().breaking());
+            assertEquals(breaking.intent().after(), saved.tower().state());
+            assertEquals(placer, saved.holder());
+            assertEquals(7, saved.slot());
+            assertEquals(ACTIVE, saved.item());
+            pickUp(reopened, breaking.intent().towerId(), position, GROUND, 4);
+        } finally {
+            get(reopened.closeAsync());
+        }
+        get(open(file, saved -> saved.retrieved() && saved.dropped() == null && GROUND.equals(saved.item())).closeAsync());
+    }
+
+    @Test void commitsIntentionalDespawnOfAResumedDropOnceWithoutReissuingTheAward() throws Exception {
+        var file = directory.resolve("despawn.db");
+        var position = new Position(WORLD, 20, 70, 4, "north");
+        var created = open(file, checkpoint -> fail("An empty store has no native custody"));
+        CampaignDelivery delivery;
+        try {
+            delivery = award(created, true);
+            completeNativeStructure(created, nativePlacementIntent(created, delivery.tower(), position, ACTIVE, ACTOR, 0));
+            completeNativeStructure(created, nativeBreakIntent(created, delivery.tower()));
+        } finally {
+            get(created.closeAsync());
+        }
+        var repo = open(file, checkpoint -> checkpoint.dropped() != null);
+        var owner = new Owner();
+        try (var lifecycle = new ItemLifecycle(repo, owner)) {
+            var settled = get(repo.tower(delivery.tower())).orElseThrow();
+            var tower = settled.state().tower();
+            UUID drop = settled.state().ground().entity();
+            var present = new AtomicBoolean(true);
+            var effects = new ItemLifecycle.Effects() {
+                @Override public boolean apply(ItemLifecycle.Claim claim) {
+                    owner.assertOwner();
+                    assertEquals(drop, claim.operation().before().ground().entity());
+                    assertTrue(present.compareAndSet(true, false), "The physical drop must be removed only once");
+                    return true;
+                }
+
+                @Override public boolean verify(ItemLifecycle.Claim claim) {
+                    owner.assertOwner();
+                    return !present.get();
+                }
+            };
+            for (String reason : List.of("damage-VOID", "external-removal-DESPAWN", "Despawn")) {
+                var rejected = lossRequest(tower, drop, anchor(position), reason);
+                assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(rejected, effects)).outcome());
+                assertTrue(get(repo.operation(rejected.operation())).isEmpty());
+            }
+            var wrongChunk = lossRequest(tower, drop, ANCHOR, "despawn");
+            assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(wrongChunk, effects)).outcome());
+            assertTrue(get(repo.operation(wrongChunk.operation())).isEmpty());
+            assertEquals(settled, get(repo.tower(delivery.tower())).orElseThrow());
+            assertTrue(present.get());
+
+            var request = lossRequest(tower, drop, anchor(position), "despawn");
+            var committed = owner.drain(lifecycle.execute(request, effects));
+            assertEquals(ItemLifecycle.Outcome.COMMITTED, committed.outcome());
+            assertEquals(committed, owner.drain(lifecycle.execute(request, effects)));
+            var stale = lossRequest(tower, drop, anchor(position), "despawn");
+            assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(stale, effects)).outcome());
+            assertFalse(present.get());
+            assertTrue(get(repo.operation(stale.operation())).isEmpty());
+            var lost = get(repo.tower(delivery.tower())).orElseThrow();
+            assertEquals(Form.LOST, lost.state().tower().form());
+            assertEquals(tower.id(), lost.state().tower().id());
+            assertEquals(tower.generation() + 1, lost.state().tower().generation());
+            assertEquals(tower.deploymentRevision(), lost.state().tower().deploymentRevision());
+            assertNull(lost.state().ground());
+            assertTrue(lost.mutationReady());
+            var receipt = get(repo.operation(request.operation())).orElseThrow();
+            assertEquals(Phase.COMPLETE, receipt.phase());
+            assertEquals(lost.state(), receipt.intent().after());
+            var award = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, 1, permit()));
+            assertEquals(AwardStatus.DELIVERED, award.award().status());
+            assertEquals(List.of(delivery.tower()), get(repo.awardTowerIds(delivery.award(), null, 5)));
+        } finally {
+            get(repo.closeAsync());
+        }
+        assertPreservedHold(file, checkpoint -> fail("Terminal loss is not a resumable checkpoint"));
+    }
+
+    private static ItemLifecycle.Request lossRequest(Tower tower, UUID drop, Anchor anchor, String reason) {
+        return new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, ItemLifecycle.token(tower),
+                1, drop, anchor, null, new Document(1, reason));
+    }
+
+    @Test void refusesGroundWithChangedReceiptOrStoredRepresentation() throws Exception {
+        var corruptions = List.of(
+                "UPDATE operations SET evidence='Unverified break' WHERE kind='structure-break'",
+                "UPDATE ground_representations SET status='staged'",
+                "UPDATE ground_representations SET chunk_x=chunk_x+1",
+                "UPDATE ground_representations SET entity_id='00000000-0000-0000-0000-000000000001'",
+                "UPDATE ground_representations SET delivery_operation=(SELECT id FROM operations WHERE kind='structure-place')");
+        for (int i = 0; i < corruptions.size(); i++) {
+            var file = directory.resolve("ground-corrupt-" + i + ".db");
+            var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+            try {
+                var delivery = award(repo, true);
+                var position = new Position(WORLD, 4, 70, 4, "north");
+                completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+                completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
+            } finally {
+                get(repo.closeAsync());
+            }
+            try (var database = SqliteTestConnections.open(file); var change = database.createStatement()) {
+                assertEquals(1, change.executeUpdate(corruptions.get(i)));
+            }
+            assertPreservedHold(file, checkpoint -> fail("Conflicting saved ground evidence must not reach the witness"));
+        }
+    }
+
+    @Test void retainsPriorCycleSourceAndRejectsItsReusedDropIdentity() throws Exception {
+        var first = new Position(WORLD, 4, 70, 4, "north");
+        var second = new Position(WORLD, 20, 70, 4, "north");
+        var secondSource = new ResourceBytes(new byte[]{6});
+        for (boolean reuseEntity : List.of(false, true)) {
+            var file = directory.resolve("second-ground-" + reuseEntity + ".db");
+            var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+            try {
+                var delivery = award(repo, true);
+                UUID tower = delivery.tower();
+                completeNativeStructure(repo, nativePlacementIntent(repo, tower, first, ACTIVE, ACTOR, 0));
+                var firstBreak = completeNativeStructure(repo, nativeBreakIntent(repo, tower));
+                pickUp(repo, tower, first, GROUND, 4);
+                completeNativeStructure(repo, nativePlacementIntent(repo, tower, second, secondSource, ACTOR, 4));
+                UUID entity = reuseEntity ? firstBreak.intent().after().ground().entity() : UUID.randomUUID();
+                completeNativeStructure(repo, nativeBreakIntent(repo, tower, entity));
+            } finally {
+                get(repo.closeAsync());
+            }
+            if (reuseEntity) {
+                assertPreservedHold(file, checkpoint -> fail("Reused historical drop identity must not reach the witness"));
+            } else {
+                get(open(file, checkpoint -> {
+                    assertEquals(1, checkpoint.cycles().size());
+                    assertEquals(GROUND, checkpoint.item());
+                    assertEquals(secondSource, checkpoint.dropped().placement().source().bytes());
+                    assertEquals(second, checkpoint.dropped().breaking().before().tower().position());
+                    return true;
+                }).closeAsync());
+            }
+        }
+    }
+
+    @Test void refusesGroundWithChangedBreakPreimageOrDropReceipt() throws Exception {
+        var corruptions = Map.of("base", Map.entry("=minecraft:iron_block};", "=minecraft:stone};"),
+                "helmet", Map.entry(":BQ==]", ":Aw==]"),
+                "drop", Map.entry(";stagedGround=", ";stagedGround=00000000-0000-0000-0000-000000000001-"));
+        for (var corruption : corruptions.entrySet()) {
+            var file = directory.resolve("break-" + corruption.getKey() + ".db");
+            var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+            try {
+                var delivery = award(repo, true);
+                var position = new Position(WORLD, 4, 70, 4, "north");
+                completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+                var expected = nativeBreakIntent(repo, delivery.tower());
+                var context = RecoveryEnvelope.decode(expected.effects()).orElseThrow();
+                var change = corruption.getValue();
+                String altered = context.original().content().replace(change.getKey(), change.getValue());
+                assertNotEquals(altered, context.original().content());
+                var effects = RecoveryEnvelope.structure(expected.kind(), context.anchor(), new Document(1, altered), null);
+                completeNativeStructure(repo, new Intent(expected.id(), expected.towerId(), expected.expectedRowVersion(),
+                        expected.expectedGeneration(), expected.expectedDeploymentRevision(), expected.kind(), expected.after(), effects));
+            } finally {
+                get(repo.closeAsync());
+            }
+            assertPreservedHold(file, checkpoint -> fail("Conflicting break receipt must not reach the witness"));
         }
     }
 
@@ -248,7 +455,7 @@ class NativePortableCustodyTest {
         } finally {
             get(repo.closeAsync());
         }
-        assertPreservedHold(file, checkpoint -> fail("Ground custody must not reach the witness"));
+        assertPreservedHold(file, checkpoint -> fail("Ground custody without exact native evidence must not reach the witness"));
     }
 
     @Test void invalidPlacementReceiptManifestOrReservationCannotReachTheWitness() throws Exception {
@@ -264,7 +471,7 @@ class NativePortableCustodyTest {
             try {
                 var delivery = award(repo, true);
                 var position = new Position(WORLD, 4, 70, 4, "north");
-                completeNativePlacement(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+                completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
             } finally {
                 get(repo.closeAsync());
             }
@@ -294,7 +501,7 @@ class NativePortableCustodyTest {
                 var text = context.original().content().replace(change.getKey(), change.getValue());
                 assertNotEquals(text, context.original().content());
                 var altered = RecoveryEnvelope.structure(exact.kind(), context.anchor(), new Document(1, text), context.inventory());
-                completeNativePlacement(repo, new Intent(exact.id(), exact.towerId(), exact.expectedRowVersion(),
+                completeNativeStructure(repo, new Intent(exact.id(), exact.towerId(), exact.expectedRowVersion(),
                         exact.expectedGeneration(), exact.expectedDeploymentRevision(), exact.kind(), exact.after(), altered));
             } finally {
                 get(repo.closeAsync());
@@ -758,6 +965,11 @@ class NativePortableCustodyTest {
             throws Exception {
         var position = get(repo.tower(towerId)).orElseThrow().state().tower().position();
         breakCompact(repo, towerId);
+        pickUp(repo, towerId, position, groundSource, pickupSlot);
+    }
+
+    private static void pickUp(SqliteRepository repo, UUID towerId, Position position, ResourceBytes groundSource,
+                               int pickupSlot) throws Exception {
         var grounded = get(repo.tower(towerId)).orElseThrow();
         var tower = grounded.state().tower();
         var pickup = new Document(1, "action=pickup;actor=" + ACTOR + ";session=" + SESSION
@@ -794,7 +1006,36 @@ class NativePortableCustodyTest {
                 "structure-place", after, effects);
     }
 
-    private static Operation completeNativePlacement(SqliteRepository repo, Intent intent) throws Exception {
+    private static Intent nativeBreakIntent(SqliteRepository repo, UUID towerId) throws Exception {
+        return nativeBreakIntent(repo, towerId, UUID.randomUUID());
+    }
+
+    private static Intent nativeBreakIntent(SqliteRepository repo, UUID towerId, UUID groundEntity) throws Exception {
+        var before = get(repo.tower(towerId)).orElseThrow();
+        var tower = before.state().tower();
+        var position = tower.position();
+        var cell = new Cell(position.world(), position.x(), position.y(), position.z());
+        var anchor = anchor(position);
+        var block = before.state().components().getFirst();
+        var stand = before.state().components().getLast();
+        var operation = UUID.randomUUID();
+        var ground = new Ground(groundEntity, anchor.world(), anchor.chunkX(), anchor.chunkZ(), operation, "active");
+        var after = new State(tower(tower, Form.GROUND, tower.generation() + 1, tower.deploymentRevision() + 1, null),
+                ground, List.of());
+        var policy = new Policy(1, 50, 0, 0, false);
+        var original = new Document(1, "Request[operation=" + operation + ", tower=" + towerId
+                + ", rowVersion=" + before.rowVersion() + ", generation=" + tower.generation()
+                + ", revision=" + tower.deploymentRevision() + ", actor=" + ACTOR + ", session=" + SESSION
+                + ", action=BREAK, base=" + position + ", policy=" + policy + "]\nSource=none;captured="
+                + Map.of(cell, block.expectedState()) + ";blocks=[];visualTemplates=[];beforeVisuals=["
+                + stand.entity() + ":" + Base64.getEncoder().encodeToString(HELMET.copy())
+                + "];stagedVisuals=[];stagedGround=" + ground.entity());
+        var effects = RecoveryEnvelope.structure("structure-break", anchor, original, null);
+        return new Intent(operation, towerId, before.rowVersion(), tower.generation(), tower.deploymentRevision(),
+                "structure-break", after, effects);
+    }
+
+    private static Operation completeNativeStructure(SqliteRepository repo, Intent intent) throws Exception {
         var admitted = get(repo.beginStructureIntent(intent, 1));
         var applied = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
                 Phase.EFFECTS_APPLIED, "Effect verified"));

@@ -151,14 +151,23 @@ Break the compact base and walk over its drop. The same tower identity advances
 from portable to compact to ground and back to portable. The retrieved item
 can be placed again, including after a clean restart.
 
-Clean restart admission covers a settled compact placement and a portable item
-in its exact recorded player slot. For a placed lantern, startup checks the
+Clean restart admission covers a settled compact placement, a settled
+structure-break drop, and a portable item in its exact recorded player slot.
+For a placed lantern, startup checks the
 original reservation, the expected base block, and the exact saved visual and
 helmet. The placer’s saved inventory must have no copy of that lantern. The
 startup uses the saved catalog configuration and rechecks the placed evidence
 before enabling gameplay. The player can then break and retrieve the same
 lantern. Startup checks that each placement consumed the exact item
 issued or retrieved before it, and that older visuals and drops are gone.
+For a break drop, startup checks the restored footprint, the placer's saved
+inventory, and the saved drop's entity identity, operation, and full item stack.
+The recorded chunks must have no duplicate lantern. A drop that reaches its
+despawn event during startup stays held. Pickup uses the existing drop without
+restarting its lifetime, and can return it to verified portable custody.
+After gameplay is ready, normal expiry of the saved native drop journals its
+loss and consumes the item. The award remains delivered. A later restart with
+that recorded loss stays on hold for review.
 Old footprints must have their recorded terrain. Where cycles reuse a cell,
 the newest record sets the expected block state. A pending award can reopen
 for retry if delivery never began or every
@@ -171,9 +180,9 @@ The 20-record physical custody inspection bound includes up to 16 compensated
 placements. Proven no-write award cancellations remain in the journal and do
 not consume that physical history capacity. The runtime admits a new
 placement only if the remaining journal capacity can hold a full cycle.
-Leave the portable item in its recorded slot before stopping. A restart with a
-ground item, an unacknowledged delivery, a moved portable item, or uncertain
-evidence holds the store for review.
+Leave the portable item in its recorded slot before stopping. A restart with
+an unacknowledged delivery, a moved portable item, an interrupted operation,
+or uncertain evidence holds the store for review.
 Apply catalog changes before starting a flow. Catalog reload is unavailable in
 compact mode, and the existing cascade holds incompatible persisted state.
 
@@ -182,7 +191,7 @@ compact mode, and the existing cascade holds incompatible persisted state.
 | Route | Current boundary |
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
-| Item lifecycle, placement and recovery | Compact Java mode covers repeated place, break, pickup, and verified compact and portable restarts. Other lifecycle paths require their native owners and matching save evidence. |
+| Item lifecycle, placement and recovery | Compact Java mode covers repeated place, break, pickup, and verified compact, break-drop, and portable restarts. Other lifecycle paths require their native owners and matching save evidence. |
 | Switches, lighting, combat, blasts and pistons | Requires loaded component, protection-provider and owner registration. |
 | Repair, health view and campaign awards | One Java campaign award is supported in compact mode. Repair and the health view still require native menu/session routing. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |

@@ -50,7 +50,7 @@ final class Schema {
     static void initializeMatchedNative(Connection c)throws SQLException{
         initialize(c,NATIVE_APPLICATION_ID,false);
     }
-    static void initializeResumedCompact(Connection c)throws SQLException{
+    static void initializeResumedWorldCustody(Connection c)throws SQLException{
         verifyNative(c);
         try(var s=c.createStatement();var r=s.executeQuery("PRAGMA journal_mode")){
             if(!r.next()||!"wal".equalsIgnoreCase(r.getString(1)))throw new SQLException("WAL unavailable");
