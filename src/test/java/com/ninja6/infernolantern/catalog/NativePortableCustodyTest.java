@@ -161,8 +161,14 @@ class NativePortableCustodyTest {
         byte[] settled = Files.readAllBytes(file);
         var inspected = open(file, saved -> saved.placed() != null);
         assertTrue(inspected.resumedCompact());
-        get(inspected.catalog());
-        get(inspected.closeAsync());
+        try {
+            get(inspected.catalog());
+            inspected.holdResumedCompact();
+            assertThrows(ExecutionException.class, () -> get(inspected.catalog()));
+            assertThrows(ExecutionException.class, () -> open(file, saved -> saved.placed() != null));
+        } finally {
+            get(inspected.closeAsync());
+        }
         assertArrayEquals(settled, Files.readAllBytes(file));
 
         var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();

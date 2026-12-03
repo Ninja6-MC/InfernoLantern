@@ -28,7 +28,9 @@ public final class SqliteRepository {
     private volatile Object observationCatalog = new Object();
     private final CompletableFuture<SqliteRepository> ready = new CompletableFuture<>();
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
+    private final CompletableFuture<Void> compactHoldRelease = new CompletableFuture<>();
     private volatile boolean closing;
+    private boolean holdingCompact;
     private volatile Throwable fatal;
     private Connection connection;
     private String validatedEngineVersion;
@@ -147,7 +149,17 @@ public final class SqliteRepository {
             while(fatal==null) {
                 Job<?> job=queue.poll(100,TimeUnit.MILLISECONDS);
                 if(job!=null)job.run();
-                synchronized(admission){if(closing&&queue.isEmpty())break;}
+                boolean park;
+                synchronized(admission) {
+                    if(closing&&queue.isEmpty())break;
+                    park=holdingCompact&&queue.isEmpty();
+                }
+                if(park) {
+                    try {connection.close();connection=null;}
+                    catch(SQLException unavailable){failure=unavailable;}
+                    compactHoldRelease.join();
+                    break;
+                }
             }
             if(fatal!=null)throw new RepositoryException("Repository became unavailable",fatal);
         }catch(Throwable e){failure=e;ready.completeExceptionally(e);}
@@ -190,6 +202,7 @@ public final class SqliteRepository {
         var future=new CompletableFuture<T>();
         synchronized(admission){
             if(closing||fatal!=null)future.completeExceptionally(new RepositoryException("Repository is closing or failed"));
+            else if(holdingCompact)future.completeExceptionally(new RepositoryException("Repository is on hold"));
             else if(!queue.offer(new Job<>(action,future)))future.completeExceptionally(new RejectedExecutionException("Repository request queue is full; retry later"));
         }
         return future;
@@ -197,9 +210,18 @@ public final class SqliteRepository {
     /** Stop admission, drain accepted requests, then close on the database thread. Never join on a world thread. */
     public CompletableFuture<Void> closeAsync() {
         synchronized(admission){closing=true;}
+        compactHoldRelease.complete(null);
         observations.keySet().forEach(this::invalidateObservations);
         return closed;
     }
+
+    /** Stop database access while preserving the native owner lock until the Paper guard closes. */
+    public void holdResumedCompact() {
+        if(!resumedCompact)throw new IllegalStateException("No resumed compact custody");
+        synchronized(admission) {holdingCompact=true;}
+        observations.keySet().forEach(this::invalidateObservations);
+    }
+
     /** Immutable startup diagnostic, published with the successfully opened repository. */
     public boolean resumedCompact() { return resumedCompact; }
 

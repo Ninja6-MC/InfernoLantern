@@ -140,7 +140,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
         reservationStatus = ReservationStatus.GUARDED;
         state = State.RECORDS_BLOCKED;
         service.thenAccept(CatalogService::close);
-        opening.thenAccept(SqliteRepository::closeAsync);
+        opening.thenAccept(SqliteRepository::holdResumedCompact);
     }
 
     private synchronized void acceptReservations(HeldReservations held,

@@ -107,7 +107,8 @@ before/after union of each active journal. When a nonempty projection is
 published on the Paper owner thread, status reports that the recorded native
 cells are guarded against direct player edits. The guard checks world UUID
 and exact coordinates for breaking, placement including multi-block placement,
-and bucket fill or empty. It does no file or database I/O and loads no chunks.
+and bucket fill or empty. It also guards those cells against explosions, piston
+movement, and entity block changes. It does no file or database I/O and loads no chunks.
 The native owner lock stays held until the guard closes. The read inspection
 accepts at most 256 MiB of database data, 1,024 towers and pending operations,
 and 65,536 current component rows and reserved cells. These are inspection
