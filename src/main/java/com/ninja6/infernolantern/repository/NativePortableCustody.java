@@ -30,6 +30,8 @@ public final class NativePortableCustody {
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
+    private static final String ITEM_LOSS = "item-loss";
+    private static final Document DESPAWN = new Document(1, "despawn");
     private static final Set<String> NATIVE_PLACEMENT_TERRAIN = Set.of("minecraft:air", "minecraft:cave_air", "minecraft:void_air");
     private static final List<String> EMPTY_TABLES = List.of("repair_escrows", "catalog_award_holds");
 
@@ -84,15 +86,28 @@ public final class NativePortableCustody {
         }
     }
 
-    static boolean admits(Connection connection, Intent intent, State before) throws SQLException {
+    static boolean admits(Connection connection, Intent intent, State before) throws Exception {
         if (intent.kind().equals("structure-activation-review")) return intent.after().equals(before);
         long generation = before.tower().generation();
         if (generation == 0) return false;
         int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
-        if (!COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
+        boolean despawn = step == COMPACT_CYCLE.size() - 1 && ITEM_LOSS.equals(intent.kind());
+        if (!despawn && !COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
         var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
-        return recipe != null && RecoveryEnvelope.supports(shape, recipe) && hasPhysicalRoom(connection, step);
+        return recipe != null && RecoveryEnvelope.supports(shape, recipe)
+                && (!despawn || admitsDespawn(connection, intent, before, recipe)) && hasPhysicalRoom(connection, step);
+    }
+
+    private static boolean admitsDespawn(Connection connection, Intent intent, State before,
+                                         RecoveryEnvelope.Context recipe) throws Exception {
+        var ground = before.ground();
+        if (!"active".equals(ground.status())
+                || !intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), DESPAWN))) return false;
+        var breaking = SqliteRepository.loadOperation(connection, ground.deliveryOperation());
+        return breaking != null && breaking.phase() == Phase.COMPLETE && breaking.rowVersion() == 2
+                && "structure-break".equals(breaking.intent().kind()) && VERIFIED_STRUCTURE.equals(breaking.evidence())
+                && before.equals(breaking.intent().after());
     }
 
     /** Reserve room for all remaining physical steps before changing custody. */

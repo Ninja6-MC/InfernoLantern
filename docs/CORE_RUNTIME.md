@@ -165,6 +165,9 @@ inventory, and the saved drop's entity identity, operation, and full item stack.
 The recorded chunks must have no duplicate lantern. A drop that reaches its
 despawn event during startup stays held. Pickup uses the existing drop without
 restarting its lifetime, and can return it to verified portable custody.
+After gameplay is ready, normal expiry of the saved native drop journals its
+loss and consumes the item. The award remains delivered. A later restart with
+that recorded loss stays on hold for review.
 Old footprints must have their recorded terrain. Where cycles reuse a cell,
 the newest record sets the expected block state. A pending award can reopen
 for retry if delivery never began or every

@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.catalog;
 
+import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
@@ -22,6 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ninja6.infernolantern.catalog.CatalogTestSupport.*;
@@ -263,6 +265,81 @@ class NativePortableCustodyTest {
             get(reopened.closeAsync());
         }
         get(open(file, saved -> saved.retrieved() && saved.dropped() == null && GROUND.equals(saved.item())).closeAsync());
+    }
+
+    @Test void commitsIntentionalDespawnOfAResumedDropOnceWithoutReissuingTheAward() throws Exception {
+        var file = directory.resolve("despawn.db");
+        var position = new Position(WORLD, 20, 70, 4, "north");
+        var created = open(file, checkpoint -> fail("An empty store has no native custody"));
+        CampaignDelivery delivery;
+        try {
+            delivery = award(created, true);
+            completeNativeStructure(created, nativePlacementIntent(created, delivery.tower(), position, ACTIVE, ACTOR, 0));
+            completeNativeStructure(created, nativeBreakIntent(created, delivery.tower()));
+        } finally {
+            get(created.closeAsync());
+        }
+        var repo = open(file, checkpoint -> checkpoint.dropped() != null);
+        var owner = new Owner();
+        try (var lifecycle = new ItemLifecycle(repo, owner)) {
+            var settled = get(repo.tower(delivery.tower())).orElseThrow();
+            var tower = settled.state().tower();
+            UUID drop = settled.state().ground().entity();
+            var present = new AtomicBoolean(true);
+            var effects = new ItemLifecycle.Effects() {
+                @Override public boolean apply(ItemLifecycle.Claim claim) {
+                    owner.assertOwner();
+                    assertEquals(drop, claim.operation().before().ground().entity());
+                    assertTrue(present.compareAndSet(true, false), "The physical drop must be removed only once");
+                    return true;
+                }
+
+                @Override public boolean verify(ItemLifecycle.Claim claim) {
+                    owner.assertOwner();
+                    return !present.get();
+                }
+            };
+            for (String reason : List.of("damage-VOID", "external-removal-DESPAWN", "Despawn")) {
+                var rejected = lossRequest(tower, drop, anchor(position), reason);
+                assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(rejected, effects)).outcome());
+                assertTrue(get(repo.operation(rejected.operation())).isEmpty());
+            }
+            var wrongChunk = lossRequest(tower, drop, ANCHOR, "despawn");
+            assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(wrongChunk, effects)).outcome());
+            assertTrue(get(repo.operation(wrongChunk.operation())).isEmpty());
+            assertEquals(settled, get(repo.tower(delivery.tower())).orElseThrow());
+            assertTrue(present.get());
+
+            var request = lossRequest(tower, drop, anchor(position), "despawn");
+            var committed = owner.drain(lifecycle.execute(request, effects));
+            assertEquals(ItemLifecycle.Outcome.COMMITTED, committed.outcome());
+            assertEquals(committed, owner.drain(lifecycle.execute(request, effects)));
+            var stale = lossRequest(tower, drop, anchor(position), "despawn");
+            assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(stale, effects)).outcome());
+            assertFalse(present.get());
+            assertTrue(get(repo.operation(stale.operation())).isEmpty());
+            var lost = get(repo.tower(delivery.tower())).orElseThrow();
+            assertEquals(Form.LOST, lost.state().tower().form());
+            assertEquals(tower.id(), lost.state().tower().id());
+            assertEquals(tower.generation() + 1, lost.state().tower().generation());
+            assertEquals(tower.deploymentRevision(), lost.state().tower().deploymentRevision());
+            assertNull(lost.state().ground());
+            assertTrue(lost.mutationReady());
+            var receipt = get(repo.operation(request.operation())).orElseThrow();
+            assertEquals(Phase.COMPLETE, receipt.phase());
+            assertEquals(lost.state(), receipt.intent().after());
+            var award = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, 1, permit()));
+            assertEquals(AwardStatus.DELIVERED, award.award().status());
+            assertEquals(List.of(delivery.tower()), get(repo.awardTowerIds(delivery.award(), null, 5)));
+        } finally {
+            get(repo.closeAsync());
+        }
+        assertPreservedHold(file, checkpoint -> fail("Terminal loss is not a resumable checkpoint"));
+    }
+
+    private static ItemLifecycle.Request lossRequest(Tower tower, UUID drop, Anchor anchor, String reason) {
+        return new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, ItemLifecycle.token(tower),
+                1, drop, anchor, null, new Document(1, reason));
     }
 
     @Test void refusesGroundWithChangedReceiptOrStoredRepresentation() throws Exception {
