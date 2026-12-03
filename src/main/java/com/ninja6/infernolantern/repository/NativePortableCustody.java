@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -30,6 +31,12 @@ public final class NativePortableCustody {
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
+    static final String ITEM_PICKUP = "item-pickup";
+    static final String PICKUP_INTENT = "Native pickup recorded before effect admission";
+    static final String PICKUP_ARMED = "Native pickup effects admitted";
+    static final String PICKUP_EFFECTS_APPLIED = "Native pickup effects verified by the owner";
+    static final String PICKUP_COMPLETE = "Native pickup committed after verified effects";
+    static final String PICKUP_ROLLBACK = "Startup verified the original drop and empty pickup destination";
     private static final String ITEM_LOSS = "item-loss";
     private static final Document DESPAWN = new Document(1, "despawn");
     private static final Set<String> NATIVE_PLACEMENT_TERRAIN = Set.of("minecraft:air", "minecraft:cave_air", "minecraft:void_air");
@@ -47,6 +54,9 @@ public final class NativePortableCustody {
     /** The final completed break and the compact placement that it restored. */
     public record SettledDrop(Placed placement, Operation breaking) {}
 
+    /** The pickup operation and the recorded player's destination slot and ground source bytes. */
+    public record InterruptedPickup(Operation operation, RecoveryEnvelope.Inventory destination) {}
+
     /**
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
      * A pickup witness must derive the resulting portable item from the source and final generation.
@@ -55,11 +65,13 @@ public final class NativePortableCustody {
      */
     public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
                              List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles,
-                             Placed placed, SettledDrop dropped) {
+                             Placed placed, SettledDrop dropped, InterruptedPickup interruptedPickup,
+                             List<InterruptedPickup> pickupRollbacks) {
         public Checkpoint {
             history = List.copyOf(history);
             rollbacks = List.copyOf(rollbacks);
             cycles = List.copyOf(cycles);
+            pickupRollbacks = List.copyOf(pickupRollbacks);
         }
 
         public boolean retrieved() {
@@ -71,19 +83,22 @@ public final class NativePortableCustody {
     @FunctionalInterface
     public interface Witness {
         boolean matches(Checkpoint checkpoint) throws Exception;
+
+        default boolean recheckInterruptedPickup(Checkpoint checkpoint) throws Exception { return false; }
     }
 
-    static boolean matches(Path file, Connection connection, Witness witness) {
+    record Match(Checkpoint checkpoint) {}
+
+    static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingPickup) {
         try {
             byte[] before = fingerprint(file);
-            var checkpoint = read(connection);
-            return (checkpoint.isEmpty() || witness.matches(checkpoint.get())) && Arrays.equals(before, fingerprint(file));
+            var checkpoint = read(connection, pendingPickup);
+            if ((checkpoint.isEmpty() || witness.matches(checkpoint.get())) && Arrays.equals(before, fingerprint(file)))
+                return Optional.of(new Match(checkpoint.orElse(null)));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            return false;
-        } catch (Exception unavailable) {
-            return false;
-        }
+        } catch (Exception unavailable) { /* Preserve an unrecognized or unavailable checkpoint. */ }
+        return Optional.empty();
     }
 
     static boolean admits(Connection connection, Intent intent, State before) throws Exception {
@@ -114,10 +129,13 @@ public final class NativePortableCustody {
     private static boolean hasPhysicalRoom(Connection connection, int step) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
-                FROM (SELECT kind,phase FROM operations WHERE NOT (kind=? AND phase='ROLLED_BACK') LIMIT ?)
+                FROM (SELECT kind,phase FROM operations
+                      WHERE NOT (phase='ROLLED_BACK' AND (kind=? OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, CampaignDelivery.KIND);
-            query.setInt(2, MAX_PHYSICAL_HISTORY);
+            query.setString(2, ITEM_PICKUP);
+            query.setString(3, PICKUP_ROLLBACK);
+            query.setInt(4, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -139,7 +157,7 @@ public final class NativePortableCustody {
         return digest.digest();
     }
 
-    private static Optional<Checkpoint> read(Connection connection) throws Exception {
+    static Optional<Checkpoint> read(Connection connection, boolean pendingPickup) throws Exception {
         try (var query = connection.createStatement()) {
             for (String table : EMPTY_TABLES) {
                 try (var rows = query.executeQuery("SELECT 1 FROM " + table + " LIMIT 1")) {
@@ -159,6 +177,7 @@ public final class NativePortableCustody {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM towers LIMIT 2")) {
             if (!row.next()) {
+                require(!pendingPickup);
                 requireNoSpatialState(connection);
                 verifyGroundRow(connection, null);
                 verifyUnstartedAward(connection);
@@ -166,15 +185,20 @@ public final class NativePortableCustody {
             }
             towerId = uuid(row, "id");
             Object form = row.getObject("form");
-            require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form) || "GROUND".equals(form))
-                    && row.getObject("active_operation") == null
-                    && row.getObject("hp") instanceof Number && row.getObject("maximum_hp") instanceof Number);
+            if (pendingPickup) {
+                require("GROUND".equals(form));
+                uuid(row, "active_operation");
+            } else {
+                require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form) || "GROUND".equals(form))
+                        && row.getObject("active_operation") == null);
+            }
+            require(row.getObject("hp") instanceof Number && row.getObject("maximum_hp") instanceof Number);
             for (String field : List.of("generation", "deployment_revision", "light", "defence",
                     "expand_after", "repair_after", "row_version")) integer(row, field);
             require(!row.next());
         }
         var tower = SqliteRepository.loadTower(connection, towerId);
-        require(tower != null && tower.mutationReady());
+        require(tower != null && tower.mutationReady() != pendingPickup);
         boolean compact = tower.state().tower().form() == Form.COMPACT;
         boolean grounded = tower.state().tower().form() == Form.GROUND;
         if (!compact) requireNoSpatialState(connection);
@@ -188,7 +212,7 @@ public final class NativePortableCustody {
         var definition = verifyProgress(connection, award, pending ? 0 : 1, pending ? towerId : null);
         var dormant = new State(new Tower(towerId, definition.id(), 0, definition.maximumHp(), Form.LOST,
                 0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
-        var journal = readHistory(connection, tower, award, dormant);
+        var journal = readHistory(connection, tower, award, dormant, pendingPickup);
         if (pending) return Optional.empty();
 
         var history = journal.completed();
@@ -233,7 +257,8 @@ public final class NativePortableCustody {
                 dropped = new SettledDrop(placement, breaking);
             }
         }
-        return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed, dropped));
+        return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed, dropped,
+                journal.interruptedPickup(), journal.pickupRollbacks()));
     }
 
     private static boolean includesEntity(State state, UUID entity) {
@@ -416,11 +441,16 @@ public final class NativePortableCustody {
         }
     }
 
-    private record History(List<Operation> completed, List<Operation> rollbacks) {}
+    private record History(List<Operation> completed, List<Operation> rollbacks, InterruptedPickup interruptedPickup,
+                           List<InterruptedPickup> pickupRollbacks) {}
 
-    private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant) throws Exception {
+    private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant,
+                                       boolean pendingPickup) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
+        var pickupRollbacks = new ArrayList<InterruptedPickup>();
+        var pickupRollbackGenerations = new HashSet<Long>();
+        InterruptedPickup interrupted = null;
         long cancellations = 0;
         State state = dormant;
         long expectedVersion = 0;
@@ -432,25 +462,41 @@ public final class NativePortableCustody {
                      + " FROM operations ORDER BY expected_version")) {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
+                    require(interrupted == null);
                     int index = operations.size();
                     int step = (index - 1) % COMPACT_CYCLE.size();
                     String kind = index == 0 ? CampaignDelivery.KIND : COMPACT_CYCLE.get(step);
                     boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
                     boolean noWrite = index == 0 && rolledBack;
-                    require((noWrite || index + rollbacks.size() < MAX_PHYSICAL_HISTORY)
+                    boolean pickupRollback = ITEM_PICKUP.equals(kind) && rolledBack;
+                    boolean pickupIntent = pendingPickup && ITEM_PICKUP.equals(kind) && "INTENT".equals(rows.getObject("phase"));
+                    require((noWrite || pickupRollback || index + rollbacks.size() < MAX_PHYSICAL_HISTORY)
                             && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
                     long receiptVersion = integer(rows, "row_version");
-                    if (rolledBack) {
+                    boolean armedPickupReceipt = ITEM_PICKUP.equals(kind) && receiptVersion == 3 && !pickupRollback;
+                    if (pickupRollback || pickupIntent) {
+                        require(receiptVersion == (pickupIntent ? 0 : 2));
+                    } else if (rolledBack) {
                         require(noWrite ? receiptVersion == 2
                                 : step == 0 && rollbacks.size() < MAX_COMPENSATED_PLACEMENTS
                                         && (receiptVersion == 2 || receiptVersion == 3));
                     } else {
-                        require("COMPLETE".equals(rows.getObject("phase")) && receiptVersion == (index == 0 ? 3 : 2));
+                        require("COMPLETE".equals(rows.getObject("phase"))
+                                && (armedPickupReceipt || receiptVersion == (index == 0 ? 3 : 2)));
                     }
                     var op = readOperation(connection, rows, index, expectedVersion);
                     require(state.equals(op.before()));
-                    if (noWrite) {
+                    if (pickupIntent || pickupRollback) {
+                        require(pickupRollbackGenerations.add(state.tower().generation()));
+                        var attempt = verifyPickupAttempt(op, pickupIntent ? PICKUP_INTENT : PICKUP_ROLLBACK);
+                        if (pickupIntent) {
+                            require(op.intent().id().equals(tower.activeOperation()));
+                            interrupted = attempt;
+                        } else {
+                            pickupRollbacks.add(attempt);
+                        }
+                    } else if (noWrite) {
                         // Verify the no-write prefix without retaining its rows in the physical history.
                         require(NO_WRITE.equals(op.evidence()));
                         verifyCampaignTransition(op, award, dormant);
@@ -458,10 +504,11 @@ public final class NativePortableCustody {
                     } else if (rolledBack) {
                         rollbacks.add(op);
                     } else {
+                        if (armedPickupReceipt) verifyPickupAttempt(op, PICKUP_COMPLETE);
                         operations.add(op);
                         state = op.intent().after();
                     }
-                    expectedVersion = Math.addExact(expectedVersion, 2);
+                    expectedVersion = Math.addExact(expectedVersion, pickupIntent ? 1 : 2);
                 }
             }
         }
@@ -474,8 +521,26 @@ public final class NativePortableCustody {
         require(pending ? cancellations > 0 && operations.isEmpty()
                 : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == finalStep);
         require(award.rowVersion() == 2L * cancellations + (pending ? 0 : 2));
-        require(tower.state().equals(state) && expectedVersion == tower.rowVersion());
-        return new History(operations, rollbacks);
+        require(tower.state().equals(state) && expectedVersion == tower.rowVersion() && pendingPickup == (interrupted != null));
+        return new History(operations, rollbacks, interrupted, pickupRollbacks);
+    }
+
+    private static InterruptedPickup verifyPickupAttempt(Operation operation, String evidence) throws IOException {
+        require(evidence.equals(operation.evidence()));
+        var recipe = shape(operation);
+        var destination = recipe.inventory();
+        require(destination != null && destination.slot() < 36 && destination.deliveryOperation() == null);
+        String prefix = "action=pickup;actor=" + destination.actor() + ";session=";
+        String text = recipe.original().content();
+        int sessionEnd = prefix.length() + 36;
+        require(text.startsWith(prefix) && text.length() >= sessionEnd);
+        String session = text.substring(prefix.length(), sessionEnd);
+        require(UUID.fromString(session).toString().equals(session));
+        String suffix = ";slot=" + destination.slot() + ";source="
+                + Base64.getEncoder().encodeToString(destination.bytes().copy());
+        var exact = RecoveryEnvelope.item(ITEM_PICKUP, recipe.anchor(), new Document(1, prefix + session + suffix));
+        require(exact.equals(operation.intent().effects()));
+        return new InterruptedPickup(operation, destination);
     }
 
     private static Operation readOperation(Connection connection, ResultSet rows, int index, long expectedVersion) throws Exception {

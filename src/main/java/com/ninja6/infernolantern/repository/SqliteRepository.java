@@ -60,6 +60,7 @@ public final class SqliteRepository {
     }
 
     private record ExistingHold(NativeStartupHold failure, Set<Cell> cells) {}
+    private record StartupInspection(ExistingHold hold, NativePortableCustody.Checkpoint recovery) {}
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
     }
@@ -103,6 +104,7 @@ public final class SqliteRepository {
         FileChannel nativeOwner=null;
         Path registeredOwner=null;
         try {
+            NativePortableCustody.Checkpoint recovery=null;
             Path parent=file.getParent();
             boolean existingNative=nativeStore&&NativeStoreFiles.checkStartupPaths(file);
             if(parent!=null)Files.createDirectories(parent);
@@ -116,16 +118,15 @@ public final class SqliteRepository {
                 if(nativeOwner.tryLock()==null)throw new IOException("Native storage already has an owner");
                 boolean inspect=NativeStoreFiles.inspectExisting(file,nativeOwner);
                 if(existingNative&&!inspect)throw new IOException("Native database changed before inspection");
-                var hold=inspect?inspectNative(file):null;
-                if(hold!=null){
-                    if(hold.cells()==null)throw hold.failure();
-                    if(!NativeStoreFiles.inspectExisting(file,nativeOwner))
-                        throw new IOException("Native database changed during reservation inspection");
-                    var reservations=new HeldReservations(hold.cells(),closed);
-                    onHeld.accept(reservations);
-                    ready.completeExceptionally(hold.failure());
-                    if(!hold.cells().isEmpty())reservations.release.join();
-                    return;
+                if(inspect){
+                    var inspected=inspectNative(file);
+                    if(inspected.hold()!=null){
+                        if(inspected.hold().cells()!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
+                            throw new IOException("Native database changed during reservation inspection");
+                        retainStartupHold(inspected.hold());
+                        return;
+                    }
+                    recovery=inspected.recovery();
                 }
                 if(inspect&&portableWitness!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
                     throw new IOException("Native database changed during startup inspection");
@@ -145,6 +146,14 @@ public final class SqliteRepository {
             else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
+            if(recovery!=null&&!rollbackInterruptedPickup(recovery)){
+                connection.close();
+                connection=null;
+                // The Paper startup witness already guarded this verified break footprint.
+                retainStartupHold(new ExistingHold(new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS),
+                        onHeld==null?null:recoveryFootprint(recovery)));
+                return;
+            }
             ready.complete(this);
             while(fatal==null) {
                 Job<?> job=queue.poll(100,TimeUnit.MILLISECONDS);
@@ -173,30 +182,73 @@ public final class SqliteRepository {
             if(failure==null)closed.complete(null);else closed.completeExceptionally(failure);
         }
     }
-    private ExistingHold inspectNative(Path file)throws Exception{
+    private void retainStartupHold(ExistingHold hold)throws NativeStartupHold{
+        if(hold.cells()==null)throw hold.failure();
+        var reservations=new HeldReservations(hold.cells(),closed);
+        onHeld.accept(reservations);
+        ready.completeExceptionally(hold.failure());
+        if(!hold.cells().isEmpty())reservations.release.join();
+    }
+
+    private StartupInspection inspectNative(Path file)throws Exception{
         try(var inspection=PrivateSqlite.inspectNative(file)){
             connection=inspection;
             try {
                 Schema.inspectNative(inspection);
             } catch(NativeStartupHold hold){
-                if(hold.reason()==NativeStartupHold.Reason.RECORDED_STATE&&portableWitness!=null
-                        &&NativePortableCustody.matches(file,inspection,checkpoint->{
-                            boolean matched=portableWitness.matches(checkpoint);
-                            resumedWorldCustody=matched&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
-                            return matched;
-                        })){
-                    validateStoredRows();
-                    return null;
+                boolean pending=hold.reason()==NativeStartupHold.Reason.PENDING_OPERATIONS;
+                if((pending||hold.reason()==NativeStartupHold.Reason.RECORDED_STATE)&&portableWitness!=null){
+                    var verified=NativePortableCustody.match(file,inspection,portableWitness,pending);
+                    if(verified.isPresent()){
+                        var checkpoint=verified.get().checkpoint();
+                        resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
+                        validateStoredRows();
+                        return new StartupInspection(null,pending?checkpoint:null);
+                    }
                 }
                 var cells=onHeld!=null&&Files.size(file)<=NativeReservationSnapshot.MAX_DATABASE_BYTES
                         ?NativeReservationSnapshot.inspect(inspection).orElse(null):null;
-                return new ExistingHold(hold,cells);
+                return new StartupInspection(new ExistingHold(hold,cells),null);
             }
             validateStoredRows();
-            return null;
+            return new StartupInspection(null,null);
         }finally{
             connection=null;
         }
+    }
+
+    private static Set<Cell> recoveryFootprint(NativePortableCustody.Checkpoint recovery){
+        var position=recovery.dropped().placement().placement().intent().after().tower().position();
+        return Set.of(new Cell(position.world(),position.x(),position.y(),position.z()),
+                new Cell(position.world(),position.x(),Math.addExact(position.y(),1),position.z()));
+    }
+
+    private boolean rollbackInterruptedPickup(NativePortableCustody.Checkpoint recovery)throws Exception{
+        return transaction(()->{
+            try {
+                if(NativePortableCustody.read(connection,true).filter(recovery::equals).isEmpty())return false;
+            } catch(IOException|RuntimeException unavailable) {
+                return false;
+            }
+            try {
+                if(!portableWitness.recheckInterruptedPickup(recovery))return false;
+            } catch(InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch(Exception unavailable) {
+                return false;
+            }
+            var operation=recovery.interruptedPickup().operation();
+            var tower=recovery.tower();
+            require(update("UPDATE operations SET phase='ROLLED_BACK',row_version=2,evidence=?"
+                            +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                    NativePortableCustody.PICKUP_ROLLBACK,operation.intent().id(),NativePortableCustody.PICKUP_INTENT)==1,
+                    "Pickup recovery operation CAS lost");
+            require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
+                    next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),operation.intent().id())==1,
+                    "Pickup recovery tower CAS lost");
+            return true;
+        });
     }
     private <T> CompletableFuture<T> submit(Callable<T> action) {
         var future=new CompletableFuture<T>();
@@ -527,6 +579,28 @@ public final class SqliteRepository {
     public CompletableFuture<Operation> beginIntent(Intent intent){return beginIntent(intent,true,-1,false);}
     /** Fresh-only physical effect admission. Existing receipts must never grant a second effect owner. */
     public CompletableFuture<Operation> beginNewIntent(Intent intent){return beginIntent(intent,false,-1,false);}
+    public boolean requiresPickupEffectFence(){return portableWitness!=null;}
+
+    /** Durably leave the recoverable phase before giving a native pickup effect authority. */
+    public CompletableFuture<Operation> armNativePickupEffects(Operation intent){
+        Objects.requireNonNull(intent);
+        if(!nativePickup(intent.intent().kind()))return CompletableFuture.completedFuture(intent);
+        return submit(()->transaction(()->{
+            UUID id=intent.intent().id();
+            require(intent.phase()==Phase.INTENT&&intent.rowVersion()==0
+                    &&NativePortableCustody.PICKUP_INTENT.equals(intent.evidence())
+                    &&intent.equals(requireOperation(id,0)),"Native pickup has no fresh effect intent");
+            var owned=ownedTower(intent.intent().towerId(),next(intent.intent().expectedRowVersion()),id);
+            require(owned.state().equals(intent.before()),"Native pickup source changed");
+            require(update("UPDATE operations SET row_version=1,evidence=?"
+                            +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                    NativePortableCustody.PICKUP_ARMED,id,NativePortableCustody.PICKUP_INTENT)==1,"Native pickup arm CAS lost");
+            return loadOperation(id);
+        }));
+    }
+
+    private boolean nativePickup(String kind){return requiresPickupEffectFence()&&NativePortableCustody.ITEM_PICKUP.equals(kind);}
+
     public CompletableFuture<Operation> beginCatalogIntent(Intent intent,long catalogRevision){if(catalogRevision<0)throw new IllegalArgumentException("Catalog revision");return beginIntent(intent,false,catalogRevision,false);}
     /** Managed structure policies bind to the catalog revision; legacy unmanaged definitions stay independent. */
     public CompletableFuture<Operation> beginStructureIntent(Intent intent,long policyRevision){if(policyRevision<0)throw new IllegalArgumentException("Policy revision");return beginIntent(intent,false,policyRevision,true);}
@@ -567,7 +641,8 @@ public final class SqliteRepository {
         require(before.generation()==intent.expectedGeneration()&&before.deploymentRevision()==intent.expectedDeploymentRevision(),"Stale representation generation/revision");
         require(before.variantId().equals(after.variantId())&&after.generation()>=before.generation()&&after.deploymentRevision()>=before.deploymentRevision(),"Intent identity/revision regression");
         byte[] beforeBytes=SnapshotCodec.encode(tower.state()),afterBytes=SnapshotCodec.encode(intent.after());
-        update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)",intent.id(),intent.towerId(),intent.expectedRowVersion(),intent.expectedGeneration(),intent.expectedDeploymentRevision(),intent.kind(),beforeBytes,afterBytes,intent.effects().version(),intent.effects().content(),Phase.INTENT.name(),"Intent recorded; world effects unverified");
+        String evidence=nativePickup(intent.kind())?NativePortableCustody.PICKUP_INTENT:"Intent recorded; world effects unverified";
+        update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)",intent.id(),intent.towerId(),intent.expectedRowVersion(),intent.expectedGeneration(),intent.expectedDeploymentRevision(),intent.kind(),beforeBytes,afterBytes,intent.effects().version(),intent.effects().content(),Phase.INTENT.name(),evidence);
         syncCells(intent.towerId(), List.of(tower.state(), intent.after()), intent.id());
         invalidateObservations(intent.towerId());
         require(update("UPDATE towers SET active_operation=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",intent.id(),next(intent.expectedRowVersion()),intent.towerId(),intent.expectedRowVersion())==1,"Intent CAS lost");
@@ -705,7 +780,13 @@ public final class SqliteRepository {
         if(CampaignDelivery.KIND.equals(op.intent().kind()))require(to==Phase.RECONCILING,"Use campaign delivery settlement");
         boolean allowed=(from==Phase.INTENT&&(to==Phase.EFFECTS_APPLIED||to==Phase.RECONCILING))||(from==Phase.EFFECTS_APPLIED&&to==Phase.RECONCILING)||(from==Phase.RECONCILING&&to==Phase.EFFECTS_APPLIED);
         require(allowed,"Invalid phase progression");ownedTower(op.intent().towerId(),next(op.intent().expectedRowVersion()),id);
-        require(update("UPDATE operations SET phase=?,row_version=?,evidence=? WHERE id=? AND row_version=? AND phase=?",to.name(),next(expected),evidence,id,expected,from.name())==1,"Operation CAS lost");return loadOperation(id);
+        String recorded=evidence;
+        if(nativePickup(op.intent().kind())&&to==Phase.EFFECTS_APPLIED){
+            require(from==Phase.INTENT&&expected==1&&NativePortableCustody.PICKUP_ARMED.equals(op.evidence()),
+                    "Native pickup effects were not armed");
+            recorded=NativePortableCustody.PICKUP_EFFECTS_APPLIED;
+        }
+        require(update("UPDATE operations SET phase=?,row_version=?,evidence=? WHERE id=? AND row_version=? AND phase=?",to.name(),next(expected),recorded,id,expected,from.name())==1,"Operation CAS lost");return loadOperation(id);
     }));}
     /** Caller must have verified physical effects on the owning scheduler. This method only commits database state. */
     public CompletableFuture<Operation> completeOperation(UUID id,long expected,String evidence){text(evidence,MAX_PAYLOAD);return finish(id,expected,evidence,false,true,-1);}
@@ -750,6 +831,16 @@ public final class SqliteRepository {
         if(op.phase()==terminal){require(allowReceipt,"Reconciliation was already finalized");return op;} // Receipts never grant a second effect owner.
         require(op.rowVersion()==expected&&op.phase()==(rollback?Phase.RECONCILING:Phase.EFFECTS_APPLIED),"Operation is not ready for completion");
         ownedTower(op.intent().towerId(),next(op.intent().expectedRowVersion()),id);
+        String recorded=evidence;
+        if(nativePickup(op.intent().kind())){
+            if(rollback){
+                require(!NativePortableCustody.PICKUP_ROLLBACK.equals(evidence),"Use startup pickup settlement");
+            }else{
+                require(expected==2&&NativePortableCustody.PICKUP_EFFECTS_APPLIED.equals(op.evidence()),
+                        "Native pickup effects were not verified");
+                recorded=NativePortableCustody.PICKUP_COMPLETE;
+            }
+        }
         if(managedOnly&&catalogManaged(op.before().tower().variantId())&&loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
         Escrow escrow=loadEscrow(id);
         if(escrow!=null)require(rollback?(escrow.payment()==PaymentPhase.REFUNDED&&escrow.hpPhase()==HpPhase.NOT_APPLIED):(escrow.payment()==PaymentPhase.COMMITTED&&escrow.hpPhase()==HpPhase.APPLIED),"Escrow not settled; retain reconciliation");
@@ -761,9 +852,9 @@ public final class SqliteRepository {
         writeTower(rollback?op.before():after,Math.addExact(op.intent().expectedRowVersion(),2),null,false,next(op.intent().expectedRowVersion()),id);
         int saved=exitClock==null
                 ?update("UPDATE operations SET phase=?,row_version=?,evidence=? WHERE id=? AND row_version=?",
-                        terminal.name(),next(expected),evidence,id,expected)
+                        terminal.name(),next(expected),recorded,id,expected)
                 :update("UPDATE operations SET phase=?,row_version=?,evidence=?,after_state=? WHERE id=? AND row_version=?",
-                        terminal.name(),next(expected),evidence,SnapshotCodec.encode(after),id,expected);
+                        terminal.name(),next(expected),recorded,SnapshotCodec.encode(after),id,expected);
         require(saved==1,"Completion CAS lost");return loadOperation(id);
     }
     private State stampExit(Operation op,LongSupplier exitClock,boolean nativeCompletion)throws Exception{

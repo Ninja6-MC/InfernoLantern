@@ -81,6 +81,44 @@ class PaperAwardSaveWitnessTest {
     }
 
     @Test
+    void provesOnlyTheExactEmptyPickupDestinationInAUniqueActorSave() throws IOException {
+        Path file = save(player(PLAYER, DATA_VERSION, SLOT + 1));
+        assertTrue(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, SLOT, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, SLOT + 1, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, -1, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, 36, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(
+                save(player(UUID.randomUUID(), DATA_VERSION, SLOT + 1)), PLAYER, SLOT, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(
+                save(player(PLAYER, DATA_VERSION, SLOT + 1, SLOT + 1)), PLAYER, SLOT, TOWER));
+    }
+
+    @Test
+    void emptyPickupDestinationDoesNotAdmitASecondCopyInInventoryEquipmentOrEnderStorage() throws IOException {
+        Path file = save(markedPlayer(UUID.randomUUID(), false, false));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, SLOT - 1, TOWER));
+
+        file = save(player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 0);
+            name(out, 10, "equipment");
+            name(out, 10, "offhand");
+            markedItem(out, TOWER, true);
+            out.writeByte(0);
+        }));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, SLOT, TOWER));
+
+        file = save(player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 0);
+            name(out, 9, "EnderItems");
+            out.writeByte(10);
+            out.writeInt(1);
+            slot(out, SLOT + 1);
+            markedItem(out, TOWER, false);
+        }));
+        assertFalse(PaperAwardSaveWitness.matchesSavedEmptyDestination(file, PLAYER, SLOT, TOWER));
+    }
+
+    @Test
     void acceptsOnlyTheUniquePrimarySaveFile() throws IOException {
         assumeTrue(directory.getFileSystem().supportedFileAttributeViews().contains("unix"));
         byte[] bytes = player(PLAYER, DATA_VERSION, SLOT);
