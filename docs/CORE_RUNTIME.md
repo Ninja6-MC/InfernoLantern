@@ -181,8 +181,11 @@ placements. Proven no-write award cancellations remain in the journal and do
 not consume that physical history capacity. The runtime admits a new
 placement only if the remaining journal capacity can hold a full cycle.
 Leave the portable item in its recorded slot before stopping. A restart with
-an unacknowledged delivery, a moved portable item, an interrupted operation,
-or uncertain evidence holds the store for review.
+an unacknowledged delivery, a moved portable item, or uncertain evidence holds
+the store for review. The compact runtime can
+[roll back one interrupted pickup](RECONCILIATION.md#native-compact-pickup-interrupted-before-effects)
+when the original drop and empty destination are still independently verified.
+Other interrupted operations stay held.
 Apply catalog changes before starting a flow. Catalog reload is unavailable in
 compact mode, and the existing cascade holds incompatible persisted state.
 

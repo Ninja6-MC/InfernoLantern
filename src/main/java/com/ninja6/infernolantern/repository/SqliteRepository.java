@@ -60,6 +60,7 @@ public final class SqliteRepository {
     }
 
     private record ExistingHold(NativeStartupHold failure, Set<Cell> cells) {}
+    private record StartupInspection(ExistingHold hold, NativePortableCustody.Checkpoint recovery) {}
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
     }
@@ -103,6 +104,7 @@ public final class SqliteRepository {
         FileChannel nativeOwner=null;
         Path registeredOwner=null;
         try {
+            NativePortableCustody.Checkpoint recovery=null;
             Path parent=file.getParent();
             boolean existingNative=nativeStore&&NativeStoreFiles.checkStartupPaths(file);
             if(parent!=null)Files.createDirectories(parent);
@@ -116,16 +118,15 @@ public final class SqliteRepository {
                 if(nativeOwner.tryLock()==null)throw new IOException("Native storage already has an owner");
                 boolean inspect=NativeStoreFiles.inspectExisting(file,nativeOwner);
                 if(existingNative&&!inspect)throw new IOException("Native database changed before inspection");
-                var hold=inspect?inspectNative(file):null;
-                if(hold!=null){
-                    if(hold.cells()==null)throw hold.failure();
-                    if(!NativeStoreFiles.inspectExisting(file,nativeOwner))
-                        throw new IOException("Native database changed during reservation inspection");
-                    var reservations=new HeldReservations(hold.cells(),closed);
-                    onHeld.accept(reservations);
-                    ready.completeExceptionally(hold.failure());
-                    if(!hold.cells().isEmpty())reservations.release.join();
-                    return;
+                if(inspect){
+                    var inspected=inspectNative(file);
+                    if(inspected.hold()!=null){
+                        if(inspected.hold().cells()!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
+                            throw new IOException("Native database changed during reservation inspection");
+                        retainStartupHold(inspected.hold());
+                        return;
+                    }
+                    recovery=inspected.recovery();
                 }
                 if(inspect&&portableWitness!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
                     throw new IOException("Native database changed during startup inspection");
@@ -145,6 +146,14 @@ public final class SqliteRepository {
             else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
+            if(recovery!=null&&!rollbackInterruptedPickup(recovery)){
+                connection.close();
+                connection=null;
+                // The Paper startup witness already guarded this verified break footprint.
+                retainStartupHold(new ExistingHold(new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS),
+                        onHeld==null?null:recoveryFootprint(recovery)));
+                return;
+            }
             ready.complete(this);
             while(fatal==null) {
                 Job<?> job=queue.poll(100,TimeUnit.MILLISECONDS);
@@ -173,30 +182,72 @@ public final class SqliteRepository {
             if(failure==null)closed.complete(null);else closed.completeExceptionally(failure);
         }
     }
-    private ExistingHold inspectNative(Path file)throws Exception{
+    private void retainStartupHold(ExistingHold hold)throws NativeStartupHold{
+        if(hold.cells()==null)throw hold.failure();
+        var reservations=new HeldReservations(hold.cells(),closed);
+        onHeld.accept(reservations);
+        ready.completeExceptionally(hold.failure());
+        if(!hold.cells().isEmpty())reservations.release.join();
+    }
+
+    private StartupInspection inspectNative(Path file)throws Exception{
         try(var inspection=PrivateSqlite.inspectNative(file)){
             connection=inspection;
             try {
                 Schema.inspectNative(inspection);
             } catch(NativeStartupHold hold){
-                if(hold.reason()==NativeStartupHold.Reason.RECORDED_STATE&&portableWitness!=null
-                        &&NativePortableCustody.matches(file,inspection,checkpoint->{
-                            boolean matched=portableWitness.matches(checkpoint);
-                            resumedWorldCustody=matched&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
-                            return matched;
-                        })){
-                    validateStoredRows();
-                    return null;
+                boolean pending=hold.reason()==NativeStartupHold.Reason.PENDING_OPERATIONS;
+                if((pending||hold.reason()==NativeStartupHold.Reason.RECORDED_STATE)&&portableWitness!=null){
+                    var verified=NativePortableCustody.match(file,inspection,portableWitness,pending);
+                    if(verified.isPresent()){
+                        var checkpoint=verified.get().checkpoint();
+                        resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
+                        validateStoredRows();
+                        return new StartupInspection(null,pending?checkpoint:null);
+                    }
                 }
                 var cells=onHeld!=null&&Files.size(file)<=NativeReservationSnapshot.MAX_DATABASE_BYTES
                         ?NativeReservationSnapshot.inspect(inspection).orElse(null):null;
-                return new ExistingHold(hold,cells);
+                return new StartupInspection(new ExistingHold(hold,cells),null);
             }
             validateStoredRows();
-            return null;
+            return new StartupInspection(null,null);
         }finally{
             connection=null;
         }
+    }
+
+    private static Set<Cell> recoveryFootprint(NativePortableCustody.Checkpoint recovery){
+        var position=recovery.dropped().placement().placement().intent().after().tower().position();
+        return Set.of(new Cell(position.world(),position.x(),position.y(),position.z()),
+                new Cell(position.world(),position.x(),Math.addExact(position.y(),1),position.z()));
+    }
+
+    private boolean rollbackInterruptedPickup(NativePortableCustody.Checkpoint recovery)throws Exception{
+        return transaction(()->{
+            try {
+                if(NativePortableCustody.read(connection,true).filter(recovery::equals).isEmpty())return false;
+            } catch(IOException|RuntimeException unavailable) {
+                return false;
+            }
+            try {
+                if(!portableWitness.recheckInterruptedPickup(recovery))return false;
+            } catch(InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch(Exception unavailable) {
+                return false;
+            }
+            var operation=recovery.interruptedPickup().operation();
+            var tower=recovery.tower();
+            require(update("UPDATE operations SET phase='ROLLED_BACK',row_version=2,evidence=?"
+                            +" WHERE id=? AND phase='INTENT' AND row_version=0",
+                    NativePortableCustody.PICKUP_ROLLBACK,operation.intent().id())==1,"Pickup recovery operation CAS lost");
+            require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
+                    next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),operation.intent().id())==1,
+                    "Pickup recovery tower CAS lost");
+            return true;
+        });
     }
     private <T> CompletableFuture<T> submit(Callable<T> action) {
         var future=new CompletableFuture<T>();

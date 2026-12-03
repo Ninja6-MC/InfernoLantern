@@ -170,12 +170,23 @@ public final class PaperAwardSaveWitness {
 
     /** Prove that the stopped placer no longer carries any copy of the placed lantern. */
     public static boolean matchesSavedAbsence(Path file, UUID player, UUID tower) {
+        return matchesSavedAbsence(file, player, tower, -1);
+    }
+
+    /** Prove the interrupted pickup's exact destination is empty and no copy is in the player's save. */
+    public static boolean matchesSavedEmptyDestination(Path file, UUID player, int slot, UUID tower) {
+        return slot >= 0 && slot < 36 && matchesSavedAbsence(file, player, tower, slot);
+    }
+
+    private static boolean matchesSavedAbsence(Path file, UUID player, UUID tower, int emptySlot) {
         byte[] bytes = readPlayerSave(file, player, false);
         if (bytes == null) return false;
         try {
             Nbt saved = readRoot(bytes);
             Map<String, Nbt> root = saved.compound();
-            return validPlayer(root, player) && inventory(root) != null && !containsTower(saved, tower);
+            var items = inventory(root);
+            if (!validPlayer(root, player) || items == null || containsTower(saved, tower)) return false;
+            return emptySlot < 0 || items.entries().stream().noneMatch(stack -> slotIndex(stack.compound()) == emptySlot);
         } catch (IOException | DataFormatException unavailable) {
             return false;
         }
@@ -271,7 +282,7 @@ public final class PaperAwardSaveWitness {
         if (items == null) return null;
         for (Nbt stack : items.entries()) {
             var selected = stack.compound();
-            if (Byte.toUnsignedInt((Byte) selected.get("Slot").value()) != slot) continue;
+            if (slotIndex(selected) != slot) continue;
             var item = new LinkedHashMap<>(selected);
             item.remove("Slot");
             if (!validStack(item) || duplicateTower(root, items, selected)) return null;
@@ -295,13 +306,16 @@ public final class PaperAwardSaveWitness {
                 || items.type() != COMPOUND && (items.type() != END || !items.entries().isEmpty())) return null;
         var seen = new BitSet(256);
         for (Nbt stack : items.entries()) {
-            Nbt index = stack.compound().get("Slot");
-            if (index == null || index.type() != BYTE) return null;
-            int position = Byte.toUnsignedInt((Byte) index.value());
-            if (seen.get(position)) return null;
+            int position = slotIndex(stack.compound());
+            if (position < 0 || seen.get(position)) return null;
             seen.set(position);
         }
         return items;
+    }
+
+    private static int slotIndex(Map<String, Nbt> fields) {
+        Nbt index = fields.get("Slot");
+        return index != null && index.type() == BYTE ? Byte.toUnsignedInt((Byte) index.value()) : -1;
     }
 
     private static boolean duplicateTower(Map<String, Nbt> player, NbtList inventory, Map<String, Nbt> selected) {

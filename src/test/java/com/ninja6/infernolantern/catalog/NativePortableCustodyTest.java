@@ -337,6 +337,152 @@ class NativePortableCustodyTest {
         assertPreservedHold(file, checkpoint -> fail("Terminal loss is not a resumable checkpoint"));
     }
 
+    @Test void recoversAnUntouchedPickupAndStillHasRoomForTheFreshPickup() throws Exception {
+        var file = directory.resolve("pickup-at-capacity.db");
+        var position = new Position(WORLD, 4, 70, 4, "north");
+        UUID picker = UUID.randomUUID();
+        var fixture = interruptedPickup(file, position, picker, 5, Phase.INTENT);
+        var pending = fixture.operation();
+        var initial = new AtomicReference<NativePortableCustody.Checkpoint>();
+        var finalCheck = new AtomicBoolean();
+        assertPreservedHold(file, checkpoint -> true, NativeStartupHold.Reason.PENDING_OPERATIONS);
+        var reopened = open(file, pickupRecovery(checkpoint -> {
+            assertTrue(initial.compareAndSet(null, checkpoint));
+            assertEquals(pending, checkpoint.interruptedPickup().operation());
+            assertEquals(new RecoveryEnvelope.Inventory(picker, 4, GROUND, null),
+                    checkpoint.interruptedPickup().destination());
+            assertEquals(ACTOR, checkpoint.holder());
+            assertEquals(pending.before(), checkpoint.tower().state());
+            assertEquals(pending.intent().id(), checkpoint.tower().activeOperation());
+            assertEquals(5, checkpoint.cycles().size());
+            assertEquals(1, checkpoint.rollbacks().size());
+            assertTrue(checkpoint.pickupRollbacks().isEmpty());
+            return true;
+        }, checkpoint -> {
+            assertTrue(finalCheck.compareAndSet(false, true));
+            assertSame(initial.get(), checkpoint);
+            return true;
+        }));
+        Operation rollback;
+        try {
+            assertTrue(finalCheck.get());
+            assertTrue(reopened.resumedWorldCustody());
+            var saved = get(reopened.tower(fixture.delivery().tower())).orElseThrow();
+            assertEquals(pending.before(), saved.state());
+            assertEquals(pending.intent().expectedRowVersion() + 2, saved.rowVersion());
+            assertTrue(saved.mutationReady());
+            rollback = get(reopened.operation(pending.intent().id())).orElseThrow();
+            assertEquals(Phase.ROLLED_BACK, rollback.phase());
+            assertEquals(2, rollback.rowVersion());
+            assertEquals(pending.intent(), rollback.intent());
+        } finally {
+            get(reopened.closeAsync());
+        }
+        var retry = open(file, checkpoint -> {
+            assertNull(checkpoint.interruptedPickup());
+            assertEquals(List.of(rollback), checkpoint.pickupRollbacks().stream()
+                    .map(NativePortableCustody.InterruptedPickup::operation).toList());
+            return true;
+        });
+        try {
+            pickUp(retry, fixture.delivery().tower(), position, GROUND, 4);
+        } finally {
+            get(retry.closeAsync());
+        }
+        var portable = open(file, checkpoint -> {
+            assertTrue(checkpoint.retrieved());
+            assertEquals(19, checkpoint.tower().state().tower().generation());
+            assertEquals(rollback, checkpoint.pickupRollbacks().getFirst().operation());
+            return true;
+        });
+        get(portable.closeAsync());
+    }
+
+    @Test void failedFinalPickupCheckPreservesBytesAndOwnerLease() throws Exception {
+        var file = directory.resolve("pickup-second-witness.db");
+        fixturePickup(file, Phase.INTENT);
+        byte[] before = Files.readAllBytes(file);
+        var hold = new AtomicReference<SqliteRepository.HeldReservations>();
+        var sawFinal = new AtomicBoolean();
+        var witness = pickupRecovery(checkpoint -> true, checkpoint -> {
+            sawFinal.set(true);
+            throw new java.util.concurrent.TimeoutException("Final save witness unavailable");
+        });
+        var failure = assertThrows(ExecutionException.class,
+                () -> get(SqliteRepository.openNativePortable(file, 8, hold::set, witness)));
+        assertEquals(NativeStartupHold.Reason.PENDING_OPERATIONS,
+                assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
+        assertTrue(sawFinal.get());
+        assertNotNull(hold.get());
+        assertFalse(hold.get().cells().isEmpty());
+        try {
+            assertThrows(ExecutionException.class, () -> open(file, checkpoint -> fail("Owner lease is retained")));
+            assertArrayEquals(before, Files.readAllBytes(file));
+        } finally {
+            get(hold.get().closeAsync());
+        }
+        assertArrayEquals(before, Files.readAllBytes(file));
+    }
+
+    @Test void nonIntentAndRepeatedInterruptedPickupsStayHeld() throws Exception {
+        for (Phase phase : List.of(Phase.EFFECTS_APPLIED, Phase.RECONCILING)) {
+            var file = directory.resolve("pickup-" + phase + ".db");
+            fixturePickup(file, phase);
+            assertPreservedHold(file, checkpoint -> fail("Physical effects may already have started"),
+                    NativeStartupHold.Reason.PENDING_OPERATIONS);
+        }
+
+        var file = directory.resolve("pickup-interrupted-again.db");
+        var fixture = fixturePickup(file, Phase.INTENT);
+        var reopened = open(file, pickupRecovery(checkpoint -> true, checkpoint -> true));
+        try {
+            get(reopened.beginIntent(pickupIntent(reopened, fixture.delivery().tower(),
+                    new Position(WORLD, 4, 70, 4, "north"), GROUND, ACTOR, 4)));
+        } finally {
+            get(reopened.closeAsync());
+        }
+        assertPreservedHold(file, checkpoint -> fail("This ground generation already used startup rollback"),
+                NativeStartupHold.Reason.PENDING_OPERATIONS);
+    }
+
+    private record PickupFixture(CampaignDelivery delivery, Operation operation) {}
+
+    private static PickupFixture fixturePickup(Path file, Phase phase) throws Exception {
+        return interruptedPickup(file, new Position(WORLD, 4, 70, 4, "north"), ACTOR, 0, phase);
+    }
+
+    private static PickupFixture interruptedPickup(Path file, Position position, UUID picker,
+                                                   int completedCycles, Phase phase) throws Exception {
+        var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+        try {
+            var delivery = award(repo, true);
+            if (completedCycles > 0) rollbackPlacement(repo, delivery.tower(), COMPENSATED, false);
+            for (int at = 0; at < completedCycles; at++) retrieve(repo, delivery.tower());
+            completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+            completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
+            var intent = pickupIntent(repo, delivery.tower(), position, GROUND, picker, 4);
+            var operation = get(repo.beginIntent(intent));
+            if (phase != Phase.INTENT)
+                operation = get(repo.advanceOperation(intent.id(), operation.rowVersion(), Phase.INTENT, phase, "Unsettled pickup"));
+            return new PickupFixture(delivery, operation);
+        } finally {
+            get(repo.closeAsync());
+        }
+    }
+
+    private static NativePortableCustody.Witness pickupRecovery(NativePortableCustody.Witness first,
+                                                                 NativePortableCustody.Witness last) {
+        return new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) throws Exception {
+                return first.matches(checkpoint);
+            }
+
+            @Override public boolean recheckInterruptedPickup(NativePortableCustody.Checkpoint checkpoint) throws Exception {
+                return last.matches(checkpoint);
+            }
+        };
+    }
+
     private static ItemLifecycle.Request lossRequest(Tower tower, UUID drop, Anchor anchor, String reason) {
         return new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, ItemLifecycle.token(tower),
                 1, drop, anchor, null, new Document(1, reason));
@@ -970,13 +1116,23 @@ class NativePortableCustodyTest {
 
     private static void pickUp(SqliteRepository repo, UUID towerId, Position position, ResourceBytes groundSource,
                                int pickupSlot) throws Exception {
+        var intent = pickupIntent(repo, towerId, position, groundSource, ACTOR, pickupSlot);
+        var admitted = get(repo.beginIntent(intent));
+        var applied = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
+                Phase.EFFECTS_APPLIED, "Effect verified"));
+        get(repo.completeOperation(intent.id(), applied.rowVersion(), "Effect completed"));
+    }
+
+    private static Intent pickupIntent(SqliteRepository repo, UUID towerId, Position position, ResourceBytes groundSource,
+                                       UUID actor, int pickupSlot) throws Exception {
         var grounded = get(repo.tower(towerId)).orElseThrow();
         var tower = grounded.state().tower();
-        var pickup = new Document(1, "action=pickup;actor=" + ACTOR + ";session=" + SESSION
+        var pickup = new Document(1, "action=pickup;actor=" + actor + ";session=" + SESSION
                 + ";slot=" + pickupSlot + ";source=" + Base64.getEncoder().encodeToString(groundSource.copy()));
-        transition(repo, tower, grounded.rowVersion(), UUID.randomUUID(),
+        return new Intent(UUID.randomUUID(), towerId, grounded.rowVersion(), tower.generation(), tower.deploymentRevision(),
+                "item-pickup",
                 new State(tower(tower, Form.PORTABLE, tower.generation() + 1, tower.deploymentRevision(), null), null, List.of()),
-                RecoveryEnvelope.item("item-pickup", anchor(position), pickup), "item-pickup");
+                RecoveryEnvelope.item("item-pickup", anchor(position), pickup));
     }
 
     private static Intent nativePlacementIntent(SqliteRepository repo, UUID towerId, Position position,

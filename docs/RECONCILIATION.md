@@ -1,6 +1,6 @@
 # Evidence-Bounded Interrupted-Operation Reconciliation
 
-Task #11 is **partial**. `ReconciliationService` implements explicit, asynchronous recovery calls; `RecoveryEnvelope` records a strict observation recipe; `PaperRecoveryPort` supplies a one-attempt item observation/activation boundary. `MatchedItemSaves` compares that observation with independently inspected save evidence. None is registered by the plugin entry point. There is no startup replay, recovery command, native repair permission, Minecraft save scanner or new gameplay feature. The existing prototype still refuses mutations when its pending journal gate fails. No shared server data was inspected, changed, deployed or repaired by this implementation.
+Task #11 is **partial**. `ReconciliationService` implements explicit, asynchronous recovery calls. `RecoveryEnvelope` records a strict observation recipe, `PaperRecoveryPort` supplies a one-attempt item observation boundary, and `MatchedItemSaves` compares that observation with independently inspected save evidence. The general reconciliation service is still unwired. The opt-in compact Java runtime has one separate startup rollback for a pickup whose saved state matches the pre-pickup state.
 
 Tasks #9/#10 and G1 remain open. Service tests and API doubles do not accept native placement, independent world/player-save recovery or the already audited test environment. Preserve that environment and its scenario evidence; do not install this development candidate there to try to clear quarantine.
 
@@ -37,12 +37,28 @@ boundary. The comparator performs no file I/O on the owner thread and includes a
 capture fingerprint in the observation. A replaced or withdrawn capture invalidates the
 current attempt. A production capture producer and readiness coordinator are still pending.
 
-The [native catalog startup check](CORE_RUNTIME.md#storage-and-shutdown) holds
-publication when its own store contains pending or terminal gameplay evidence.
-It inspects a sidecar-free store under its existing owner lock and leaves any
-unexamined SQLite sidecars in place. Status identifies the reason without
-reporting operation or player identifiers. A held startup admits no reload,
-reconciliation, or physical activation.
+The [native catalog startup check](CORE_RUNTIME.md#storage-and-shutdown)
+inspects a sidecar-free store under its existing owner lock. It leaves any
+unexamined SQLite sidecars in place. Status identifies a hold without reporting
+operation or player identifiers.
+
+## Native compact pickup interrupted before effects
+
+In opt-in compact Java gameplay, startup can roll back one pending
+`item-pickup` at its initial `INTENT` phase when the existing custody record
+and independent saved evidence match. The original break drop must still be
+present with its exact UUID, operation tag, and item stack. The player named
+in the pickup intent must have an empty recorded destination slot, and
+neither the placer nor the intended picker may have a saved copy of that
+lantern. The relevant chunks must match the restored footprint and show no
+duplicate ground item. Startup keeps the players offline during verification.
+
+The rollback clears the pending operation in SQLite and retains the original
+ground generation. The player can then attempt a new pickup through the normal
+route. Startup allows one such rollback per ground generation. A second
+interruption in that generation, or missing, altered, duplicate, or
+post-effect evidence, stays on hold. A store with SQLite sidecars also stays
+on hold with those files intact.
 
 ## Offline journal inspection
 
