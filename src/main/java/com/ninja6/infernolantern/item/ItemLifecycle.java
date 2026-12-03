@@ -57,14 +57,17 @@ public final class ItemLifecycle implements AutoCloseable {
                         "item-" + request.action().name().toLowerCase(Locale.ROOT), after,
                         RecoveryEnvelope.item("item-"+request.action().name().toLowerCase(Locale.ROOT),request.anchor(),request.effects()));
                 intentAttempted.set(true);
-                return repository.beginIntent(intent).thenCompose(operation -> {
-                    Claim claim = new Claim(request, operation, token(after.tower()));
-                    return scheduler.supply(request.anchor(), () -> !closed && effects.apply(claim))
-                            .handle((applied, failure) -> failure == null && Boolean.TRUE.equals(applied))
-                            .thenCompose(applied -> applied ? scheduler.supply(request.anchor(), () -> !closed && effects.verify(claim))
-                                    .handle((verified, failure) -> failure == null && Boolean.TRUE.equals(verified))
-                                    .thenCompose(verified -> verified ? finish(operation) : quarantine(operation)) : quarantine(operation));
-                });
+                return repository.beginIntent(intent).thenCompose(operation -> armPickup(request, operation))
+                        .thenCompose(operation -> {
+                            Claim claim = new Claim(request, operation, token(after.tower()));
+                            return scheduler.supply(request.anchor(), () -> !closed && effects.apply(claim))
+                                    .handle((applied, failure) -> failure == null && Boolean.TRUE.equals(applied))
+                                    .thenCompose(applied -> applied ? scheduler.supply(request.anchor(),
+                                            () -> !closed && effects.verify(claim))
+                                            .handle((verified, failure) -> failure == null && Boolean.TRUE.equals(verified))
+                                            .thenCompose(verified -> verified ? finish(operation) : quarantine(operation))
+                                            : quarantine(operation));
+                        });
             });
         }).handle((result, failure) -> {
             if (failure == null) return result;
@@ -75,6 +78,15 @@ public final class ItemLifecycle implements AutoCloseable {
         })
                 .whenComplete((result, failure) -> admitted.remove(request.operation()));
     }
+    private CompletableFuture<Operation> armPickup(Request request, Operation operation) {
+        if (request.action() != Action.PICKUP || !repository.requiresPickupEffectFence())
+            return CompletableFuture.completedFuture(operation);
+        // Enter the owner before arming. An unavailable owner leaves the fresh intent untouched.
+        return scheduler.supply(request.anchor(), () -> !closed).thenCompose(available -> available
+                ? repository.armNativePickupEffects(operation)
+                : CompletableFuture.failedFuture(new IllegalStateException("Pickup owner unavailable")));
+    }
+
     private CompletableFuture<Result> finish(Operation operation) {
         return repository.advanceOperation(operation.intent().id(), operation.rowVersion(), Phase.INTENT,
                 Phase.EFFECTS_APPLIED, "Owner scheduler verified named item effects; independent save boundaries remain")

@@ -45,9 +45,11 @@ operation or player identifiers.
 ## Native compact pickup interrupted before effects
 
 In opt-in compact Java gameplay, startup can roll back one pending
-`item-pickup` at its initial `INTENT` phase when the existing custody record
-and independent saved evidence match. The original break drop must still be
-present with its exact UUID, operation tag, and item stack. The player named
+`item-pickup` with its original pre-effects marker when the custody record
+and independent saved evidence match. Pickup durably marks the intent as
+armed before writing the inventory or removing the drop. Earlier intents
+without the marker and armed intents stay on hold. The original break drop
+must still be present with its exact UUID, operation tag, and item stack. The player named
 in the pickup intent must have an empty recorded destination slot, and
 neither the placer nor the intended picker may have a saved copy of that
 lantern. The relevant chunks must match the restored footprint and show no

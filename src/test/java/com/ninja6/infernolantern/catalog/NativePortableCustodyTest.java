@@ -445,6 +445,83 @@ class NativePortableCustodyTest {
                 NativeStartupHold.Reason.PENDING_OPERATIONS);
     }
 
+    @Test void legacyAndArmedPickupIntentsStayHeldBeforeTheWitness() throws Exception {
+        for (boolean armed : List.of(false, true)) {
+            var file = directory.resolve("pickup-fence-hold-" + armed + ".db");
+            var position = new Position(WORLD, 4, 70, 4, "north");
+            var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+            try {
+                var drop = createGround(repo, position);
+                var pickup = get(repo.beginIntent(pickupIntent(repo, drop.tower(), position, GROUND, ACTOR, 4)));
+                if (armed) {
+                    assertThrows(ExecutionException.class, () -> get(repo.advanceOperation(pickup.intent().id(), 0,
+                            Phase.INTENT, Phase.EFFECTS_APPLIED, "No owner proof")));
+                    var admitted = get(repo.armNativePickupEffects(pickup));
+                    assertEquals(Phase.INTENT, admitted.phase());
+                    assertEquals(1, admitted.rowVersion());
+                    assertEquals(pickup.intent(), admitted.intent());
+                    assertThrows(ExecutionException.class, () -> get(repo.armNativePickupEffects(pickup)));
+                    assertThrows(ExecutionException.class, () -> get(repo.armNativePickupEffects(admitted)));
+                    assertEquals(admitted, get(repo.operation(pickup.intent().id())).orElseThrow());
+                    assertEquals(3, get(repo.tower(drop.tower())).orElseThrow().state().tower().generation());
+                }
+            } finally {
+                get(repo.closeAsync());
+            }
+            if (!armed) {
+                try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+                    assertEquals(1, sql.executeUpdate("UPDATE operations SET evidence='Intent recorded; world effects unverified'"
+                            + " WHERE kind='item-pickup'"));
+                }
+            }
+            assertPreservedHold(file, checkpoint -> fail("Pickup has no proof that effects never started"),
+                    NativeStartupHold.Reason.PENDING_OPERATIONS);
+        }
+    }
+
+    @Test void completedLegacyAndArmedPickupsRetainPortableRestartAdmission() throws Exception {
+        for (boolean legacy : List.of(false, true)) {
+            var file = directory.resolve("pickup-completed-" + legacy + ".db");
+            var position = new Position(WORLD, 4, 70, 4, "north");
+            var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+            CampaignDelivery drop;
+            try {
+                drop = createGround(repo, position);
+                pickUp(repo, drop.tower(), position, GROUND, 4);
+            } finally {
+                get(repo.closeAsync());
+            }
+            if (legacy) {
+                try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+                    assertEquals(1, sql.executeUpdate("UPDATE operations SET row_version=2,"
+                            + " evidence='Item effect verification complete; not a player/chunk save transaction'"
+                            + " WHERE kind='item-pickup'"));
+                }
+            }
+            var reopened = open(file, checkpoint -> {
+                assertEquals(Form.PORTABLE, checkpoint.tower().state().tower().form());
+                assertEquals(drop.tower(), checkpoint.tower().state().tower().id());
+                assertEquals(legacy ? 2 : 3, checkpoint.cycles().getFirst().pickup().rowVersion());
+                return true;
+            });
+            get(reopened.closeAsync());
+            if (!legacy) {
+                try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+                    assertEquals(1, sql.executeUpdate("UPDATE operations SET evidence='Unrecognized pickup receipt'"
+                            + " WHERE kind='item-pickup'"));
+                }
+                assertPreservedHold(file, checkpoint -> fail("Armed completion requires its exact receipt"));
+            }
+        }
+    }
+
+    private static CampaignDelivery createGround(SqliteRepository repo, Position position) throws Exception {
+        var delivery = award(repo, true);
+        completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+        completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
+        return delivery;
+    }
+
     private record PickupFixture(CampaignDelivery delivery, Operation operation) {}
 
     private static PickupFixture fixturePickup(Path file, Phase phase) throws Exception {
@@ -462,8 +539,10 @@ class NativePortableCustodyTest {
             completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
             var intent = pickupIntent(repo, delivery.tower(), position, GROUND, picker, 4);
             var operation = get(repo.beginIntent(intent));
-            if (phase != Phase.INTENT)
+            if (phase != Phase.INTENT) {
+                if (phase == Phase.EFFECTS_APPLIED) operation = get(repo.armNativePickupEffects(operation));
                 operation = get(repo.advanceOperation(intent.id(), operation.rowVersion(), Phase.INTENT, phase, "Unsettled pickup"));
+            }
             return new PickupFixture(delivery, operation);
         } finally {
             get(repo.closeAsync());
@@ -1118,6 +1197,7 @@ class NativePortableCustodyTest {
                                int pickupSlot) throws Exception {
         var intent = pickupIntent(repo, towerId, position, groundSource, ACTOR, pickupSlot);
         var admitted = get(repo.beginIntent(intent));
+        admitted = get(repo.armNativePickupEffects(admitted));
         var applied = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
                 Phase.EFFECTS_APPLIED, "Effect verified"));
         get(repo.completeOperation(intent.id(), applied.rowVersion(), "Effect completed"));

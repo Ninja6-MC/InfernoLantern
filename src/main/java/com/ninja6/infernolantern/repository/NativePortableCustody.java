@@ -31,9 +31,12 @@ public final class NativePortableCustody {
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
+    static final String ITEM_PICKUP = "item-pickup";
+    static final String PICKUP_INTENT = "Native pickup recorded before effect admission";
+    static final String PICKUP_ARMED = "Native pickup effects admitted";
+    static final String PICKUP_EFFECTS_APPLIED = "Native pickup effects verified by the owner";
+    static final String PICKUP_COMPLETE = "Native pickup committed after verified effects";
     static final String PICKUP_ROLLBACK = "Startup verified the original drop and empty pickup destination";
-    private static final String UNVERIFIED_INTENT = "Intent recorded; world effects unverified";
-    private static final String ITEM_PICKUP = "item-pickup";
     private static final String ITEM_LOSS = "item-loss";
     private static final Document DESPAWN = new Document(1, "despawn");
     private static final Set<String> NATIVE_PLACEMENT_TERRAIN = Set.of("minecraft:air", "minecraft:cave_air", "minecraft:void_air");
@@ -471,6 +474,7 @@ public final class NativePortableCustody {
                             && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
                     long receiptVersion = integer(rows, "row_version");
+                    boolean armedPickupReceipt = ITEM_PICKUP.equals(kind) && receiptVersion == 3 && !pickupRollback;
                     if (pickupRollback || pickupIntent) {
                         require(receiptVersion == (pickupIntent ? 0 : 2));
                     } else if (rolledBack) {
@@ -478,13 +482,14 @@ public final class NativePortableCustody {
                                 : step == 0 && rollbacks.size() < MAX_COMPENSATED_PLACEMENTS
                                         && (receiptVersion == 2 || receiptVersion == 3));
                     } else {
-                        require("COMPLETE".equals(rows.getObject("phase")) && receiptVersion == (index == 0 ? 3 : 2));
+                        require("COMPLETE".equals(rows.getObject("phase"))
+                                && (armedPickupReceipt || receiptVersion == (index == 0 ? 3 : 2)));
                     }
                     var op = readOperation(connection, rows, index, expectedVersion);
                     require(state.equals(op.before()));
                     if (pickupIntent || pickupRollback) {
                         require(pickupRollbackGenerations.add(state.tower().generation()));
-                        var attempt = verifyPickupAttempt(op, pickupIntent ? UNVERIFIED_INTENT : PICKUP_ROLLBACK);
+                        var attempt = verifyPickupAttempt(op, pickupIntent ? PICKUP_INTENT : PICKUP_ROLLBACK);
                         if (pickupIntent) {
                             require(op.intent().id().equals(tower.activeOperation()));
                             interrupted = attempt;
@@ -499,6 +504,7 @@ public final class NativePortableCustody {
                     } else if (rolledBack) {
                         rollbacks.add(op);
                     } else {
+                        if (armedPickupReceipt) verifyPickupAttempt(op, PICKUP_COMPLETE);
                         operations.add(op);
                         state = op.intent().after();
                     }
