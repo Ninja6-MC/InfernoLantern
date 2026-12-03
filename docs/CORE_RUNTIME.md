@@ -107,7 +107,8 @@ before/after union of each active journal. When a nonempty projection is
 published on the Paper owner thread, status reports that the recorded native
 cells are guarded against direct player edits. The guard checks world UUID
 and exact coordinates for breaking, placement including multi-block placement,
-and bucket fill or empty. It does no file or database I/O and loads no chunks.
+and bucket fill or empty. It also guards those cells against explosions, piston
+movement, and entity block changes. It does no file or database I/O and loads no chunks.
 The native owner lock stays held until the guard closes. The read inspection
 accepts at most 256 MiB of database data, 1,024 towers and pending operations,
 and 65,536 current component rows and reserved cells. These are inspection
@@ -150,12 +151,17 @@ Break the compact base and walk over its drop. The same tower identity advances
 from portable to compact to ground and back to portable. The retrieved item
 can be placed again, including after a clean restart.
 
-Clean restart admission currently covers the original saved award or the
-retrieved portable item in its exact recorded player slot. Startup checks that
-each placement consumed the exact item issued or retrieved before it, each
-recorded compact footprint is restored, and the recorded visuals and drops
-are absent. If cycles reuse a cell, the newest recorded original block state
-sets its expected terrain. A pending award can reopen for retry if delivery never began or every
+Clean restart admission covers a settled compact placement and a portable item
+in its exact recorded player slot. For a placed lantern, startup checks the
+original reservation, the expected base block, and the exact saved visual and
+helmet. The placer’s saved inventory must have no copy of that lantern. The
+startup uses the saved catalog configuration and rechecks the placed evidence
+before enabling gameplay. The player can then break and retrieve the same
+lantern. Startup checks that each placement consumed the exact item
+issued or retrieved before it, and that older visuals and drops are gone.
+Old footprints must have their recorded terrain. Where cycles reuse a cell,
+the newest record sets the expected block state. A pending award can reopen
+for retry if delivery never began or every
 attempt was cancelled before writing to inventory. A compensated placement
 records the exact slot where the lantern was restored. Startup checks that
 slot when it is the latest custody record, the restored footprint, and the
@@ -165,9 +171,9 @@ The 20-record physical custody inspection bound includes up to 16 compensated
 placements. Proven no-write award cancellations remain in the journal and do
 not consume that physical history capacity. The runtime admits a new
 placement only if the remaining journal capacity can hold a full cycle.
-Leave the portable item in its recorded slot before stopping. A restart with a placed structure,
-a ground item, an unacknowledged delivery, a moved item, or uncertain evidence
-holds the store for review.
+Leave the portable item in its recorded slot before stopping. A restart with a
+ground item, an unacknowledged delivery, a moved portable item, or uncertain
+evidence holds the store for review.
 Apply catalog changes before starting a flow. Catalog reload is unavailable in
 compact mode, and the existing cascade holds incompatible persisted state.
 
@@ -176,7 +182,7 @@ compact mode, and the existing cascade holds incompatible persisted state.
 | Route | Current boundary |
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
-| Item lifecycle, placement and recovery | Compact Java mode covers repeated place, break, pickup, and verified portable restarts. Other lifecycle paths require their native owners and matching save evidence. |
+| Item lifecycle, placement and recovery | Compact Java mode covers repeated place, break, pickup, and verified compact and portable restarts. Other lifecycle paths require their native owners and matching save evidence. |
 | Switches, lighting, combat, blasts and pistons | Requires loaded component, protection-provider and owner registration. |
 | Repair, health view and campaign awards | One Java campaign award is supported in compact mode. Repair and the health view still require native menu/session routing. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |

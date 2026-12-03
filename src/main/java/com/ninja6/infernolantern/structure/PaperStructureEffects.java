@@ -131,6 +131,20 @@ public final class PaperStructureEffects implements WorldEffects {
     static boolean componentOwned(Entity e,UUID world,UUID tower,long revision){return e!=null&&e.isValid()&&e.getWorld().getUID().equals(world)
             &&tower.toString().equals(e.getPersistentDataContainer().get(TOWER,PersistentDataType.STRING))
             &&Long.valueOf(revision).equals(e.getPersistentDataContainer().get(REVISION,PersistentDataType.LONG));}
+
+    /** Matches the published visual recorded by a completed compact placement. */
+    public static boolean matchesPublishedVisual(Entity entity, Component component, Tower tower, UUID operation,
+                                                 ResourceBytes helmet) {
+        if (!(entity instanceof ArmorStand stand) || !component.entity().equals(stand.getUniqueId())
+                || !componentOwned(stand, component.world(), tower.id(), tower.deploymentRevision())
+                || !operation.toString().equals(stand.getPersistentDataContainer().get(OPERATION, PersistentDataType.STRING))
+                || !stand.isMarker() || !stand.isInvisible() || !stand.isInvulnerable()
+                || stand.hasGravity() || !stand.isPersistent()) return false;
+        var location = stand.getLocation();
+        return location.getX() == component.x() + .5 && location.getY() == component.y()
+                && location.getZ() == component.z() + .5
+                && Arrays.equals(helmet.copy(), bytes(stand.getEquipment().getHelmet()));
+    }
     private boolean owned(Entity e,long revision){return componentOwned(e,request.base().world(),request.tower(),revision);}
     private boolean atStage(Entity e){Location expected=stageLocations.get(e.getUniqueId());Location actual=e.getLocation();return expected!=null&&expected.getWorld().equals(actual.getWorld())&&expected.getX()==actual.getX()&&expected.getY()==actual.getY()&&expected.getZ()==actual.getZ();}
     private boolean visualStage(ArmorStand e){return ours(e)&&atStage(e)&&e.isMarker()&&e.isInvisible()&&e.isInvulnerable()&&!e.hasGravity()&&bytes(e.getEquipment().getHelmet())==null;}

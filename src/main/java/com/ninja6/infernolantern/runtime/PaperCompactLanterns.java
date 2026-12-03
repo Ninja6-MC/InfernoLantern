@@ -11,6 +11,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
+import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
@@ -107,9 +108,14 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     /** Register before the general marked-item interaction guard. */
-    public void start() {
+    public void start(State resumed) {
         requireOwner();
         if (closed || started) throw new IllegalStateException("Compact routes are already started or closed");
+        if (resumed != null) {
+            var tower = resumed.tower();
+            if (tower.form() != Form.COMPACT) throw new IllegalArgumentException("Expected a compact structure");
+            placed.put(cell(tower.position()), tower.id());
+        }
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(this, plugin);
         manager.registerEvents(pistons, plugin);

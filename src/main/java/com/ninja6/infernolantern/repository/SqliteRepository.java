@@ -28,10 +28,13 @@ public final class SqliteRepository {
     private volatile Object observationCatalog = new Object();
     private final CompletableFuture<SqliteRepository> ready = new CompletableFuture<>();
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
+    private final CompletableFuture<Void> compactHoldRelease = new CompletableFuture<>();
     private volatile boolean closing;
+    private boolean holdingCompact;
     private volatile Throwable fatal;
     private Connection connection;
     private String validatedEngineVersion;
+    private boolean resumedCompact;
     private final Thread worker;
     private final boolean nativeStore;
     private final Consumer<HeldReservations> onHeld;
@@ -84,7 +87,7 @@ public final class SqliteRepository {
             Consumer<HeldReservations> observer) {
         return open(file,queueCapacity,true,Objects.requireNonNull(observer),null);
     }
-    /** The dedicated native owner may reopen only catalog state or independently matched portable custody. */
+    /** The native owner may reopen catalog state or independently matched gameplay custody. */
     public static CompletableFuture<SqliteRepository> openNativePortable(Path file,int queueCapacity,
             Consumer<HeldReservations> observer,NativePortableCustody.Witness witness) {
         return open(file,queueCapacity,true,observer,Objects.requireNonNull(witness));
@@ -138,14 +141,25 @@ public final class SqliteRepository {
                 if(!rows.next())throw new SQLException("Missing validated SQLite version");
                 validatedEngineVersion=rows.getString(1);
             }
-            if(portableWitness!=null)Schema.initializeMatchedNative(connection);
+            if(resumedCompact)Schema.initializeResumedCompact(connection);
+            else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
             ready.complete(this);
             while(fatal==null) {
                 Job<?> job=queue.poll(100,TimeUnit.MILLISECONDS);
                 if(job!=null)job.run();
-                synchronized(admission){if(closing&&queue.isEmpty())break;}
+                boolean park;
+                synchronized(admission) {
+                    if(closing&&queue.isEmpty())break;
+                    park=holdingCompact&&queue.isEmpty();
+                }
+                if(park) {
+                    try {connection.close();connection=null;}
+                    catch(SQLException unavailable){failure=unavailable;}
+                    compactHoldRelease.join();
+                    break;
+                }
             }
             if(fatal!=null)throw new RepositoryException("Repository became unavailable",fatal);
         }catch(Throwable e){failure=e;ready.completeExceptionally(e);}
@@ -166,7 +180,11 @@ public final class SqliteRepository {
                 Schema.inspectNative(inspection);
             } catch(NativeStartupHold hold){
                 if(hold.reason()==NativeStartupHold.Reason.RECORDED_STATE&&portableWitness!=null
-                        &&NativePortableCustody.matches(file,inspection,portableWitness)){
+                        &&NativePortableCustody.matches(file,inspection,checkpoint->{
+                            boolean matched=portableWitness.matches(checkpoint);
+                            resumedCompact=matched&&checkpoint.placed()!=null;
+                            return matched;
+                        })){
                     validateStoredRows();
                     return null;
                 }
@@ -184,6 +202,7 @@ public final class SqliteRepository {
         var future=new CompletableFuture<T>();
         synchronized(admission){
             if(closing||fatal!=null)future.completeExceptionally(new RepositoryException("Repository is closing or failed"));
+            else if(holdingCompact)future.completeExceptionally(new RepositoryException("Repository is on hold"));
             else if(!queue.offer(new Job<>(action,future)))future.completeExceptionally(new RejectedExecutionException("Repository request queue is full; retry later"));
         }
         return future;
@@ -191,10 +210,21 @@ public final class SqliteRepository {
     /** Stop admission, drain accepted requests, then close on the database thread. Never join on a world thread. */
     public CompletableFuture<Void> closeAsync() {
         synchronized(admission){closing=true;}
+        compactHoldRelease.complete(null);
         observations.keySet().forEach(this::invalidateObservations);
         return closed;
     }
+
+    /** Stop database access while preserving the native owner lock until the Paper guard closes. */
+    public void holdResumedCompact() {
+        if(!resumedCompact)throw new IllegalStateException("No resumed compact custody");
+        synchronized(admission) {holdingCompact=true;}
+        observations.keySet().forEach(this::invalidateObservations);
+    }
+
     /** Immutable startup diagnostic, published with the successfully opened repository. */
+    public boolean resumedCompact() { return resumedCompact; }
+
     public String validatedEngineVersion(){return validatedEngineVersion;}
     public int queuedRequests() {return queue.size();}
     public CompletableFuture<String> sqliteVersion(){return submit(()->{try(var s=connection.createStatement();var r=s.executeQuery("SELECT sqlite_version()")){r.next();return r.getString(1);}});}

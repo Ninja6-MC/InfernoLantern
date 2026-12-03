@@ -168,6 +168,19 @@ public final class PaperAwardSaveWitness {
         return saved != null && matches(saved, expected);
     }
 
+    /** Prove that the stopped placer no longer carries any copy of the placed lantern. */
+    public static boolean matchesSavedAbsence(Path file, UUID player, UUID tower) {
+        byte[] bytes = readPlayerSave(file, player, false);
+        if (bytes == null) return false;
+        try {
+            Nbt saved = readRoot(bytes);
+            Map<String, Nbt> root = saved.compound();
+            return validPlayer(root, player) && inventory(root) != null && !containsTower(saved, tower);
+        } catch (IOException | DataFormatException unavailable) {
+            return false;
+        }
+    }
+
     private static boolean matches(Checkpoint saved, ResourceBytes expected) {
         try {
             return saved.item().equals(readRoot(expected.copy()));
@@ -186,16 +199,25 @@ public final class PaperAwardSaveWitness {
     }
 
     private static Checkpoint observe(Path file, UUID player, int slot, boolean sync) {
-        if (slot < 0 || slot >= 36 || !Path.of(player + ".dat").equals(file.getFileName())) return null;
+        if (slot < 0 || slot >= 36) return null;
+        byte[] saved = readPlayerSave(file, player, sync);
+        if (saved == null) return null;
+        try {
+            return checkpoint(saved, player, slot);
+        } catch (IOException | DataFormatException unavailable) {
+            return null;
+        }
+    }
+
+    private static byte[] readPlayerSave(Path file, UUID player, boolean sync) {
+        if (!Path.of(player + ".dat").equals(file.getFileName())) return null;
         try {
             Path absolute = file.toAbsolutePath().normalize();
-            byte[] saved;
             try (var opened = Files.newDirectoryStream(absolute.getRoot())) {
                 if (!(opened instanceof SecureDirectoryStream<Path> secure)) return null;
-                saved = readStable(secure, absolute, 0, sync);
+                return readStable(secure, absolute, 0, sync);
             }
-            return checkpoint(saved, player, slot);
-        } catch (IOException | DataFormatException | UnsupportedOperationException unavailable) {
+        } catch (IOException | UnsupportedOperationException unavailable) {
             return null;
         }
     }
@@ -244,30 +266,42 @@ public final class PaperAwardSaveWitness {
 
     private static Checkpoint checkpoint(byte[] bytes, UUID player, int slot) throws IOException, DataFormatException {
         Map<String, Nbt> root = readRoot(bytes).compound();
-        if (!new Nbt(INT, DATA_VERSION).equals(root.get("DataVersion")) || !player.equals(playerId(root))) return null;
+        if (!validPlayer(root, player)) return null;
+        var items = inventory(root);
+        if (items == null) return null;
+        for (Nbt stack : items.entries()) {
+            var selected = stack.compound();
+            if (Byte.toUnsignedInt((Byte) selected.get("Slot").value()) != slot) continue;
+            var item = new LinkedHashMap<>(selected);
+            item.remove("Slot");
+            if (!validStack(item) || duplicateTower(root, items, selected)) return null;
+            item.put("DataVersion", new Nbt(INT, DATA_VERSION));
+            return new Checkpoint(new UUID((Long) root.get("WorldUUIDMost").value(), (Long) root.get("WorldUUIDLeast").value()),
+                    new Nbt(COMPOUND, item), sha256(bytes));
+        }
+        return null;
+    }
+
+    private static boolean validPlayer(Map<String, Nbt> root, UUID player) {
         var most = root.get("WorldUUIDMost");
         var least = root.get("WorldUUIDLeast");
+        return new Nbt(INT, DATA_VERSION).equals(root.get("DataVersion")) && player.equals(playerId(root))
+                && most != null && most.type() == LONG && least != null && least.type() == LONG;
+    }
+
+    private static NbtList inventory(Map<String, Nbt> root) {
         var inventory = root.get("Inventory");
-        if (most == null || most.type() != LONG || least == null || least.type() != LONG
-                || inventory == null || !(inventory.value() instanceof NbtList items)
-                || items.type() != COMPOUND || items.entries().size() > 41) return null;
+        if (inventory == null || !(inventory.value() instanceof NbtList items) || items.entries().size() > 41
+                || items.type() != COMPOUND && (items.type() != END || !items.entries().isEmpty())) return null;
         var seen = new BitSet(256);
-        Map<String, Nbt> selected = null;
         for (Nbt stack : items.entries()) {
-            Map<String, Nbt> fields = stack.compound();
-            Nbt index = fields.get("Slot");
+            Nbt index = stack.compound().get("Slot");
             if (index == null || index.type() != BYTE) return null;
             int position = Byte.toUnsignedInt((Byte) index.value());
             if (seen.get(position)) return null;
             seen.set(position);
-            if (position == slot) selected = fields;
         }
-        if (selected == null) return null;
-        var item = new LinkedHashMap<>(selected);
-        item.remove("Slot");
-        if (!validStack(item) || duplicateTower(root, items, selected)) return null;
-        item.put("DataVersion", new Nbt(INT, DATA_VERSION));
-        return new Checkpoint(new UUID((Long) most.value(), (Long) least.value()), new Nbt(COMPOUND, item), sha256(bytes));
+        return items;
     }
 
     private static boolean duplicateTower(Map<String, Nbt> player, NbtList inventory, Map<String, Nbt> selected) {

@@ -21,6 +21,28 @@ class CatalogServiceTest {
     CatalogService service(){return new CatalogService(repository,owner,d->{if(d.geometry().compactModel().equals("fixture:missing"))throw new IllegalArgumentException("Model unavailable");},snapshot->{reconciles.incrementAndGet();return CompletableFuture.completedFuture(null);});}
     @AfterEach void stop()throws Exception{service.close();get(repository.closeAsync());}
     CatalogService.Snapshot publish()throws Exception{return get(service.reload(config())).snapshot();}
+
+    @Test void resumedCatalogKeepsItsDurableRevisionAndRequiresTheSameConfiguration() throws Exception {
+        String yaml = "schema: 1\nvariants: {}\n";
+        var saved = get(service.reloadYaml(yaml)).snapshot();
+        service.close();
+        service = service();
+        var resumed = get(service.resumeYaml(yaml, new CommitPermit()));
+        assertTrue(resumed.effectsReconciled());
+        assertEquals(saved, resumed.snapshot());
+        assertEquals(saved.revision(), get(repository.catalog()).revision());
+
+        service.close();
+        service = service();
+        get(service.reload(config()));
+        var changed = get(repository.catalog());
+        service.close();
+        service = service();
+        assertThrows(ExecutionException.class, () -> get(service.resumeYaml(yaml, new CommitPermit())));
+        assertTrue(service.current().isEmpty());
+        assertEquals(changed, get(repository.catalog()));
+    }
+
     @Test void managedBlastAdmissionBindsTheExactConfiguredRepairDuration()throws Exception{
         var variant=variant();
         variant.put("repair",Map.of("cooling-ms",500L,"resources",Map.of("minecraft:iron_ingot",10)));

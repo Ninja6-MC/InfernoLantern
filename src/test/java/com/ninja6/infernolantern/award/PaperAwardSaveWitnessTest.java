@@ -58,6 +58,29 @@ class PaperAwardSaveWitnessTest {
     }
 
     @Test
+    void provesConsumedSourceOnlyInAValidSaveWithoutTheLantern() throws IOException {
+        assertTrue(PaperAwardSaveWitness.matchesSavedAbsence(save(player(PLAYER, DATA_VERSION, out -> {
+            name(out, 9, "Inventory");
+            out.writeByte(0);
+            out.writeInt(0);
+        })), PLAYER, TOWER));
+        assertTrue(PaperAwardSaveWitness.matchesSavedAbsence(save(player(PLAYER, DATA_VERSION, SLOT)), PLAYER, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedAbsence(save(markedPlayer(UUID.randomUUID(), false, false)),
+                PLAYER, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedAbsence(save(player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 0);
+            name(out, 10, "equipment");
+            name(out, 10, "offhand");
+            markedItem(out, TOWER, true);
+            out.writeByte(0);
+        })), PLAYER, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedAbsence(save(player(PLAYER, DATA_VERSION - 1, SLOT)),
+                PLAYER, TOWER));
+        assertFalse(PaperAwardSaveWitness.matchesSavedAbsence(save(player(PLAYER, DATA_VERSION, SLOT, SLOT)),
+                PLAYER, TOWER));
+    }
+
+    @Test
     void acceptsOnlyTheUniquePrimarySaveFile() throws IOException {
         assumeTrue(directory.getFileSystem().supportedFileAttributeViews().contains("unix"));
         byte[] bytes = player(PLAYER, DATA_VERSION, SLOT);

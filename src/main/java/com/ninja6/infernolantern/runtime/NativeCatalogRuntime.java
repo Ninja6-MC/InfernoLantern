@@ -122,7 +122,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
                 if (state != State.CLEANUP_BLOCKED) setState(startupFailure(failure));
                 return CompletableFuture.completedFuture(Result.UNAVAILABLE);
             }
-            return publish(lifetime, () -> CompletableFuture.completedFuture(true));
+            return publish(lifetime, () -> CompletableFuture.completedFuture(true), opening.join().resumedCompact());
         }).thenCompose(result -> result);
     }
 
@@ -131,6 +131,16 @@ public final class NativeCatalogRuntime implements AutoCloseable {
     /** A gameplay owner can bind only after both storage admission and catalog publication. */
     public Owner owner() {
         return state == State.PUBLISHED ? new Owner(opening.join(), service.join()) : null;
+    }
+
+    /** The startup reservation stays guarded when the placed handoff cannot prove custody. */
+    public synchronized void holdPlaced() {
+        if (state == State.CLOSED) return;
+        lifetime.revoke();
+        reservationStatus = ReservationStatus.GUARDED;
+        state = State.RECORDS_BLOCKED;
+        service.thenAccept(CatalogService::close);
+        opening.thenAccept(SqliteRepository::holdResumedCompact);
     }
 
     private synchronized void acceptReservations(HeldReservations held,
@@ -186,19 +196,25 @@ public final class NativeCatalogRuntime implements AutoCloseable {
             return CompletableFuture.completedFuture(Result.UNAVAILABLE);
         }
         if (!busy.compareAndSet(false, true)) return CompletableFuture.completedFuture(Result.BUSY);
-        return publish(CommitPermit.allOf(lifetime, authority), recheck);
+        return publish(CommitPermit.allOf(lifetime, authority), recheck, false);
     }
 
-    private CompletableFuture<Result> publish(CommitPermit permit, Supplier<CompletableFuture<Boolean>> recheck) {
+    private CompletableFuture<Result> publish(CommitPermit permit, Supplier<CompletableFuture<Boolean>> recheck,
+            boolean resumedCompact) {
         return CompletableFuture.supplyAsync(() -> read(permit), io)
                 .thenCompose(text -> recheck.get().thenApply(allowed -> {
                     if (!allowed) throw new IllegalStateException("Reload authority changed");
                     return text;
                 }))
-                .thenComposeAsync(text -> service.thenCompose(catalog -> catalog.reloadYaml(text, permit)), io)
+                .thenComposeAsync(text -> service.thenCompose(catalog -> resumedCompact
+                        ? catalog.resumeYaml(text, permit) : catalog.reloadYaml(text, permit)), io)
                 .handle((result, failure) -> {
                     try {
                         if (state == State.CLOSED) return Result.UNAVAILABLE;
+                        if (resumedCompact && (failure != null || !result.published() || !result.effectsReconciled())) {
+                            holdPlaced();
+                            return Result.UNAVAILABLE;
+                        }
                         if (storageFailure(failure)) {
                             setState(State.UNAVAILABLE);
                             return Result.UNAVAILABLE;

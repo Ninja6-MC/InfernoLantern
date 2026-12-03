@@ -50,6 +50,13 @@ final class Schema {
     static void initializeMatchedNative(Connection c)throws SQLException{
         initialize(c,NATIVE_APPLICATION_ID,false);
     }
+    static void initializeResumedCompact(Connection c)throws SQLException{
+        verifyNative(c);
+        try(var s=c.createStatement();var r=s.executeQuery("PRAGMA journal_mode")){
+            if(!r.next()||!"wal".equalsIgnoreCase(r.getString(1)))throw new SQLException("WAL unavailable");
+        }
+        configureDurability(c);
+    }
     private static void initialize(Connection c,int applicationId,boolean catalogOnly)throws SQLException{
         int app=pragma(c,"application_id"),version=pragma(c,"user_version");
         boolean empty;
@@ -82,9 +89,12 @@ final class Schema {
             c.commit();
         }catch(SQLException|RuntimeException e){c.rollback();throw e;}finally{c.setAutoCommit(true);}
         try(var s=c.createStatement();var r=s.executeQuery("PRAGMA journal_mode=WAL")){if(!r.next()||!"wal".equalsIgnoreCase(r.getString(1)))throw new SQLException("WAL unavailable");}
+        configureDurability(c);
+        verifyTables(c,VERSION);
+    }
+    private static void configureDurability(Connection c)throws SQLException{
         try(var s=c.createStatement()) {s.execute("PRAGMA synchronous=FULL");s.execute("PRAGMA foreign_keys=ON");s.execute("PRAGMA busy_timeout=5000");s.execute("PRAGMA wal_autocheckpoint=1000");}
         if(pragma(c,"synchronous")!=2||pragma(c,"foreign_keys")!=1||pragma(c,"busy_timeout")!=5000||pragma(c,"wal_autocheckpoint")!=1000)throw new SQLException("Required durability pragmas unavailable");
-        verifyTables(c,VERSION);
     }
     /** The immutable connection is for classification only. */
     static void verifyNative(Connection c)throws SQLException{

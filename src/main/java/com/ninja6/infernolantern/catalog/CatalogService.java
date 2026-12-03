@@ -41,11 +41,29 @@ public final class CatalogService implements AutoCloseable {
     /** Startup explicitly publishes current validated configuration, retiring omitted managed definitions. */
     public CompletableFuture<Reload> reload(Map<String,?> values){return reload(values,null);}
     private CompletableFuture<Reload> reload(Map<String,?> values,CommitPermit permit){Candidate candidate;
-        try{candidate=CatalogConfig.parse(values);for(Definition d:candidate.variants().values())validator.validate(d);}catch(RuntimeException invalid){return CompletableFuture.failedFuture(invalid);}
+        try{candidate=validate(values);}catch(RuntimeException invalid){return CompletableFuture.failedFuture(invalid);}
         return publish(candidate,permit);
     }
     public CompletableFuture<Reload> reloadYaml(String text){return reloadYaml(text,null);}
     public CompletableFuture<Reload> reloadYaml(String text,CommitPermit permit){try{return reload(CatalogYaml.read(text),permit);}catch(RuntimeException invalid){return CompletableFuture.failedFuture(invalid);}}
+    private Candidate validate(Map<String,?> values) {
+        var candidate=CatalogConfig.parse(values);
+        for(Definition definition:candidate.variants().values())validator.validate(definition);
+        return candidate;
+    }
+    /** Adopt the exact durable catalog while placed custody is still being admitted. */
+    public CompletableFuture<Reload> resumeYaml(String text,CommitPermit permit) {
+        final Document expected;
+        try {expected=CatalogCodec.candidate(validate(CatalogYaml.read(text)));}
+        catch(RuntimeException invalid){return CompletableFuture.failedFuture(invalid);}
+        if(closed||!busy.compareAndSet(false,true))return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed or publication pending"));
+        return repository.catalog().thenCompose(saved->{
+            permit.requireValid();
+            if(saved.revision()==0||!expected.equals(saved.configuration()))
+                throw new RepositoryException.Conflict("Placed custody requires the saved catalog configuration");
+            return publishSnapshot(saved);
+        }).whenComplete((result,failure)->busy.set(false));
+    }
     public CompletableFuture<Snapshot> load(){
         if(closed||!busy.compareAndSet(false,true))return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed or publication pending"));
         return repository.catalog().thenApply(CatalogService::decodeStored).thenApply(snapshot->{if(closed)throw new CompletionException(new IllegalStateException("Catalog closed"));return snapshot;}).whenComplete((value,error)->busy.set(false));
@@ -61,13 +79,14 @@ public final class CatalogService implements AutoCloseable {
             }
             if(closed)return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed"));
             return repository.publishCatalog(before,CatalogCodec.candidate(candidate),definitions,geometry,permit);
-        }).thenCompose(committed->{
-            Snapshot snapshot=decodeStored(committed);
-            if(closed)return CompletableFuture.completedFuture(new Reload(true,false,snapshot));
-            effectsReady=false;published.set(snapshot);
-            try{return Objects.requireNonNull(reconciler.reconcile(snapshot)).handle((ignored,error)->{effectsReady=error==null&&!closed;return new Reload(true,effectsReady,snapshot);});}
-            catch(RuntimeException failed){return CompletableFuture.completedFuture(new Reload(true,false,snapshot));}
-        }).whenComplete((result,failure)->busy.set(false));
+        }).thenCompose(this::publishSnapshot).whenComplete((result,failure)->busy.set(false));
+    }
+    private CompletableFuture<Reload> publishSnapshot(CatalogSnapshot stored) {
+        Snapshot snapshot=decodeStored(stored);
+        if(closed)return CompletableFuture.completedFuture(new Reload(true,false,snapshot));
+        effectsReady=false;published.set(snapshot);
+        try{return Objects.requireNonNull(reconciler.reconcile(snapshot)).handle((ignored,error)->{effectsReady=error==null&&!closed;return new Reload(true,effectsReady,snapshot);});}
+        catch(RuntimeException failed){return CompletableFuture.completedFuture(new Reload(true,false,snapshot));}
     }
     static Snapshot decodeStored(CatalogSnapshot stored){
         if(stored.revision()==0){if(!stored.variants().isEmpty())throw new IllegalArgumentException("Unpublished catalog has definitions");return new Snapshot(0,Map.of());}

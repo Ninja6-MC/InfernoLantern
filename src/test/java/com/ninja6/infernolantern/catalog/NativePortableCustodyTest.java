@@ -9,6 +9,7 @@ import com.ninja6.infernolantern.repository.RepositoryException.NativeStartupHol
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
+import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -21,6 +22,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ninja6.infernolantern.catalog.CatalogTestSupport.*;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -29,9 +31,11 @@ import static org.junit.jupiter.api.Assertions.*;
 class NativePortableCustodyTest {
     private static final ResourceBytes ACTIVE = new ResourceBytes(new byte[]{2});
     private static final ResourceBytes GROUND = new ResourceBytes(new byte[]{3});
+    private static final ResourceBytes HELMET = new ResourceBytes(new byte[]{5});
     private static final Anchor ANCHOR = new Anchor(WORLD, 0, 0);
     private static final UUID SESSION = UUID.randomUUID();
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
+    private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
     @TempDir Path directory;
 
     @Test void reopensAwardOnlyAndPreservesIdempotence() throws Exception {
@@ -137,19 +141,165 @@ class NativePortableCustodyTest {
         }
     }
 
-    @Test void secondCycleStillHeldIfItWasStoppedWhilePlacedOrDropped() throws Exception {
-        for (var form : List.of(Form.COMPACT, Form.GROUND)) {
-            var file = directory.resolve(form.name() + ".db");
+    @Test void reopensASettledPlacementAndFinishesRetrieval() throws Exception {
+        var file = directory.resolve("lanterns.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        var position = new Position(WORLD, 20, 70, 4, "north");
+        var newActor = UUID.randomUUID();
+        Operation placement;
+        try {
+            var delivery = award(repo, true);
+            placement = completeNativePlacement(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, newActor, 7));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        assertPreservedHold(file, checkpoint -> {
+            assertEquals(placement, checkpoint.placed().placement());
+            return false;
+        });
+        byte[] settled = Files.readAllBytes(file);
+        var inspected = open(file, saved -> saved.placed() != null);
+        assertTrue(inspected.resumedCompact());
+        try {
+            get(inspected.catalog());
+            inspected.holdResumedCompact();
+            assertThrows(ExecutionException.class, () -> get(inspected.catalog()));
+            assertThrows(ExecutionException.class, () -> open(file, saved -> saved.placed() != null));
+        } finally {
+            get(inspected.closeAsync());
+        }
+        assertArrayEquals(settled, Files.readAllBytes(file));
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, checkpoint::complete);
+        try {
+            var saved = get(checkpoint);
+            assertFalse(saved.retrieved());
+            assertEquals(2, saved.history().size());
+            assertEquals(placement, saved.placed().placement());
+            assertEquals(placement.intent().after(), saved.tower().state());
+            assertEquals(newActor, saved.holder());
+            assertEquals(7, saved.slot());
+            assertEquals(ACTIVE, saved.item());
+            assertEquals(new RecoveryEnvelope.Inventory(newActor, 7, ACTIVE, null), saved.placed().source());
+            assertEquals(HELMET, saved.placed().helmet());
+            retrievePlaced(reopened, placement.intent().towerId(), GROUND, 4);
+        } finally {
+            get(reopened.closeAsync());
+        }
+        get(open(file, saved -> saved.retrieved() && saved.placed() == null && GROUND.equals(saved.item())).closeAsync());
+    }
+
+    @Test void placedCheckpointAfterRetrievalKeepsBothInventorySources() throws Exception {
+        var file = directory.resolve("lanterns.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        var position = new Position(WORLD, 20, 70, 4, "north");
+        var secondActive = new ResourceBytes(new byte[]{4});
+        try {
+            var delivery = award(repo, true);
+            retrieve(repo, delivery.tower());
+            completeNativePlacement(repo, nativePlacementIntent(repo, delivery.tower(), position, secondActive, ACTOR, 8));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, checkpoint::complete);
+        try {
+            var saved = get(checkpoint);
+            assertEquals(5, saved.history().size());
+            assertEquals(1, saved.cycles().size());
+            assertEquals(GROUND, saved.item());
+            assertEquals(4, saved.cycles().getLast().pickupSource().slot());
+            assertEquals(secondActive, saved.placed().source().bytes());
+            assertEquals(8, saved.placed().source().slot());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test void incompleteStructureTransitionsStayHeld() throws Exception {
+        for (var phase : List.of(Phase.INTENT, Phase.EFFECTS_APPLIED, Phase.RECONCILING)) {
+            var file = directory.resolve(phase.name() + ".db");
             var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
             try {
                 var delivery = award(repo, true);
-                retrieve(repo, delivery.tower());
-                place(repo, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), new ResourceBytes(new byte[]{4}), 4);
-                if (form == Form.GROUND) breakCompact(repo, delivery.tower());
+                var position = new Position(WORLD, 4, 70, 4, "north");
+                var intent = nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0);
+                var placement = get(repo.beginStructureIntent(intent, 1));
+                if (phase != Phase.INTENT) {
+                    get(repo.advanceOperation(intent.id(), placement.rowVersion(), Phase.INTENT, phase, "Unsettled placement"));
+                }
             } finally {
                 get(repo.closeAsync());
             }
-            assertPreservedHold(file, checkpoint -> fail("Incomplete retrieval must not reach the witness"));
+            assertPreservedHold(file, checkpoint -> fail("Incomplete placement must not reach the witness"),
+                    NativeStartupHold.Reason.PENDING_OPERATIONS);
+        }
+
+        var file = directory.resolve("ground.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        try {
+            var delivery = award(repo, true);
+            retrieve(repo, delivery.tower());
+            place(repo, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), new ResourceBytes(new byte[]{4}), 4);
+            breakCompact(repo, delivery.tower());
+        } finally {
+            get(repo.closeAsync());
+        }
+        assertPreservedHold(file, checkpoint -> fail("Ground custody must not reach the witness"));
+    }
+
+    @Test void invalidPlacementReceiptManifestOrReservationCannotReachTheWitness() throws Exception {
+        var corruptions = List.of(
+                "UPDATE operations SET evidence='Unverified placement' WHERE kind='structure-place'",
+                "UPDATE manifest_components SET entity_id='00000000-0000-0000-0000-000000000001' WHERE kind='ENTITY'",
+                "DELETE FROM structure_cells",
+                "UPDATE structure_cells SET x=x+1",
+                "UPDATE structure_cells SET operation_id=(SELECT id FROM operations WHERE kind='structure-place')");
+        for (int i = 0; i < corruptions.size(); i++) {
+            var file = directory.resolve("corrupt-" + i + ".db");
+            var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+            try {
+                var delivery = award(repo, true);
+                var position = new Position(WORLD, 4, 70, 4, "north");
+                completeNativePlacement(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+            } finally {
+                get(repo.closeAsync());
+            }
+            try (var database = SqliteTestConnections.open(file); var change = database.createStatement()) {
+                assertEquals(1, change.executeUpdate(corruptions.get(i)));
+            }
+            assertPreservedHold(file, checkpoint -> fail("Corrupt settled placement must not reach the witness"),
+                    NativeStartupHold.Reason.RECORDED_STATE, i < 2);
+        }
+    }
+
+    @Test void conflictingPlacementEvidenceCannotReachTheWitness() throws Exception {
+        var corruptions = Map.of("source", Map.entry("Source=Ag==", "Source=Aw=="),
+                "receipt", Map.entry("Request[operation=", "Request[other="),
+                "block", Map.entry(";captured={", ";captured={other="),
+                "visual", Map.entry(";stagedVisuals=[", ";stagedVisuals=[00000000-0000-0000-0000-000000000001, "),
+                "helmet", Map.entry("visualTemplates=[BQ==]", "visualTemplates=[]"));
+        for (var corruption : corruptions.entrySet()) {
+            var file = directory.resolve(corruption.getKey() + ".db");
+            var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+            try {
+                var delivery = award(repo, true);
+                var position = new Position(WORLD, 4, 70, 4, "north");
+                var exact = nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0);
+                var context = RecoveryEnvelope.decode(exact.effects()).orElseThrow();
+                var change = corruption.getValue();
+                var text = context.original().content().replace(change.getKey(), change.getValue());
+                assertNotEquals(text, context.original().content());
+                var altered = RecoveryEnvelope.structure(exact.kind(), context.anchor(), new Document(1, text), context.inventory());
+                completeNativePlacement(repo, new Intent(exact.id(), exact.towerId(), exact.expectedRowVersion(),
+                        exact.expectedGeneration(), exact.expectedDeploymentRevision(), exact.kind(), exact.after(), altered));
+            } finally {
+                get(repo.closeAsync());
+            }
+            assertPreservedHold(file, checkpoint -> fail("Conflicting placement evidence must not reach the witness"));
         }
     }
 
@@ -495,12 +645,22 @@ class NativePortableCustodyTest {
 
     private static void assertPreservedHold(Path file, NativePortableCustody.Witness witness,
             NativeStartupHold.Reason reason) throws Exception {
+        assertPreservedHold(file, witness, reason, true);
+    }
+
+    private static void assertPreservedHold(Path file, NativePortableCustody.Witness witness,
+            NativeStartupHold.Reason reason, boolean projectsReservations) throws Exception {
         byte[] before = Files.readAllBytes(file);
-        var projection = new CompletableFuture<SqliteRepository.HeldReservations>();
+        var projection = new AtomicReference<SqliteRepository.HeldReservations>();
         var failure = assertThrows(ExecutionException.class,
-                () -> get(SqliteRepository.openNativePortable(file, 8, projection::complete, witness)));
+                () -> get(SqliteRepository.openNativePortable(file, 8, projection::set, witness)));
         assertEquals(reason, assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
-        get(get(projection).closeAsync());
+        if (projectsReservations) {
+            assertNotNull(projection.get());
+            get(projection.get().closeAsync());
+        } else {
+            assertNull(projection.get());
+        }
         assertArrayEquals(before, Files.readAllBytes(file));
         for (String suffix : List.of("-wal", "-shm", "-journal")) {
             assertFalse(Files.exists(file.resolveSibling(file.getFileName() + suffix)));
@@ -591,6 +751,12 @@ class NativePortableCustodyTest {
     private static void retrieve(SqliteRepository repo, UUID towerId, Position position, ResourceBytes placeSource,
             int placeSlot, ResourceBytes groundSource, int pickupSlot) throws Exception {
         place(repo, towerId, position, placeSource, placeSlot);
+        retrievePlaced(repo, towerId, groundSource, pickupSlot);
+    }
+
+    private static void retrievePlaced(SqliteRepository repo, UUID towerId, ResourceBytes groundSource, int pickupSlot)
+            throws Exception {
+        var position = get(repo.tower(towerId)).orElseThrow().state().tower().position();
         breakCompact(repo, towerId);
         var grounded = get(repo.tower(towerId)).orElseThrow();
         var tower = grounded.state().tower();
@@ -599,6 +765,40 @@ class NativePortableCustodyTest {
         transition(repo, tower, grounded.rowVersion(), UUID.randomUUID(),
                 new State(tower(tower, Form.PORTABLE, tower.generation() + 1, tower.deploymentRevision(), null), null, List.of()),
                 RecoveryEnvelope.item("item-pickup", anchor(position), pickup), "item-pickup");
+    }
+
+    private static Intent nativePlacementIntent(SqliteRepository repo, UUID towerId, Position position,
+            ResourceBytes source, UUID actor, int slot) throws Exception {
+        var before = get(repo.tower(towerId)).orElseThrow();
+        var issued = before.state().tower();
+        var cell = new Cell(position.world(), position.x(), position.y(), position.z());
+        var block = new Component("cell.0", ComponentKind.BLOCK, cell.world(), cell.x(), cell.y(), cell.z(),
+                "minecraft:air", "minecraft:iron_block", null, null);
+        var stand = new Component("visual.0", ComponentKind.ENTITY, cell.world(), cell.x(), cell.y(), cell.z(),
+                null, null, UUID.randomUUID(), "minecraft:armor_stand");
+        var after = new State(tower(issued, Form.COMPACT, issued.generation() + 1, issued.deploymentRevision() + 1, position),
+                null, List.of(block, stand));
+        var operation = UUID.randomUUID();
+        var inventory = new RecoveryEnvelope.Inventory(actor, slot, source, null);
+        var policy = new Policy(1, 50, 0, 0, false);
+        var encoder = Base64.getEncoder();
+        var original = new Document(1, "Request[operation=" + operation + ", tower=" + towerId
+                + ", rowVersion=" + before.rowVersion() + ", generation=" + issued.generation()
+                + ", revision=" + issued.deploymentRevision() + ", actor=" + actor + ", session=" + SESSION
+                + ", action=PLACE, base=" + position + ", policy=" + policy + "]\nSource="
+                + encoder.encodeToString(source.copy()) + ";captured=" + Map.of(cell, block.originalState())
+                + ";blocks=" + List.of(block) + ";visualTemplates=" + List.of(encoder.encodeToString(HELMET.copy()))
+                + ";beforeVisuals=[];stagedVisuals=" + List.of(stand.entity()) + ";stagedGround=none");
+        var effects = RecoveryEnvelope.structure("structure-place", anchor(position), original, inventory);
+        return new Intent(operation, towerId, before.rowVersion(), issued.generation(), issued.deploymentRevision(),
+                "structure-place", after, effects);
+    }
+
+    private static Operation completeNativePlacement(SqliteRepository repo, Intent intent) throws Exception {
+        var admitted = get(repo.beginStructureIntent(intent, 1));
+        var applied = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
+                Phase.EFFECTS_APPLIED, "Effect verified"));
+        return get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit()));
     }
 
     private static void place(SqliteRepository repo, UUID towerId, Position position, ResourceBytes source, int slot) throws Exception {
