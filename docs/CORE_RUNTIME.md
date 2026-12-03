@@ -154,8 +154,9 @@ Clean restart admission covers a settled compact placement and a portable item
 in its exact recorded player slot. For a placed lantern, startup checks the
 original reservation, the expected base block, and the exact saved visual and
 helmet. The placer’s saved inventory must have no copy of that lantern. The
-runtime then restores protection and allows the player to break and retrieve
-the same lantern. Startup checks that each placement consumed the exact item
+startup uses the saved catalog configuration and rechecks the placed evidence
+before enabling gameplay. The player can then break and retrieve the same
+lantern. Startup checks that each placement consumed the exact item
 issued or retrieved before it, and that older visuals and drops are gone.
 Old footprints must have their recorded terrain. Where cycles reuse a cell,
 the newest record sets the expected block state. A pending award can reopen

@@ -18,6 +18,7 @@ import com.ninja6.infernolantern.runtime.PaperPortableStartup;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryException.CommitRevoked;
 import com.ninja6.infernolantern.scheduling.PaperWorldScheduler;
+import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -90,6 +91,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         var heldGuard = new PaperHeldReservationGuard();
         nativeHeldGuard = heldGuard;
         getServer().getPluginManager().registerEvents(heldGuard, this);
+        getServer().getPluginManager().registerEvents(new PaperPistonGuard(heldGuard::reserved), this);
         if (compactSettings != null) {
             custodyStartup = new PaperPortableStartup(this, heldGuard);
             getServer().getPluginManager().registerEvents(custodyStartup, this);
@@ -149,12 +151,13 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     }
 
     private void startCompactGameplay() {
+        var startup = custodyStartup;
+        var resumed = startup == null ? null : startup.placedState();
         if (compactSettings == null || javaPacks == null || gameplay != null) {
-            if (custodyStartup != null) custodyStartup.close();
+            if (startup != null) startup.close();
+            if (resumed != null) holdCompactStartup();
             return;
         }
-        var startup = custodyStartup;
-        var resumed = startup.placedState();
         if (resumed == null) startup.close();
         try {
             gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
@@ -166,16 +169,25 @@ public final class InfernoLanternPlugin extends JavaPlugin {
                 if (failure == null && Boolean.TRUE.equals(ready)) {
                     if (resumed != null) guard.publish(Set.of());
                 } else {
+                    gameplay.close();
+                    gameplay = null;
+                    if (resumed != null) holdCompactStartup();
                     getLogger().warning("Native compact gameplay startup failed.");
                 }
                 return true;
             }));
         } catch (RuntimeException unavailable) {
             startup.close();
+            if (resumed != null) holdCompactStartup();
             if (gameplay != null) gameplay.close();
             gameplay = null;
             getLogger().warning("Native compact gameplay could not start.");
         }
+    }
+
+    private void holdCompactStartup() {
+        nativeCatalog.holdPlaced();
+        updateJavaPacks(NativeCatalogRuntime.Result.UNAVAILABLE);
     }
 
     private boolean gameplayReady() { return gameplay != null && gameplay.ready(); }

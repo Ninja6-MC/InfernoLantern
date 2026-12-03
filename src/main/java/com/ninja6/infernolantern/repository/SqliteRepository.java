@@ -32,6 +32,7 @@ public final class SqliteRepository {
     private volatile Throwable fatal;
     private Connection connection;
     private String validatedEngineVersion;
+    private boolean resumedCompact;
     private final Thread worker;
     private final boolean nativeStore;
     private final Consumer<HeldReservations> onHeld;
@@ -84,7 +85,7 @@ public final class SqliteRepository {
             Consumer<HeldReservations> observer) {
         return open(file,queueCapacity,true,Objects.requireNonNull(observer),null);
     }
-    /** The dedicated native owner may reopen only catalog state or independently matched portable custody. */
+    /** The native owner may reopen catalog state or independently matched gameplay custody. */
     public static CompletableFuture<SqliteRepository> openNativePortable(Path file,int queueCapacity,
             Consumer<HeldReservations> observer,NativePortableCustody.Witness witness) {
         return open(file,queueCapacity,true,observer,Objects.requireNonNull(witness));
@@ -138,7 +139,8 @@ public final class SqliteRepository {
                 if(!rows.next())throw new SQLException("Missing validated SQLite version");
                 validatedEngineVersion=rows.getString(1);
             }
-            if(portableWitness!=null)Schema.initializeMatchedNative(connection);
+            if(resumedCompact)Schema.initializeResumedCompact(connection);
+            else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
             ready.complete(this);
@@ -166,7 +168,11 @@ public final class SqliteRepository {
                 Schema.inspectNative(inspection);
             } catch(NativeStartupHold hold){
                 if(hold.reason()==NativeStartupHold.Reason.RECORDED_STATE&&portableWitness!=null
-                        &&NativePortableCustody.matches(file,inspection,portableWitness)){
+                        &&NativePortableCustody.matches(file,inspection,checkpoint->{
+                            boolean matched=portableWitness.matches(checkpoint);
+                            resumedCompact=matched&&checkpoint.placed()!=null;
+                            return matched;
+                        })){
                     validateStoredRows();
                     return null;
                 }
@@ -195,6 +201,8 @@ public final class SqliteRepository {
         return closed;
     }
     /** Immutable startup diagnostic, published with the successfully opened repository. */
+    public boolean resumedCompact() { return resumedCompact; }
+
     public String validatedEngineVersion(){return validatedEngineVersion;}
     public int queuedRequests() {return queue.size();}
     public CompletableFuture<String> sqliteVersion(){return submit(()->{try(var s=connection.createStatement();var r=s.executeQuery("SELECT sqlite_version()")){r.next();return r.getString(1);}});}

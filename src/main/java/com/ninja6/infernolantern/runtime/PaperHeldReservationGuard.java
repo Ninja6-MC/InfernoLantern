@@ -10,14 +10,17 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 
 import java.util.Set;
 
-/** Protects published coordinates from direct player edits. Used only on the Paper owner. */
+/** Protects held coordinates until the Paper owner installs the gameplay projection. */
 public final class PaperHeldReservationGuard implements Listener, AutoCloseable {
     private Set<Cell> cells = Set.of();
     private boolean closed;
@@ -28,6 +31,8 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
         return true;
     }
 
+    public boolean reserved(Cell cell) { return cells.contains(cell); }
+
     private boolean reserved(Block block) {
         return !cells.isEmpty() && reserved(block.getWorld(), block.getX(), block.getY(), block.getZ());
     }
@@ -37,7 +42,7 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
     }
 
     private boolean reserved(World world, int x, int y, int z) {
-        return cells.contains(new Cell(world.getUID(), x, y, z));
+        return reserved(new Cell(world.getUID(), x, y, z));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -62,6 +67,21 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void fill(PlayerBucketFillEvent event) {
         if (reserved(event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void entityChange(EntityChangeBlockEvent event) {
+        if (reserved(event.getBlock())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void explode(BlockExplodeEvent event) {
+        if (!cells.isEmpty()) event.blockList().removeIf(this::reserved);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void explode(EntityExplodeEvent event) {
+        if (!cells.isEmpty()) event.blockList().removeIf(this::reserved);
     }
 
     @Override public void close() {
