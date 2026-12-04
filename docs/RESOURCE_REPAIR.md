@@ -49,31 +49,42 @@ not need a free inventory slot.
    protection, slot continuity, and inactive combat. The quote's display and
    confirm callback must be private to the captured viewer. Administrative
    override may waive expanded controller access only.
-2. SQLite atomically reserves the exact ready tower row and writes the repair
-   intent plus RESERVED escrow. The escrow retains the contributor, source
-   session and slot, resource key and count, and exact source/debit/remainder
-   bytes. A second viewer of the same tower or another unsettled repair by
-   that contributor cannot admit payment.
+2. The Paper adapter requests a player save on the owner and independently
+   verifies the exact source slot before admission. The reader syncs the
+   pinned Paper player file and its directory off-owner, compares the typed
+   slot contents, and requires the same viewer, world and lease on the owner
+   afterward. SQLite atomically reserves the exact ready tower row and writes
+   the repair intent plus RESERVED escrow. The escrow retains the contributor,
+   source session and slot, resource key and count, and exact
+   source/debit/remainder bytes. A second viewer of the same tower or another
+   unsettled repair by that contributor cannot admit payment.
 3. The owner revalidates authorization and debits only the quoted portion
-   from the exact source. The operation records an observed debit and then
-   rechecks current permissions, protection, inactivity and remainder.
-   Session, override, slot, idle-combat and menu revocation fence the final
-   SQLite commit even when the writer is delayed.
+   from the exact source. The operation records an observed debit. Paper
+   separately saves and verifies the exact remainder, including an explicitly
+   empty slot when the stack was exhausted. The owner rechecks current
+   permissions, protection, inactivity and remainder. Session, override,
+   slot, idle-combat and menu revocation fence the final SQLite commit even
+   when the writer is delayed.
 4. SQLite completes the operation, marks payment COMMITTED and HP APPLIED,
    and updates the tower in one transaction. It preserves controller,
    deployment and item generations, switches and both saved timers.
    New repair journal entries bind the operation and exact escrow, including
-   contributor, connection, slot and payment bytes. Settlement decodes the
-   bounded escrow, revalidates its binding and recomputes the useful HP gain
-   before applying it. Version-1 repair journals already pending can still
-   settle with their original canonical escrow and quote. Duplicate callbacks
-   cannot authorize another debit.
+   contributor, connection, slot and payment bytes. Witnessed version-3
+   journals also record the source checkpoint hash and require a matching
+   settlement checkpoint for the exact operation version and outcome. The
+   terminal receipt keeps its checkpoint hash alongside the escrow and HP
+   update. Settlement decodes the bounded escrow, revalidates its binding and
+   recomputes the useful HP gain before applying it. Generic version-1 and
+   version-2 journals still settle with their original canonical escrow and
+   quote. Duplicate callbacks cannot authorize another debit.
 5. A rejected commit with a proved outcome may restore the original slot
    only with original connection, uninterrupted lease and exact remainder.
-   If debit never started, no inventory write is needed. Restoration is
-   marked REFUNDED/NOT_APPLIED and leaves HP unchanged. If lease or save
-   continuity is uncertain, preserve the pending operation and escrow for
-   review. There is no drop, automatic item delivery or blind refund.
+   If debit never started, no inventory write is needed. Witnessed restoration
+   requires the same independent check of the exact saved source under the
+   original lease. Restoration is marked REFUNDED/NOT_APPLIED and leaves HP
+   unchanged. If lease or save continuity is uncertain, preserve the pending
+   operation and escrow for review. There is no drop, automatic item delivery
+   or blind refund.
 
 The native authorizer must report idle combat and provide a revocable idle
 permit. A valid attack attempt invalidates that permit as soon as the

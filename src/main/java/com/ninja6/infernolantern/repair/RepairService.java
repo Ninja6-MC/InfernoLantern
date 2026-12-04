@@ -3,6 +3,8 @@ package com.ninja6.infernolantern.repair;
 import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepairPayment;
+import com.ninja6.infernolantern.repository.RepairPayment.SaveEvidence;
+import com.ninja6.infernolantern.repository.RepairPayment.SaveStage;
 import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
@@ -53,6 +55,11 @@ public final class RepairService {
         boolean debit(RepairPayment payment);
         boolean debitMatches(RepairPayment payment);
         boolean restore(RepairPayment payment);
+        default boolean requiresPlayerSave() { return false; }
+        /** Called on the owner. Return independent saved-slot provenance, or empty if unavailable. */
+        default CompletableFuture<Optional<String>> save(RepairPayment payment, SaveStage stage) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
         void release();
     }
 
@@ -67,6 +74,7 @@ public final class RepairService {
         private final Inventory inventory;
         private final Access access;
         private final RepairPayment payment;
+        private final boolean witnessed;
         private final Details details;
         private final CommitPermit menuPermit = new CommitPermit();
         private final AtomicBoolean decided = new AtomicBoolean();
@@ -78,6 +86,7 @@ public final class RepairService {
             this.inventory = inventory;
             this.access = access;
             this.payment = payment;
+            this.witnessed = inventory.requiresPlayerSave();
             this.details = details;
         }
 
@@ -145,11 +154,18 @@ public final class RepairService {
     private record Admission(long now, CommitPermit permit) {}
 
     private CompletableFuture<Outcome> confirmPreview(Preview p) {
+        return witness(p, 0, SaveStage.BEFORE).thenCompose(saved -> p.witnessed && saved == null
+                ? done(Outcome.REJECTED) : admit(p, saved));
+    }
+
+    private CompletableFuture<Outcome> admit(Preview p, SaveEvidence saved) {
         return scheduler.supply(anchor(p.observed.state().tower()), () -> authorize(p, false))
                 .handle((admission,failure) -> failure == null ? admission : null)
                 .thenCompose(admission -> admission == null ? done(Outcome.REJECTED)
-                        : repository.beginRepair(p.operation, p.observed, p.settings.revision(), p.payment,
-                                admission.now(), admission.permit())
+                        : (p.witnessed ? repository.beginWitnessedRepair(p.operation, p.observed, p.settings.revision(),
+                                p.payment, admission.now(), admission.permit(), saved)
+                                : repository.beginRepair(p.operation, p.observed, p.settings.revision(), p.payment,
+                                        admission.now(), admission.permit()))
                         .handle((operation,failure) -> {
                             if (failure == null) return debit(p, operation);
                             return knownRejection(failure) ? done(Outcome.REJECTED) : quarantine(p.operation);
@@ -166,17 +182,18 @@ public final class RepairService {
                 .thenCompose(applied -> applied
                         ? repository.advanceOperation(p.operation, operation.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED,
                                 "Exact inventory debit observed; player save remains independent")
-                            .thenCompose(verified -> commit(p, verified))
+                            .thenCompose(verified -> witness(p, verified.rowVersion(), SaveStage.DEBIT)
+                                    .thenCompose(saved -> p.witnessed && saved == null ? quarantine(p.operation)
+                                            : commit(p, verified, saved)))
                         : restore(p, operation))
                 .exceptionallyCompose(failure -> quarantine(p.operation));
     }
 
-    private CompletableFuture<Outcome> commit(Preview p, Operation operation) {
+    private CompletableFuture<Outcome> commit(Preview p, Operation operation, SaveEvidence saved) {
         return scheduler.supply(anchor(p.observed.state().tower()), () -> authorize(p, true))
                 .handle((admission,failure) -> failure == null ? admission : null)
                 .thenCompose(admission -> admission == null ? restore(p, operation)
-                        : repository.settleRepair(p.operation, operation.rowVersion(), p.settings.revision(),
-                                false, clock, admission.permit())
+                        : settle(p, operation, false, admission.permit(), saved)
                                 .handle((receipt,failure) -> {
                                     if (failure != null) return knownRejection(failure)
                                             ? restore(p, operation) : quarantine(p.operation);
@@ -193,11 +210,40 @@ public final class RepairService {
         return repository.advanceOperation(p.operation, operation.rowVersion(), operation.phase(), Phase.RECONCILING,
                 "Repair needs exact owner-side restoration proof").thenCompose(pending ->
                 scheduler.supply(anchor(p.observed.state().tower()), () -> p.inventory.restore(p.payment))
-                        .thenCompose(restored -> restored
-                                ? repository.settleRepair(p.operation, pending.rowVersion(), p.settings.revision(),
-                                        true, null, null).thenApply(ignored -> Outcome.RESTORED)
-                                : done(Outcome.QUARANTINED)))
+                        .thenCompose(restored -> restored ? refund(p, pending) : done(Outcome.QUARANTINED)))
                 .exceptionallyCompose(failure -> quarantine(p.operation));
+    }
+
+    private CompletableFuture<Outcome> refund(Preview p, Operation operation) {
+        if (!p.witnessed) return settle(p, operation, true, null, null).thenApply(ignored -> Outcome.RESTORED);
+        return witness(p, operation.rowVersion(), SaveStage.RESTORED).thenCompose(saved -> {
+            if (saved == null) return done(Outcome.QUARANTINED);
+            return scheduler.supply(anchor(p.observed.state().tower()), () -> p.inventory.sourceMatches(p.payment)
+                    ? p.inventory.slotPermit() : null).thenCompose(permit -> permit == null ? done(Outcome.QUARANTINED)
+                            : settle(p, operation, true, permit, saved).thenApply(ignored -> Outcome.RESTORED));
+        });
+    }
+
+    private CompletableFuture<SaveEvidence> witness(Preview p, long operationVersion, SaveStage stage) {
+        if (!p.witnessed) return CompletableFuture.completedFuture(null);
+        return scheduler.supply(anchor(p.observed.state().tower()), () -> {
+                    if (stage == SaveStage.BEFORE) {
+                        Admission admission = authorize(p, false);
+                        if (admission == null) return CompletableFuture.completedFuture(Optional.<String>empty());
+                        admission.permit().requireValid();
+                    }
+                    return p.inventory.save(p.payment, stage);
+                })
+                .thenCompose(result -> result)
+                .thenApply(saved -> saved.map(hash -> new SaveEvidence(p.operation, operationVersion, p.payment, stage, hash))
+                        .orElse(null)).exceptionally(failure -> null);
+    }
+
+    private CompletableFuture<Operation> settle(Preview p, Operation operation, boolean restored, CommitPermit permit,
+                                                SaveEvidence saved) {
+        return p.witnessed ? repository.settleWitnessedRepair(p.operation, operation.rowVersion(), p.settings.revision(),
+                restored, clock, permit, saved) : repository.settleRepair(p.operation, operation.rowVersion(),
+                p.settings.revision(), restored, clock, permit);
     }
 
     private CompletableFuture<Outcome> quarantine(UUID operation) {

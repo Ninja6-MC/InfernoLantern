@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.repair;
 
+import com.ninja6.infernolantern.award.PaperAwardSaveWitness;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepairPayment;
@@ -10,7 +11,10 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -29,19 +33,22 @@ public final class PaperRepairInventory implements RepairService.Inventory {
 
     private final Player player;
     private final UUID session;
+    private final UUID world;
     private final int slot;
     private final ItemStack source;
     private final int offered;
     private final CommitPermit permit;
     private final SlotLease lease;
     private final Supplier<UUID> currentSession;
+    private final Executor owner;
+    private final Executor io;
     private RepairPayment selected;
     private ItemStack remainder;
     private boolean attempted;
     private final AtomicBoolean released = new AtomicBoolean();
 
     public PaperRepairInventory(Player player, UUID session, int slot, int offered, SlotLease lease,
-                                Supplier<UUID> currentSession, PaperItemIdentity identity) {
+                                Supplier<UUID> currentSession, PaperItemIdentity identity, Executor owner, Executor io) {
         requireOwner();
         if (slot < 0 || slot >= 36) throw new IllegalArgumentException("Player storage slot required");
         this.player = Objects.requireNonNull(player);
@@ -49,8 +56,11 @@ public final class PaperRepairInventory implements RepairService.Inventory {
         this.slot = slot;
         this.lease = Objects.requireNonNull(lease);
         this.currentSession = Objects.requireNonNull(currentSession);
+        this.owner = Objects.requireNonNull(owner);
+        this.io = Objects.requireNonNull(io);
         Objects.requireNonNull(identity);
         if (!player.isOnline() || !session.equals(currentSession.get())) throw new IllegalArgumentException("Repair viewer changed");
+        this.world = player.getWorld().getUID();
         this.permit = Objects.requireNonNull(lease.current(player, slot), "Repair slot has no current lease");
         permit.requireValid();
         ItemStack sourceSlot = player.getInventory().getItem(slot);
@@ -92,7 +102,7 @@ public final class PaperRepairInventory implements RepairService.Inventory {
     @Override public CommitPermit slotPermit() {
         requireOwner();
         return !released.get() && player.isOnline() && session.equals(currentSession.get())
-                && lease.current(player, slot) == permit ? permit : null;
+                && world.equals(player.getWorld().getUID()) && lease.current(player, slot) == permit ? permit : null;
     }
 
     @Override public boolean debit(RepairPayment payment) {
@@ -122,6 +132,32 @@ public final class PaperRepairInventory implements RepairService.Inventory {
         return sourceMatches(payment);
     }
 
+    @Override public boolean requiresPlayerSave() { return true; }
+
+    @Override public CompletableFuture<Optional<String>> save(RepairPayment payment, RepairPayment.SaveStage stage) {
+        requireOwner();
+        if (!witnessLiveSlot(payment, stage)) return CompletableFuture.completedFuture(Optional.empty());
+        UUID actor = player.getUniqueId();
+        var file = PaperAwardSaveWitness.playerDataFile(Bukkit.getServer(), actor).orElse(null);
+        if (file == null) return CompletableFuture.completedFuture(Optional.empty());
+        player.saveData();
+        ResourceBytes expected = stage == RepairPayment.SaveStage.DEBIT ? payment.remainder() : payment.before();
+        return CompletableFuture.supplyAsync(() -> {
+            if (Bukkit.isPrimaryThread()) throw new IllegalStateException("Repair save inspection requires an IO thread");
+            return PaperAwardSaveWitness.syncStorageSlot(file, actor, slot, expected);
+        }, io).thenApplyAsync(saved -> saved.filter(checkpoint -> world.equals(checkpoint.world())
+                && witnessLiveSlot(payment, stage))
+                .map(PaperAwardSaveWitness.SlotCheckpoint::sha256), owner);
+    }
+
+    private boolean witnessLiveSlot(RepairPayment payment, RepairPayment.SaveStage stage) {
+        requireOwner();
+        if (!player.isConnected()) return false;
+        boolean matches = stage == RepairPayment.SaveStage.DEBIT ? debitMatches(payment) : sourceMatches(payment);
+        if (matches) permit.requireValid();
+        return matches;
+    }
+
     @Override public void release() {
         if (released.compareAndSet(false, true)) {
             permit.revoke();
@@ -134,7 +170,7 @@ public final class PaperRepairInventory implements RepairService.Inventory {
     }
 
     private static boolean empty(ItemStack stack) {
-        return stack == null || stack.getType() == Material.AIR
+        return stack == null || stack.getAmount() <= 0 || stack.getType() == Material.AIR
                 || stack.getType() == Material.CAVE_AIR || stack.getType() == Material.VOID_AIR;
     }
 
