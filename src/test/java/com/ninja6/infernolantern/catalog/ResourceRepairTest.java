@@ -9,6 +9,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
@@ -177,7 +178,9 @@ class ResourceRepairTest {
         var escrow = get(repository.escrow(preview.operation())).orElseThrow();
         assertEquals(PaymentPhase.COMMITTED, escrow.payment());
         assertEquals(HpPhase.APPLIED, escrow.hpPhase());
-        assertEquals(Phase.COMPLETE, get(repository.operation(preview.operation())).orElseThrow().phase());
+        var completed = get(repository.operation(preview.operation())).orElseThrow();
+        assertEquals(Phase.COMPLETE, completed.phase());
+        assertEquals(2, completed.intent().effects().version());
         var row = read(before);
         assertEquals(100, row.state().tower().hp());
         assertEquals(before.state().tower().expandAfter(), row.state().tower().expandAfter());
@@ -187,6 +190,126 @@ class ResourceRepairTest {
         assertTrue(owner.drain(service.preview(settings, row, more, more.access())).isEmpty());
         assertEquals(3, more.quantity);
         assertTrue(more.released);
+    }
+
+    @Test void exactSlotIsBoundAndRemovingEscrowCannotUseGenericCompletion() throws Exception {
+        var before = placed(repository, Form.COMPACT);
+        var operation = acceptOneItem(before);
+        var id = operation.intent().id();
+        var escrow = get(repository.escrow(id)).orElseThrow();
+        byte[] differentSlot = escrow.resources().copy();
+        // The two session longs precede the storage slot in the resource envelope.
+        ByteBuffer.wrap(differentSlot).putInt(2 * Long.BYTES, 1);
+        changeEscrow(id, differentSlot);
+        assertSettlementRejected(operation, before);
+
+        try (var writer = SqliteTestConnections.open(databasePath());
+             var remove = writer.prepareStatement("DELETE FROM repair_escrows WHERE operation_id=?")) {
+            remove.setString(1, id.toString());
+            assertEquals(1, remove.executeUpdate());
+        }
+        assertSettlementRejected(operation, before);
+        var generic = assertThrows(ExecutionException.class, () -> get(repository.completeOperation(id,
+                operation.rowVersion(), "Generic completion must deny repair")));
+        assertInstanceOf(RepositoryException.Conflict.class, generic.getCause());
+        assertEquals(before.state(), read(before).state());
+        assertEquals(id, read(before).activeOperation());
+    }
+
+    @Test void alteredRepairHpIsRejectedEvenWithOriginalBoundPayment() throws Exception {
+        var before = placed(repository, Form.COMPACT);
+        var operation = acceptOneItem(before);
+        var id = operation.intent().id();
+        try (var writer = SqliteTestConnections.open(databasePath());
+             var read = writer.prepareStatement("SELECT after_state FROM operations WHERE id=?");
+             var alter = writer.prepareStatement("UPDATE operations SET after_state=? WHERE id=?")) {
+            read.setString(1, id.toString());
+            byte[] after;
+            try (var row = read.executeQuery()) {
+                assertTrue(row.next());
+                after = row.getBytes(1);
+            }
+            // A version word and tower UUID precede a length-prefixed variant ID, then current HP.
+            ByteBuffer state = ByteBuffer.wrap(after).position(Integer.BYTES + 2 * Long.BYTES);
+            int variantLength = state.getInt();
+            state.position(state.position() + variantLength).putDouble(95);
+            alter.setBytes(1, after);
+            alter.setString(2, id.toString());
+            assertEquals(1, alter.executeUpdate());
+        }
+        assertSettlementRejected(operation, before);
+        assertEquals(PaymentPhase.RESERVED, get(repository.escrow(id)).orElseThrow().payment());
+    }
+
+    @Test void legacyPendingRepairCanStillSettleWithCanonicalEscrow() throws Exception {
+        var before = placed(repository, Form.COMPACT);
+        var operation = acceptOneItem(before);
+        var id = operation.intent().id();
+        try (var writer = SqliteTestConnections.open(databasePath());
+             var legacy = writer.prepareStatement("UPDATE operations SET effects_version=1,effects=? WHERE id=?")) {
+            legacy.setString(1, "repair-v1:" + settings.revision());
+            legacy.setString(2, id.toString());
+            assertEquals(1, legacy.executeUpdate());
+        }
+        byte[] canonical = get(repository.escrow(id)).orElseThrow().resources().copy();
+        changeEscrow(id, Arrays.copyOf(canonical, canonical.length + 1));
+        assertSettlementRejected(operation, before);
+        changeEscrow(id, canonical);
+        assertEquals(Phase.COMPLETE, get(repository.settleRepair(id, operation.rowVersion(), settings.revision(),
+                false, time::get, new CommitPermit())).phase());
+        assertEquals(85, read(before).state().tower().hp());
+        assertEquals(PaymentPhase.COMMITTED, get(repository.escrow(id)).orElseThrow().payment());
+    }
+
+    @Test void authorizedExactRestorationStillSettlesAfterTheCatalogChanges() throws Exception {
+        var before = placed(repository, Form.COMPACT);
+        var operation = acceptOneItem(before);
+        var id = operation.intent().id();
+        long admittedCatalog = settings.revision();
+        long currentCatalog = get(catalog.reload(repairConfig(12, 200))).snapshot().revision();
+        assertNotEquals(admittedCatalog, currentCatalog);
+        var rejected = assertThrows(ExecutionException.class, () -> get(repository.settleRepair(id,
+                operation.rowVersion(), admittedCatalog, false, time::get, new CommitPermit())));
+        assertInstanceOf(RepositoryException.CatalogSuperseded.class, rejected.getCause());
+        var restored = get(repository.advanceOperation(id, operation.rowVersion(), Phase.EFFECTS_APPLIED,
+                Phase.RECONCILING, "Fixture observed exact source restoration"));
+        assertEquals(Phase.ROLLED_BACK, get(repository.settleRepair(id, restored.rowVersion(), admittedCatalog,
+                true, null, null)).phase());
+        assertEquals(before.state(), read(before).state());
+        assertTrue(read(before).mutationReady());
+        var refunded = get(repository.escrow(id)).orElseThrow();
+        assertEquals(PaymentPhase.REFUNDED, refunded.payment());
+        assertEquals(HpPhase.NOT_APPLIED, refunded.hpPhase());
+    }
+
+    private Operation acceptOneItem(TowerSnapshot before) throws Exception {
+        var inventory = new Inventory(4);
+        var payment = new RepairPayment(inventory.actor, inventory.session, 0, RESOURCE, 1,
+                inventory.bytes(4), inventory.bytes(3), inventory.bytes(1));
+        var id = UUID.randomUUID();
+        var operation = get(repository.beginRepair(id, before, settings.revision(), payment, time.get(),
+                new CommitPermit()));
+        return get(repository.advanceOperation(id, operation.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED,
+                "Fixture observed exact debit"));
+    }
+
+    private void changeEscrow(UUID id, byte[] evidence) throws Exception {
+        try (var writer = SqliteTestConnections.open(databasePath());
+             var alter = writer.prepareStatement("UPDATE repair_escrows SET resources=? WHERE operation_id=?")) {
+            alter.setBytes(1, evidence);
+            alter.setString(2, id.toString());
+            assertEquals(1, alter.executeUpdate());
+        }
+    }
+
+    private void assertSettlementRejected(Operation operation, TowerSnapshot before) throws Exception {
+        UUID id = operation.intent().id();
+        var invalid = assertThrows(ExecutionException.class, () -> get(repository.settleRepair(id, operation.rowVersion(),
+                settings.revision(), false, time::get, new CommitPermit())));
+        assertInstanceOf(RepositoryException.Conflict.class, invalid.getCause());
+        assertEquals(before.state(), read(before).state());
+        assertEquals(id, read(before).activeOperation());
+        assertEquals(Phase.EFFECTS_APPLIED, get(repository.operation(id)).orElseThrow().phase());
     }
 
     @Test void staleCatalogAndMenuCloseLeaveTheOriginalItemsUntouched() throws Exception {

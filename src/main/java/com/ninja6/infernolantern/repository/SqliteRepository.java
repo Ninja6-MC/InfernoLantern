@@ -671,12 +671,10 @@ public final class SqliteRepository {
                     var rows=p.executeQuery()){
                 require(!rows.next(),"Contributor already has an unsettled repair");
             }
-            Tower healed=new Tower(t.id(),t.variantId(),quote.resultingHp(),t.maximumHp(),t.form(),t.generation(),
-                    t.deploymentRevision(),t.controller(),t.position(),t.light(),t.defence(),t.expandAfter(),t.repairAfter());
-            State after=new State(healed,null,expected.state().components());
+            State after=repaired(expected.state(),quote.resultingHp());
+            Escrow escrow=payment.escrow(id,t.id(),t.deploymentRevision());
             Intent intent=new Intent(id,t.id(),expected.rowVersion(),t.generation(),t.deploymentRevision(),
-                    RepairPayment.KIND,after,new Document(1,"repair-v1:"+catalogRevision));
-            Escrow escrow=payment.escrow(intent);
+                    RepairPayment.KIND,after,RepairPayment.journal(escrow,catalogRevision));
             Operation admitted=insertIntent(intent,false,catalogRevision,false);
             insertEscrow(escrow);
             return admitted;
@@ -686,25 +684,48 @@ public final class SqliteRepository {
     /** Finalize exact observed debit and HP together, or mark a proved restoration without healing. */
     public CompletableFuture<Operation> settleRepair(UUID id,long operationVersion,long catalogRevision,
             boolean restored,LongSupplier clock,CommitPermit permit){
+        nonnegative(catalogRevision);
         if(!restored){
             Objects.requireNonNull(clock);
             Objects.requireNonNull(permit);
         }
         return submit(()->transaction(()->{
             Operation operation=requireOperation(id,operationVersion);
-            require(RepairPayment.KIND.equals(operation.intent().kind()),"Not a repair operation");
+            Intent intent=operation.intent();
+            require(RepairPayment.KIND.equals(intent.kind()),"Not a repair operation");
+            State before=operation.before();
+            Tower tower=before.tower();
+            Escrow old=loadEscrow(id);
+            require(old!=null&&old.payment()==PaymentPhase.RESERVED&&old.hpPhase()==HpPhase.NOT_APPLIED
+                    &&old.rowVersion()==0&&old.towerId().equals(tower.id())
+                    &&old.deploymentRevision()==tower.deploymentRevision(),"Repair escrow does not match the active operation");
+            require(intent.expectedGeneration()==tower.generation()
+                    &&intent.expectedDeploymentRevision()==tower.deploymentRevision()
+                    &&before.equals(ownedTower(tower.id(),next(intent.expectedRowVersion()),id).state()),
+                    "Repair source changed after admission");
+            require(intent.effects().equals(new Document(1,"repair-v1:"+catalogRevision))
+                    ||intent.effects().equals(RepairPayment.journal(old,catalogRevision)),"Repair escrow does not match admission");
+            RepairPayment payment;
+            try {
+                payment=RepairPayment.decode(old);
+            } catch (IllegalArgumentException invalid) {
+                throw new RepositoryException.Conflict("Invalid repair payment evidence");
+            }
+            double resultingHp=intent.after().tower().hp();
+            require(resultingHp>tower.hp()&&resultingHp<=tower.maximumHp()
+                    &&repaired(before,resultingHp).equals(intent.after()),
+                    "Repair may only increase health");
             if(!restored){
                 if(loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
-                require(operation.intent().effects().equals(new Document(1,"repair-v1:"+catalogRevision)),
-                        "Repair catalog does not match admission");
                 long now=clock.getAsLong();
                 nonnegative(now);
-                require(repairable(operation.before().tower(),now),"Repair target or cooling changed");
-                activeRepairPolicy(operation.before().tower());
+                require(repairable(tower,now),"Repair target or cooling changed");
+                Double rate=activeRepairPolicy(tower).resources().get(payment.resource());
+                require(rate!=null,"Unconfigured repair resource");
+                var quote=RepairQuote.calculate(tower.hp(),tower.maximumHp(),rate,payment.items()).orElse(null);
+                require(quote!=null&&quote.items()==payment.items()&&quote.resultingHp()==resultingHp,
+                        "Repair effects do not match the exact quote");
             }
-            Escrow old=loadEscrow(id);
-            require(old!=null&&old.payment()==PaymentPhase.RESERVED&&old.hpPhase()==HpPhase.NOT_APPLIED,
-                    "Repair escrow is not reserved");
             require(update("UPDATE repair_escrows SET payment=?,hp_phase=?,row_version=? WHERE operation_id=? AND row_version=?",
                     (restored?PaymentPhase.REFUNDED:PaymentPhase.COMMITTED).name(),
                     (restored?HpPhase.NOT_APPLIED:HpPhase.APPLIED).name(),next(old.rowVersion()),id,old.rowVersion())==1,
@@ -712,6 +733,13 @@ public final class SqliteRepository {
             return finishOperation(id,operationVersion,restored?"Exact source restored":"Exact debit and HP settled together",
                     restored,false,-1,false,null);
         },permit));
+    }
+
+    private static State repaired(State before,double hp){
+        Tower t=before.tower();
+        Tower healed=new Tower(t.id(),t.variantId(),hp,t.maximumHp(),t.form(),t.generation(),
+                t.deploymentRevision(),t.controller(),t.position(),t.light(),t.defence(),t.expandAfter(),t.repairAfter());
+        return new State(healed,before.ground(),before.components());
     }
 
     /** Call for an owner-authorized valid damaging attack, with the exact ready row. */
@@ -821,6 +849,7 @@ public final class SqliteRepository {
         return submit(()->transaction(()->{
             Operation op=loadOperation(id);
             require(op==null||!CampaignDelivery.KIND.equals(op.intent().kind()),"Use campaign delivery settlement");
+            require(op==null||!RepairPayment.KIND.equals(op.intent().kind()),"Use atomic repair settlement");
             return finishOperation(id,expected,evidence,rollback,allowReceipt,catalogRevision,managedOnly,exitClock);
         },permit));
     }
