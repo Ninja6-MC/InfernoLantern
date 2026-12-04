@@ -10,7 +10,6 @@ import com.ninja6.infernolantern.prototype.PrototypeLedger;
 import com.ninja6.infernolantern.prototype.ItemPrototype;
 import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.PaperItemFreeze;
-import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.runtime.PaperHeldReservationGuard;

@@ -175,8 +175,10 @@ The recorded chunks must have no duplicate lantern. A drop that reaches its
 despawn event during startup stays held. Pickup uses the existing drop without
 restarting its lifetime, and can return it to verified portable custody.
 After gameplay is ready, normal expiry or permitted lethal heat damage
-journals a loss and consumes the drop. The award remains delivered. A later
-restart with that recorded loss stays on hold for review.
+journals a loss and consumes the drop. Heat handling checks the current
+drop even if it moved into another loaded chunk in the same world. The
+award remains delivered. A later restart with that recorded loss stays on
+hold for review.
 Old footprints must have their recorded terrain. Where cycles reuse a cell,
 the newest record sets the expected block state. A pending award can reopen
 for retry if delivery never began or every

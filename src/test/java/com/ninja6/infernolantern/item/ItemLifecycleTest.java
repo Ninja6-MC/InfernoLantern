@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.item;
 
+import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.*;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.junit.jupiter.api.*;
@@ -179,6 +180,21 @@ class ItemLifecycleTest {
         assertEquals(ItemLifecycle.Outcome.QUARANTINED, drain(service.execute(request, successful)).outcome());
         assertEquals(1, physicalEffects.get());
     }
+    @Test void heatLossSchedulesInObservedChunkAndKeepsTheRecordedGroundAnchor() throws Exception {
+        assertEquals(ItemLifecycle.Outcome.COMMITTED,
+                drain(service.execute(request(ItemLifecycle.Action.DROP, token(1), entity), successful)).outcome());
+        var observed = new WorldScheduler.Anchor(world, 1, 0);
+        var loss = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token(2), 1, entity,
+                observed, null, new Document(1, "damage-LAVA"));
+        scheduler.anchors.clear();
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeHeatLoss(loss, successful)).outcome());
+        assertEquals(List.of(observed, observed), scheduler.anchors);
+        var receipt = await(repository.operation(loss.operation())).orElseThrow();
+        assertEquals(anchor, RecoveryEnvelope.decode(receipt.intent().effects()).orElseThrow().anchor());
+        assertEquals(Form.LOST, current().state().tower().form());
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeHeatLoss(loss, successful)).outcome());
+        assertEquals(2, physicalEffects.get());
+    }
     @Test void metadataAndStackBoundsFailClosed() {
         assertThrows(IllegalArgumentException.class, () -> new ItemToken(2, "fixture", towerId, 1));
         assertThrows(IllegalArgumentException.class, () -> new ItemToken(1, "invalid variant", towerId, 1));
@@ -189,12 +205,14 @@ class ItemLifecycleTest {
     static final class OwnerScheduler implements WorldScheduler {
         final Thread owner = Thread.currentThread();
         final BlockingQueue<Runnable> actions = new LinkedBlockingQueue<>();
+        final List<Anchor> anchors = new ArrayList<>();
         boolean available = true;
         void assertOwner() { assertSame(owner, Thread.currentThread()); }
         public <T> CompletableFuture<T> supply(Anchor anchor, Supplier<T> action) {
             var future = new CompletableFuture<T>();
             actions.add(() -> {
                 assertOwner();
+                anchors.add(anchor);
                 if (!available) future.completeExceptionally(new IllegalStateException("Synthetic chunk unloaded"));
                 else try { future.complete(action.get()); } catch (Throwable failure) { future.completeExceptionally(failure); }
             });
