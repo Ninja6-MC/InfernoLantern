@@ -310,17 +310,61 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         event.setCancelled(true);
         if (item.getPersistentDataContainer().has(STAGED)) return;
         var token = identity.read(item.getItemStack()); if (token.isEmpty()) return;
-        boolean fire = switch (event.getCause()) { case FIRE, FIRE_TICK, LAVA, HOT_FLOOR -> true; default -> false; };
-        if (fire && policy(token.get()).survivesFireAndLava()) return;
-        if (event.getFinalDamage() >= item.getHealth()) lose(item, token.get(), "damage-" + event.getCause().name());
-        else if (event.getFinalDamage() > 0) item.setHealth(Math.max(1, item.getHealth() - (int) Math.ceil(event.getFinalDamage())));
+        double damage = event.getFinalDamage();
+        if (!Double.isFinite(damage) || damage <= 0) return;
+        String cause = "damage-" + event.getCause().name();
+        if (heatDamage(event.getCause())) {
+            if (!policy(token.get()).survivesFireAndLava()) applyHeatDamage(item, token.get(), damage, cause);
+        } else if (damage >= item.getHealth()) {
+            lose(item, token.get(), cause);
+        } else {
+            item.setHealth(Math.max(1, item.getHealth() - (int) Math.ceil(damage)));
+        }
     }
+
+    static boolean heatDamage(EntityDamageEvent.DamageCause cause) {
+        return switch (cause) { case FIRE, FIRE_TICK, LAVA, HOT_FLOOR -> true; default -> false; };
+    }
+
+    private void applyHeatDamage(Item item, ItemToken token, double damage, String cause) {
+        UUID id = item.getUniqueId();
+        if (!busy.add(id)) return;
+        byte[] bytes = item.getItemStack().serializeAsBytes();
+        repository.tower(token.tower()).whenComplete((found, failure) -> {
+            if (!plugin.isEnabled()) return;
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                busy.remove(id);
+                if (failure != null || found.filter(TowerSnapshot::mutationReady).filter(row ->
+                        matchesGround(item, token, row.state())).isEmpty() || !exact(item.getItemStack(), bytes)) return;
+                int health = item.getHealth();
+                if (damage >= health) lose(item, token, cause, true);
+                else item.setHealth(Math.max(1, health - (int) Math.ceil(damage)));
+            });
+        });
+    }
+
+    private boolean matchesGround(Item item, ItemToken token, State state) {
+        Ground ground = state.ground();
+        if (closed || !item.isValid() || ground == null || !"active".equals(ground.status())
+                || !ItemLifecycle.token(state.tower()).equals(token) || !ground.entity().equals(item.getUniqueId())
+                || item.getPersistentDataContainer().has(STAGED)) return false;
+        WorldScheduler.Anchor location = anchor(item);
+        return ground.world().equals(location.world()) && ground.chunkX() == location.chunkX()
+                && ground.chunkZ() == location.chunkZ()
+                && ground.deliveryOperation().toString().equals(item.getPersistentDataContainer()
+                        .get(PaperItemIdentity.OPERATION, PersistentDataType.STRING));
+    }
+
     private void lose(Item item, ItemToken token, String cause) {
+        lose(item, token, cause, false);
+    }
+    private void lose(Item item, ItemToken token, String cause, boolean verifyGround) {
         UUID entityId = item.getUniqueId(); if (!busy.add(entityId)) return;
         byte[] bytes = item.getItemStack().serializeAsBytes();
         var request = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token, 1, entityId, anchor(item), null, new Document(1, cause));
         lifecycle.execute(request, checked(claim -> {
-            if (!item.isValid() || !exact(item.getItemStack(), bytes)) return false;
+            if (!item.isValid() || !exact(item.getItemStack(), bytes)
+                    || verifyGround && !matchesGround(item, token, claim.operation().before())) return false;
             removeOwned(item); return !item.isValid();
         }, claim -> !item.isValid())).thenAccept(result -> scheduler.supply(request.anchor(), () -> { busy.remove(entityId); return true; }));
     }

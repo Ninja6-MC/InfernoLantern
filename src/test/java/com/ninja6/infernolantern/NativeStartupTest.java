@@ -2,6 +2,7 @@ package com.ninja6.infernolantern;
 
 import com.ninja6.infernolantern.item.PaperItemFreeze;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
+import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.prototype.PrototypeBucketGuard;
 import com.ninja6.infernolantern.prototype.PrototypeCellGuard;
 import com.ninja6.infernolantern.prototype.PrototypeLedger;
@@ -34,6 +35,18 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
 class NativeStartupTest {
+    @Test void compactGroundPolicyDefaultsAndRejectsInvalidValues() {
+        assertEquals(GroundPolicy.DEFAULT, InfernoLanternPlugin.parseCompactGroundPolicy(Map.of()));
+        assertEquals(new GroundPolicy(false, true),
+                InfernoLanternPlugin.parseCompactGroundPolicy(Map.of("survives-fire-lava", false)));
+        assertEquals(new GroundPolicy(true, false),
+                InfernoLanternPlugin.parseCompactGroundPolicy(Map.of("despawns", false)));
+        assertThrows(IllegalArgumentException.class,
+                () -> InfernoLanternPlugin.parseCompactGroundPolicy(Map.of("despawns", "true")));
+        assertThrows(IllegalArgumentException.class,
+                () -> InfernoLanternPlugin.parseCompactGroundPolicy(Map.of("despawn", false)));
+    }
+
     @Test void nativeStartupKeepsMarkedTokensFrozenAndNeverStartsPrototypes() {
         assertTrue(InfernoLanternPlugin.startRuntime(true, freeze -> {
             var marked = interact(true);

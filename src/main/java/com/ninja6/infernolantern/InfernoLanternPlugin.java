@@ -10,6 +10,7 @@ import com.ninja6.infernolantern.prototype.PrototypeLedger;
 import com.ninja6.infernolantern.prototype.ItemPrototype;
 import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.PaperItemFreeze;
+import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.runtime.PaperHeldReservationGuard;
@@ -93,7 +94,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(heldGuard, this);
         getServer().getPluginManager().registerEvents(new PaperPistonGuard(heldGuard::reserved), this);
         if (compactSettings != null) {
-            custodyStartup = new PaperPortableStartup(this, heldGuard);
+            custodyStartup = new PaperPortableStartup(this, heldGuard, compactSettings.groundPolicy());
             getServer().getPluginManager().registerEvents(custodyStartup, this);
         }
         Path directory = getDataFolder().toPath();
@@ -124,7 +125,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         }));
     }
 
-    private record CompactSettings(Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider) {}
+    private record CompactSettings(Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider,
+                                   GroundPolicy groundPolicy) {}
 
     private CompactSettings readCompactSettings() {
         final String key = "native-catalog.compact-gameplay";
@@ -143,11 +145,24 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             if (campaigns.size() != 1 || campaigns.values().iterator().next().quantity() != 1) {
                 throw new IllegalArgumentException("Compact gameplay requires one single-item campaign");
             }
-            return new CompactSettings(campaigns, name);
+            Object policy = getConfig().get(key + ".ground-policy");
+            if (policy != null && !(policy instanceof ConfigurationSection))
+                throw new IllegalArgumentException("Compact ground policy requires a configuration section");
+            var groundPolicy = parseCompactGroundPolicy(policy instanceof ConfigurationSection section
+                    ? section.getValues(false) : Map.of());
+            return new CompactSettings(campaigns, name, groundPolicy);
         } catch (IllegalArgumentException invalid) {
-            getLogger().warning("Native compact gameplay configuration rejected. Check Java pack, protection and campaign settings.");
+            getLogger().warning("Native compact gameplay configuration rejected. Check Java pack, protection, campaign and ground settings.");
             return null;
         }
+    }
+
+    static GroundPolicy parseCompactGroundPolicy(Map<String, ?> values) {
+        if (!Set.of("survives-fire-lava", "despawns").containsAll(values.keySet())
+                || values.values().stream().anyMatch(value -> !(value instanceof Boolean)))
+            throw new IllegalArgumentException("Compact ground policy requires supported boolean settings");
+        return new GroundPolicy(!Boolean.FALSE.equals(values.get("survives-fire-lava")),
+                !Boolean.FALSE.equals(values.get("despawns")));
     }
 
     private void startCompactGameplay() {
@@ -162,7 +177,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         if (!worldCustody) startup.close();
         try {
             gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
-                    () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(), catalogIo);
+                    () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(),
+                    compactSettings.groundPolicy(), catalogIo);
             var dispatch = catalogDispatch;
             var guard = nativeHeldGuard;
             gameplay.start(resumed, startup).whenComplete((ready, failure) -> dispatch.check(() -> {

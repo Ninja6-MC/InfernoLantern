@@ -135,6 +135,9 @@ placing or breaking, and for any restoration of the base.
 compact-gameplay:
   enabled: true
   protection-provider: ExampleProtection
+  ground-policy:
+    survives-fire-lava: true
+    despawns: true
   campaigns:
     first-lantern:
       variant: example
@@ -151,6 +154,12 @@ Break the compact base and walk over its drop. The same tower identity advances
 from portable to compact to ground and back to portable. The retrieved item
 can be placed again, including after a clean restart.
 
+Ground lanterns survive fire and lava and expire normally by default. Set
+`survives-fire-lava: false` to allow lethal heat damage, or `despawns: false`
+to keep ground lanterns from expiring. The settings are independent. Choose
+them before awarding the lantern. Startup checks the policy associated with
+existing custody and holds when the configuration differs.
+
 Clean restart admission covers a settled compact placement, a settled
 structure-break drop, and a portable item in its exact recorded player slot.
 For a placed lantern, startup checks the
@@ -165,9 +174,9 @@ inventory, and the saved drop's entity identity, operation, and full item stack.
 The recorded chunks must have no duplicate lantern. A drop that reaches its
 despawn event during startup stays held. Pickup uses the existing drop without
 restarting its lifetime, and can return it to verified portable custody.
-After gameplay is ready, normal expiry of the saved native drop journals its
-loss and consumes the item. The award remains delivered. A later restart with
-that recorded loss stays on hold for review.
+After gameplay is ready, normal expiry or permitted lethal heat damage
+journals a loss and consumes the drop. The award remains delivered. A later
+restart with that recorded loss stays on hold for review.
 Old footprints must have their recorded terrain. Where cycles reuse a cell,
 the newest record sets the expected block state. A pending award can reopen
 for retry if delivery never began or every

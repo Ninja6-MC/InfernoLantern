@@ -38,7 +38,8 @@ public final class NativePortableCustody {
     static final String PICKUP_COMPLETE = "Native pickup committed after verified effects";
     static final String PICKUP_ROLLBACK = "Startup verified the original drop and empty pickup destination";
     private static final String ITEM_LOSS = "item-loss";
-    private static final Document DESPAWN = new Document(1, "despawn");
+    private static final Set<String> GROUND_LOSS_CAUSES = Set.of(
+            "despawn", "damage-FIRE", "damage-FIRE_TICK", "damage-LAVA", "damage-HOT_FLOOR");
     private static final Set<String> NATIVE_PLACEMENT_TERRAIN = Set.of("minecraft:air", "minecraft:cave_air", "minecraft:void_air");
     private static final List<String> EMPTY_TABLES = List.of("repair_escrows", "catalog_award_holds");
 
@@ -106,19 +107,21 @@ public final class NativePortableCustody {
         long generation = before.tower().generation();
         if (generation == 0) return false;
         int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
-        boolean despawn = step == COMPACT_CYCLE.size() - 1 && ITEM_LOSS.equals(intent.kind());
-        if (!despawn && !COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
+        boolean loss = step == COMPACT_CYCLE.size() - 1 && ITEM_LOSS.equals(intent.kind());
+        if (!loss && !COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
         var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
         return recipe != null && RecoveryEnvelope.supports(shape, recipe)
-                && (!despawn || admitsDespawn(connection, intent, before, recipe)) && hasPhysicalRoom(connection, step);
+                && (!loss || admitsGroundLoss(connection, intent, before, recipe)) && hasPhysicalRoom(connection, step);
     }
 
-    private static boolean admitsDespawn(Connection connection, Intent intent, State before,
-                                         RecoveryEnvelope.Context recipe) throws Exception {
+    private static boolean admitsGroundLoss(Connection connection, Intent intent, State before,
+                                            RecoveryEnvelope.Context recipe) throws Exception {
         var ground = before.ground();
+        var cause = recipe.original();
         if (!"active".equals(ground.status())
-                || !intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), DESPAWN))) return false;
+                || cause.version() != 1 || !GROUND_LOSS_CAUSES.contains(cause.content())
+                || !intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))) return false;
         var breaking = SqliteRepository.loadOperation(connection, ground.deliveryOperation());
         return breaking != null && breaking.phase() == Phase.COMPLETE && breaking.rowVersion() == 2
                 && "structure-break".equals(breaking.intent().kind()) && VERIFIED_STRUCTURE.equals(breaking.evidence())

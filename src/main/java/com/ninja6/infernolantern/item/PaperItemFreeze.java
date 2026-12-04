@@ -20,7 +20,10 @@ public final class PaperItemFreeze implements Listener {
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void pickup(EntityPickupItemEvent e) { if(!nativeRoutes.getAsBoolean()&&identity.marked(e.getItem().getItemStack()))e.setCancelled(true); }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void hopper(InventoryPickupItemEvent e) { if(identity.marked(e.getItem().getItemStack()))e.setCancelled(true); }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void merge(ItemMergeEvent e) { if(identity.marked(e.getEntity().getItemStack())||identity.marked(e.getTarget().getItemStack()))e.setCancelled(true); }
-    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void damage(EntityDamageEvent e) { if(e.getEntity() instanceof Item item && identity.marked(item.getItemStack()))e.setCancelled(true); }
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void damage(EntityDamageEvent e) {
+        if(e.getEntity() instanceof Item item && identity.marked(item.getItemStack())
+                &&(!nativeRoutes.getAsBoolean()||!PaperGroundItems.heatDamage(e.getCause())))e.setCancelled(true);
+    }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void despawn(ItemDespawnEvent e) { if(!nativeRoutes.getAsBoolean()&&identity.marked(e.getEntity().getItemStack()))e.setCancelled(true); }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void use(PlayerInteractEvent e) { if(!nativeRoutes.getAsBoolean()&&identity.marked(e.getItem()))e.setCancelled(true); }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void place(BlockPlaceEvent e) { if(identity.marked(e.getItemInHand()))e.setCancelled(true); }

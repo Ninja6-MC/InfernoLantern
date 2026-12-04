@@ -13,6 +13,8 @@ import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -267,8 +269,10 @@ class NativePortableCustodyTest {
         get(open(file, saved -> saved.retrieved() && saved.dropped() == null && GROUND.equals(saved.item())).closeAsync());
     }
 
-    @Test void commitsIntentionalDespawnOfAResumedDropOnceWithoutReissuingTheAward() throws Exception {
-        var file = directory.resolve("despawn.db");
+    @ParameterizedTest
+    @ValueSource(strings = {"despawn", "damage-FIRE", "damage-FIRE_TICK", "damage-LAVA", "damage-HOT_FLOOR"})
+    void commitsIntentionalLossOfAResumedDropOnceWithoutReissuingTheAward(String cause) throws Exception {
+        var file = directory.resolve("loss.db");
         var position = new Position(WORLD, 20, 70, 4, "north");
         var created = open(file, checkpoint -> fail("An empty store has no native custody"));
         CampaignDelivery delivery;
@@ -299,22 +303,25 @@ class NativePortableCustodyTest {
                     return !present.get();
                 }
             };
-            for (String reason : List.of("damage-VOID", "external-removal-DESPAWN", "Despawn")) {
+            for (String reason : List.of("damage-VOID", "damage-BLOCK_EXPLOSION", "damage-fire", "external-removal-DESPAWN", "Despawn")) {
                 var rejected = lossRequest(tower, drop, anchor(position), reason);
                 assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(rejected, effects)).outcome());
                 assertTrue(get(repo.operation(rejected.operation())).isEmpty());
             }
-            var wrongChunk = lossRequest(tower, drop, ANCHOR, "despawn");
+            var wrongChunk = lossRequest(tower, drop, ANCHOR, cause);
             assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(wrongChunk, effects)).outcome());
             assertTrue(get(repo.operation(wrongChunk.operation())).isEmpty());
+            var wrongDrop = lossRequest(tower, UUID.randomUUID(), anchor(position), cause);
+            assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(wrongDrop, effects)).outcome());
+            assertTrue(get(repo.operation(wrongDrop.operation())).isEmpty());
             assertEquals(settled, get(repo.tower(delivery.tower())).orElseThrow());
             assertTrue(present.get());
 
-            var request = lossRequest(tower, drop, anchor(position), "despawn");
+            var request = lossRequest(tower, drop, anchor(position), cause);
             var committed = owner.drain(lifecycle.execute(request, effects));
             assertEquals(ItemLifecycle.Outcome.COMMITTED, committed.outcome());
             assertEquals(committed, owner.drain(lifecycle.execute(request, effects)));
-            var stale = lossRequest(tower, drop, anchor(position), "despawn");
+            var stale = lossRequest(tower, drop, anchor(position), cause);
             assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(lifecycle.execute(stale, effects)).outcome());
             assertFalse(present.get());
             assertTrue(get(repo.operation(stale.operation())).isEmpty());
@@ -327,6 +334,7 @@ class NativePortableCustodyTest {
             assertTrue(lost.mutationReady());
             var receipt = get(repo.operation(request.operation())).orElseThrow();
             assertEquals(Phase.COMPLETE, receipt.phase());
+            assertEquals(new Document(1, cause), RecoveryEnvelope.decode(receipt.intent().effects()).orElseThrow().original());
             assertEquals(lost.state(), receipt.intent().after());
             var award = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, 1, permit()));
             assertEquals(AwardStatus.DELIVERED, award.award().status());

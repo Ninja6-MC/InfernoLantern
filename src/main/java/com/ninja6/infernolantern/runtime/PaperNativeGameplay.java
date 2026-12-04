@@ -43,6 +43,7 @@ public final class PaperNativeGameplay implements AutoCloseable {
     private final ItemLifecycle items;
     private final PaperCompactLanterns compact;
     private final PaperAwardSaveWitness witness;
+    private final GroundPolicy groundPolicy;
     private final CampaignAwards awards;
     private final Executor dispatch;
     private boolean ready;
@@ -50,10 +51,12 @@ public final class PaperNativeGameplay implements AutoCloseable {
 
     public PaperNativeGameplay(JavaPlugin plugin, NativeCatalogRuntime.Owner owner, WorldScheduler scheduler,
             OverrideSessions sessions, CampaignAwardCommand command, Supplier<NativeJavaPackDelivery> packs,
-            Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider, Executor io) {
+            Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider, GroundPolicy groundPolicy,
+            Executor io) {
         this.plugin = plugin;
         this.command = command;
         this.packs = packs;
+        this.groundPolicy = groundPolicy;
         catalog = owner.catalog();
         repository = owner.repository();
         var definition = activeDefinition(campaigns.values().iterator().next().variant());
@@ -65,7 +68,7 @@ public final class PaperNativeGameplay implements AutoCloseable {
                 this::appearance, this::javaReady, fence);
         awards = new CampaignAwards(repository, catalog, campaigns, dispatch, inventory);
         items = new ItemLifecycle(repository, scheduler);
-        ground = new PaperGroundItems(plugin, repository, items, scheduler, variant -> GroundPolicy.DEFAULT, false);
+        ground = new PaperGroundItems(plugin, repository, items, scheduler, variant -> groundPolicy, false);
         compact = new PaperCompactLanterns(plugin, repository, scheduler, catalog, sessions, ground,
                 this::javaReady, this::appearance, (player, action, before, target, restoring) -> {
                     var provider = protection(protectionProvider);
@@ -127,8 +130,9 @@ public final class PaperNativeGameplay implements AutoCloseable {
         ItemStack item = new ItemStack(Material.PAPER);
         var meta = item.getItemMeta();
         meta.setItemModel(NamespacedKey.fromString(definition.geometry().compactModel()));
+        PaperItemIdentity.bindGroundPolicy(meta, groundPolicy);
         item.setItemMeta(meta);
-        return new PaperAwardInventory.Appearance(item, GroundPolicy.DEFAULT);
+        return new PaperAwardInventory.Appearance(item, groundPolicy);
     }
 
     private RegisteredServiceProvider<PaperNativeAccess.PhysicalAccess> protection(String pluginName) {
