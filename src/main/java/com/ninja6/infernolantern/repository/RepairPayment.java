@@ -1,8 +1,14 @@
 package com.ninja6.infernolantern.repository;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -29,7 +35,42 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
         }
     }
 
-    Escrow escrow(Intent intent) {
+    Escrow escrow(UUID operation, UUID tower, long deploymentRevision) {
+        return new Escrow(operation, tower, deploymentRevision, contributor, RESOURCE_FORMAT, encode(),
+                PaymentPhase.RESERVED, HpPhase.NOT_APPLIED, 0);
+    }
+
+    static Document journal(Escrow escrow, long catalogRevision) {
+        nonnegative(catalogRevision);
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            digest.update(escrow.operation().toString().getBytes(StandardCharsets.US_ASCII));
+            digest.update(escrow.contributor().toString().getBytes(StandardCharsets.US_ASCII));
+            byte[] hash = digest.digest(escrow.resources().copy());
+            return new Document(2, "repair-v2:" + catalogRevision + ":" + HexFormat.of().formatHex(hash));
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 unavailable", unavailable);
+        }
+    }
+
+    static RepairPayment decode(Escrow escrow) {
+        if (escrow.resourceFormat() != RESOURCE_FORMAT) throw new IllegalArgumentException("Unknown repair resource format");
+        try (var input = new DataInputStream(new ByteArrayInputStream(escrow.resources().copy()))) {
+            UUID session = new UUID(input.readLong(), input.readLong());
+            int slot = input.readInt();
+            String resource = input.readUTF();
+            int items = input.readInt();
+            var payment = new RepairPayment(escrow.contributor(), session, slot, resource, items, read(input),
+                    read(input), read(input));
+            if (input.available() != 0 || !payment.encode().equals(escrow.resources()))
+                throw new IllegalArgumentException("Noncanonical repair resource evidence");
+            return payment;
+        } catch (IOException invalid) {
+            throw new IllegalArgumentException("Invalid repair resource evidence", invalid);
+        }
+    }
+
+    private ResourceBytes encode() {
         try {
             var bytes = new ByteArrayOutputStream();
             try (var out = new DataOutputStream(bytes)) {
@@ -42,8 +83,7 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
                 write(out, remainder);
                 write(out, debit);
             }
-            return new Escrow(intent.id(), intent.towerId(), intent.expectedDeploymentRevision(), contributor,
-                    RESOURCE_FORMAT, new ResourceBytes(bytes.toByteArray()), PaymentPhase.RESERVED, HpPhase.NOT_APPLIED, 0);
+            return new ResourceBytes(bytes.toByteArray());
         } catch (IOException impossible) {
             throw new IllegalStateException(impossible);
         }
@@ -53,5 +93,11 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
         byte[] bytes = resource.copy();
         out.writeInt(bytes.length);
         out.write(bytes);
+    }
+
+    private static ResourceBytes read(DataInputStream input) throws IOException {
+        int length = input.readInt();
+        if (length < 0 || length > input.available()) throw new IOException("Invalid repair resource size");
+        return new ResourceBytes(input.readNBytes(length));
     }
 }

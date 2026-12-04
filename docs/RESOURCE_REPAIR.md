@@ -62,7 +62,12 @@ not need a free inventory slot.
 4. SQLite completes the operation, marks payment COMMITTED and HP APPLIED,
    and updates the tower in one transaction. It preserves controller,
    deployment and item generations, switches and both saved timers.
-   Receiving a duplicate callback does not authorize another debit.
+   New repair journal entries bind the operation and exact escrow, including
+   contributor, connection, slot and payment bytes. Settlement decodes the
+   bounded escrow, revalidates its binding and recomputes the useful HP gain
+   before applying it. Version-1 repair journals already pending can still
+   settle with their original canonical escrow and quote. Duplicate callbacks
+   cannot authorize another debit.
 5. A rejected commit with a proved outcome may restore the original slot
    only with original connection, uninterrupted lease and exact remainder.
    If debit never started, no inventory write is needed. Restoration is
