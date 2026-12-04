@@ -145,8 +145,9 @@ matches an authoritative ground representation.
 - Vanilla use, placement, consumption and crafting/processing of marked items are blocked
   by the adapter until their native lifecycle integrations exist. Storage moves remain
   available. Invalid stack amounts cannot enter a lifecycle claim.
-- `GroundPolicy.DEFAULT` survives fire/lava and uses normal despawn. Both policy booleans
-  can be supplied independently. The final catalog/config schema is outside this change.
+- `GroundPolicy.DEFAULT` survives fire/lava and uses normal despawn. The
+  [native compact settings](CORE_RUNTIME.md#native-java-compact-flow)
+  configure the two behaviors independently.
 - Native fire resistance plus narrowly scoped item-damage handling protect these items.
   Surviving items in lava receive bounded upward buoyancy. Processing is limited to 64
   tracked entities per tick with rotating work; this is a technical budget, not a gameplay

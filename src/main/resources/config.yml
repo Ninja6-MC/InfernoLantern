@@ -7,6 +7,9 @@ native-catalog:
     # Name of the plugin providing native structure protection decisions.
     protection-provider: ""
     campaigns: {}
+    ground-policy:
+      survives-fire-lava: true
+      despawns: true
   java-pack:
     # Enable only on a direct Java-only server with no bridge or proxy, including a remote one.
     direct-java-only: false

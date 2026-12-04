@@ -42,6 +42,20 @@ class PaperItemIdentityTest {
         assertTrue(identity.marked(stack)); assertTrue(identity.read(stack).isEmpty());
         assertFalse(identity.marked(new Stack())); assertFalse(identity.marked(null));
     }
+
+    @Test void nativePolicySurvivesItemCreationAndDistinguishesOldDefaultCustody() {
+        var appearance = new Stack();
+        var burn = new GroundPolicy(false, true);
+        var unlimited = new GroundPolicy(true, false);
+        assertTrue(PaperItemIdentity.matchesGroundPolicy(appearance, GroundPolicy.DEFAULT));
+        PaperItemIdentity.bindGroundPolicy(appearance.getItemMeta(), burn);
+        var issued = identity.create(appearance, token, burn);
+        assertTrue(PaperItemIdentity.matchesGroundPolicy(issued, burn));
+        assertFalse(PaperItemIdentity.matchesGroundPolicy(issued, unlimited));
+        assertFalse(PaperItemIdentity.matchesGroundPolicy(issued, GroundPolicy.DEFAULT));
+        PaperItemIdentity.bindGroundPolicy(appearance.getItemMeta(), GroundPolicy.DEFAULT);
+        assertTrue(PaperItemIdentity.matchesGroundPolicy(appearance, GroundPolicy.DEFAULT));
+    }
     @Test void temporaryDeliveryMarkerMakesOtherwiseValidItemUnavailableUntilActivation() {
         Stack stack=(Stack)identity.create(new Stack(),token,GroundPolicy.DEFAULT);
         stack.values.put(PaperItemIdentity.DELIVERY,new Value(String.class,new UUID(0,2).toString()));
@@ -59,6 +73,7 @@ class PaperItemIdentityTest {
                         case "has": { Value value = values.get(args[0]); return value != null && (args.length == 1 || value.primitive() == ((PersistentDataType<?, ?>) args[1]).getPrimitiveType()); }
                         case "get": { Value value = values.get(args[0]); return value != null && value.primitive() == ((PersistentDataType<?, ?>) args[1]).getPrimitiveType() ? value.value() : null; }
                         case "set": { values.put((NamespacedKey) args[0], new Value(((PersistentDataType<?, ?>) args[1]).getPrimitiveType(), args[2])); return null; }
+                        case "remove": { values.remove(args[0]); return null; }
                         default: throw new UnsupportedOperationException(method.getName());
                     }
                 });
