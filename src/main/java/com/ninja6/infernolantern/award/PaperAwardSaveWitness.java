@@ -70,6 +70,8 @@ public final class PaperAwardSaveWitness {
     private record Checkpoint(UUID world, Nbt item, String sha256) {}
     private record Observation(UUID world, byte[] serializedItem, String sha256) {}
 
+    public record SlotCheckpoint(UUID world, String sha256) {}
+
     public PaperAwardSaveWitness(Server server, OverrideSessions sessions, Executor owner, Executor io,
                                  PaperAwardSaveFence fence) {
         this.server = Objects.requireNonNull(server);
@@ -168,6 +170,15 @@ public final class PaperAwardSaveWitness {
         return saved != null && matches(saved, expected);
     }
 
+    /** Sync and prove a counted storage slot. Zero expected bytes require an absent slot in a valid save. */
+    public static Optional<SlotCheckpoint> syncStorageSlot(Path file, UUID player, int slot, ResourceBytes expected) {
+        Checkpoint saved = observe(file, player, slot, true, false);
+        if (saved == null || (expected.size() == 0 ? saved.item() != null : !matches(saved, expected))) {
+            return Optional.empty();
+        }
+        return Optional.of(new SlotCheckpoint(saved.world(), saved.sha256()));
+    }
+
     /** Prove that the stopped placer no longer carries any copy of the placed lantern. */
     public static boolean matchesSavedAbsence(Path file, UUID player, UUID tower) {
         return matchesSavedAbsence(file, player, tower, -1);
@@ -194,7 +205,7 @@ public final class PaperAwardSaveWitness {
 
     private static boolean matches(Checkpoint saved, ResourceBytes expected) {
         try {
-            return saved.item().equals(readRoot(expected.copy()));
+            return saved.item() != null && saved.item().equals(readRoot(expected.copy()));
         } catch (IOException | DataFormatException unavailable) {
             return false;
         }
@@ -210,11 +221,15 @@ public final class PaperAwardSaveWitness {
     }
 
     private static Checkpoint observe(Path file, UUID player, int slot, boolean sync) {
+        return observe(file, player, slot, sync, true);
+    }
+
+    private static Checkpoint observe(Path file, UUID player, int slot, boolean sync, boolean lantern) {
         if (slot < 0 || slot >= 36) return null;
         byte[] saved = readPlayerSave(file, player, sync);
         if (saved == null) return null;
         try {
-            return checkpoint(saved, player, slot);
+            return checkpoint(saved, player, slot, lantern);
         } catch (IOException | DataFormatException unavailable) {
             return null;
         }
@@ -275,22 +290,24 @@ public final class PaperAwardSaveWitness {
         file.force(true);
     }
 
-    private static Checkpoint checkpoint(byte[] bytes, UUID player, int slot) throws IOException, DataFormatException {
+    private static Checkpoint checkpoint(byte[] bytes, UUID player, int slot, boolean lantern) throws IOException, DataFormatException {
         Map<String, Nbt> root = readRoot(bytes).compound();
         if (!validPlayer(root, player)) return null;
         var items = inventory(root);
-        if (items == null) return null;
+        if (items == null || !lantern && items.entries().stream().anyMatch(stack -> slotIndex(stack.compound()) >= 36)) {
+            return null;
+        }
+        UUID world = new UUID((Long) root.get("WorldUUIDMost").value(), (Long) root.get("WorldUUIDLeast").value());
         for (Nbt stack : items.entries()) {
             var selected = stack.compound();
             if (slotIndex(selected) != slot) continue;
             var item = new LinkedHashMap<>(selected);
             item.remove("Slot");
-            if (!validStack(item) || duplicateTower(root, items, selected)) return null;
+            if (!validStack(item, lantern) || lantern && duplicateTower(root, items, selected)) return null;
             item.put("DataVersion", new Nbt(INT, DATA_VERSION));
-            return new Checkpoint(new UUID((Long) root.get("WorldUUIDMost").value(), (Long) root.get("WorldUUIDLeast").value()),
-                    new Nbt(COMPOUND, item), sha256(bytes));
+            return new Checkpoint(world, new Nbt(COMPOUND, item), sha256(bytes));
         }
-        return null;
+        return lantern ? null : new Checkpoint(world, null, sha256(bytes));
     }
 
     private static boolean validPlayer(Map<String, Nbt> root, UUID player) {
@@ -361,11 +378,12 @@ public final class PaperAwardSaveWitness {
         return tag != null && tag.type() == COMPOUND ? tag.compound().get(key) : null;
     }
 
-    private static boolean validStack(Map<String, Nbt> item) {
+    private static boolean validStack(Map<String, Nbt> item, boolean lantern) {
         var id = item.get("id");
         var count = item.get("count");
         var components = item.get("components");
-        return id != null && id.type() == STRING && new Nbt(INT, 1).equals(count)
+        return id != null && id.type() == STRING && count != null && count.type() == INT
+                && (lantern ? (Integer) count.value() == 1 : (Integer) count.value() > 0)
                 && item.size() == (components == null ? 2 : 3)
                 && (components == null || components.type() == COMPOUND);
     }

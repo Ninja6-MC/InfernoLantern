@@ -652,6 +652,17 @@ public final class SqliteRepository {
     /** Admit one exact, current quote and its reserved escrow in one SQLite transaction. */
     public CompletableFuture<Operation> beginRepair(UUID id,TowerSnapshot expected,long catalogRevision,
             RepairPayment payment,long now,CommitPermit permit){
+        return beginRepair(id,expected,catalogRevision,payment,now,permit,null);
+    }
+
+    /** Admit a repair that cannot settle without a second independently matched save. */
+    public CompletableFuture<Operation> beginWitnessedRepair(UUID id,TowerSnapshot expected,long catalogRevision,
+            RepairPayment payment,long now,CommitPermit permit,RepairPayment.SaveEvidence before){
+        return beginRepair(id,expected,catalogRevision,payment,now,permit,Objects.requireNonNull(before));
+    }
+
+    private CompletableFuture<Operation> beginRepair(UUID id,TowerSnapshot expected,long catalogRevision,
+            RepairPayment payment,long now,CommitPermit permit,RepairPayment.SaveEvidence before){
         Objects.requireNonNull(payment);
         Objects.requireNonNull(permit);
         nonnegative(now);
@@ -673,8 +684,12 @@ public final class SqliteRepository {
             }
             State after=repaired(expected.state(),quote.resultingHp());
             Escrow escrow=payment.escrow(id,t.id(),t.deploymentRevision());
+            require(before==null||before.matches(id,0,payment,RepairPayment.SaveStage.BEFORE),
+                    "Repair source checkpoint does not match admission");
+            Document journal=before==null?RepairPayment.journal(escrow,catalogRevision)
+                    :RepairPayment.witnessedJournal(escrow,catalogRevision,before.sha256());
             Intent intent=new Intent(id,t.id(),expected.rowVersion(),t.generation(),t.deploymentRevision(),
-                    RepairPayment.KIND,after,RepairPayment.journal(escrow,catalogRevision));
+                    RepairPayment.KIND,after,journal);
             Operation admitted=insertIntent(intent,false,catalogRevision,false);
             insertEscrow(escrow);
             return admitted;
@@ -684,6 +699,18 @@ public final class SqliteRepository {
     /** Finalize exact observed debit and HP together, or mark a proved restoration without healing. */
     public CompletableFuture<Operation> settleRepair(UUID id,long operationVersion,long catalogRevision,
             boolean restored,LongSupplier clock,CommitPermit permit){
+        return settleRepair(id,operationVersion,catalogRevision,restored,clock,permit,null);
+    }
+
+    /** Atomically retain the matching player checkpoint with the witnessed escrow and HP receipt. */
+    public CompletableFuture<Operation> settleWitnessedRepair(UUID id,long operationVersion,long catalogRevision,
+            boolean restored,LongSupplier clock,CommitPermit permit,RepairPayment.SaveEvidence evidence){
+        return settleRepair(id,operationVersion,catalogRevision,restored,clock,Objects.requireNonNull(permit),
+                Objects.requireNonNull(evidence));
+    }
+
+    private CompletableFuture<Operation> settleRepair(UUID id,long operationVersion,long catalogRevision,
+            boolean restored,LongSupplier clock,CommitPermit permit,RepairPayment.SaveEvidence evidence){
         nonnegative(catalogRevision);
         if(!restored){
             Objects.requireNonNull(clock);
@@ -703,13 +730,20 @@ public final class SqliteRepository {
                     &&intent.expectedDeploymentRevision()==tower.deploymentRevision()
                     &&before.equals(ownedTower(tower.id(),next(intent.expectedRowVersion()),id).state()),
                     "Repair source changed after admission");
-            require(intent.effects().equals(new Document(1,"repair-v1:"+catalogRevision))
-                    ||intent.effects().equals(RepairPayment.journal(old,catalogRevision)),"Repair escrow does not match admission");
+            String sourceHash=RepairPayment.witnessedBefore(intent.effects(),old,catalogRevision);
+            require(evidence==null?intent.effects().equals(new Document(1,"repair-v1:"+catalogRevision))
+                    ||intent.effects().equals(RepairPayment.journal(old,catalogRevision)):sourceHash!=null,
+                    "Repair escrow does not match admission or requires player save evidence");
             RepairPayment payment;
             try {
                 payment=RepairPayment.decode(old);
             } catch (IllegalArgumentException invalid) {
                 throw new RepositoryException.Conflict("Invalid repair payment evidence");
+            }
+            if(evidence!=null){
+                var stage=restored?RepairPayment.SaveStage.RESTORED:RepairPayment.SaveStage.DEBIT;
+                require(evidence.matches(id,operationVersion,payment,stage)&&(restored||!evidence.sha256().equals(sourceHash)),
+                        "Repair checkpoint does not match the exact settlement");
             }
             double resultingHp=intent.after().tower().hp();
             require(resultingHp>tower.hp()&&resultingHp<=tower.maximumHp()
@@ -730,8 +764,9 @@ public final class SqliteRepository {
                     (restored?PaymentPhase.REFUNDED:PaymentPhase.COMMITTED).name(),
                     (restored?HpPhase.NOT_APPLIED:HpPhase.APPLIED).name(),next(old.rowVersion()),id,old.rowVersion())==1,
                     "Repair escrow CAS lost");
-            return finishOperation(id,operationVersion,restored?"Exact source restored":"Exact debit and HP settled together",
-                    restored,false,-1,false,null);
+            String receipt=evidence==null?(restored?"Exact source restored":"Exact debit and HP settled together")
+                    :"repair-save-v1:"+(restored?"restored:":"debit:")+evidence.sha256();
+            return finishOperation(id,operationVersion,receipt,restored,false,-1,false,null);
         },permit));
     }
 

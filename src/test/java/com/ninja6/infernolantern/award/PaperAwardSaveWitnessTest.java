@@ -9,10 +9,13 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.UUID;
 import java.util.zip.GZIPOutputStream;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -35,6 +38,29 @@ class PaperAwardSaveWitnessTest {
         assertFalse(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, expected("other", DATA_VERSION)));
         assertFalse(PaperAwardSaveWitness.matchesSavedSlot(file, PLAYER, SLOT, expected("marker", DATA_VERSION - 1)));
         assertTrue(PaperAwardSaveWitness.savedSlot(file, PLAYER, SLOT + 1).isEmpty());
+    }
+
+    @Test
+    void syncedStorageSlotDistinguishesTheExactCountEmptyAndInvalidSaves() throws Exception {
+        assumeTrue(directory.getFileSystem().supportedFileAttributeViews().contains("unix"));
+        byte[] data = player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 1);
+            slot(out, SLOT);
+            storageStack(out, 5);
+        });
+        Path file = save(data);
+        var saved = PaperAwardSaveWitness.syncStorageSlot(file, PLAYER, SLOT, storageBytes(5)).orElseThrow();
+        assertEquals(WORLD, saved.world());
+        assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)), saved.sha256());
+        var empty = new ResourceBytes(new byte[0]);
+        assertTrue(PaperAwardSaveWitness.syncStorageSlot(file, PLAYER, SLOT, storageBytes(4)).isEmpty());
+        assertTrue(PaperAwardSaveWitness.syncStorageSlot(file, PLAYER, SLOT, empty).isEmpty());
+        assertEquals(saved, PaperAwardSaveWitness.syncStorageSlot(file, PLAYER, SLOT + 1, empty).orElseThrow());
+        assertTrue(PaperAwardSaveWitness.savedSlot(file, PLAYER, SLOT).isEmpty()); // Lantern witness still requires one.
+        assertTrue(PaperAwardSaveWitness.syncStorageSlot(save(player(PLAYER, DATA_VERSION, SLOT, SLOT)),
+                PLAYER, SLOT + 1, empty).isEmpty());
+        assertTrue(PaperAwardSaveWitness.syncStorageSlot(save(player(UUID.randomUUID(), DATA_VERSION, SLOT)),
+                PLAYER, SLOT + 1, empty).isEmpty());
     }
 
     @Test
@@ -212,6 +238,26 @@ class PaperAwardSaveWitnessTest {
             out.writeInt(version);
             fields(out, component);
         }));
+    }
+
+    private static ResourceBytes storageBytes(int count) throws IOException {
+        return new ResourceBytes(compound(out -> {
+            name(out, 3, "DataVersion");
+            out.writeInt(DATA_VERSION);
+            storageFields(out, count);
+        }));
+    }
+
+    private static void storageStack(DataOutputStream out, int count) throws IOException {
+        storageFields(out, count);
+        out.writeByte(0);
+    }
+
+    private static void storageFields(DataOutputStream out, int count) throws IOException {
+        name(out, 8, "id");
+        out.writeUTF("minecraft:iron_ingot");
+        name(out, 3, "count");
+        out.writeInt(count);
     }
 
     private static void fields(DataOutputStream out, String component) throws IOException {

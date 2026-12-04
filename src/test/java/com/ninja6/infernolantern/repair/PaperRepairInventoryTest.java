@@ -6,6 +6,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Server;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
@@ -23,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PaperRepairInventoryTest {
     private final UUID actor = UUID.randomUUID();
+    private final UUID worldId = UUID.randomUUID();
     private UUID session = UUID.randomUUID();
     private final Lease lease = new Lease();
     private Stack current = new Stack(8, 10);
@@ -45,10 +47,15 @@ class PaperRepairInventoryTest {
             case "setItem" -> { assertEquals(1, args[0]); current = (Stack)args[1]; writes++; yield null; }
             default -> throw new AssertionError(name);
         });
+        var world = proxy(World.class, (name,args) -> {
+            assertEquals("getUID", name);
+            return worldId;
+        });
         player = proxy(Player.class, (name,args) -> switch (name) {
             case "getUniqueId" -> actor;
             case "isOnline" -> true;
             case "getInventory" -> inventory;
+            case "getWorld" -> world;
             default -> throw new AssertionError(name);
         });
     }
@@ -99,7 +106,8 @@ class PaperRepairInventoryTest {
     }
 
     private PaperRepairInventory capture() {
-        return new PaperRepairInventory(player, session, 1, 8, lease, () -> session, new PaperItemIdentity());
+        return new PaperRepairInventory(player, session, 1, 8, lease, () -> session, new PaperItemIdentity(),
+                Runnable::run, Runnable::run);
     }
 
     private final class Lease implements PaperRepairInventory.SlotLease {

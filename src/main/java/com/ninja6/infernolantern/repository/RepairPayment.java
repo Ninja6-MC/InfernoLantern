@@ -21,6 +21,24 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
     static final int RESOURCE_FORMAT = 1;
     private static final int HEADER_BYTES = 2 * Long.BYTES + 5 * Integer.BYTES + Short.BYTES;
 
+    public enum SaveStage { BEFORE, DEBIT, RESTORED }
+
+    /** Provenance from an independent, exact player-file read under the original slot lease. */
+    public record SaveEvidence(UUID operation, long operationVersion, RepairPayment payment, SaveStage stage,
+                               String sha256) {
+        public SaveEvidence {
+            Objects.requireNonNull(operation);
+            Objects.requireNonNull(payment);
+            Objects.requireNonNull(stage);
+            nonnegative(operationVersion);
+            if (!checkpointDigest(sha256)) throw new IllegalArgumentException("Invalid repair checkpoint digest");
+        }
+
+        boolean matches(UUID id, long rowVersion, RepairPayment expected, SaveStage expectedStage) {
+            return operation.equals(id) && operationVersion == rowVersion && payment.equals(expected) && stage == expectedStage;
+        }
+    }
+
     public RepairPayment {
         Objects.requireNonNull(contributor);
         Objects.requireNonNull(session);
@@ -42,15 +60,34 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
 
     static Document journal(Escrow escrow, long catalogRevision) {
         nonnegative(catalogRevision);
+        return new Document(2, "repair-v2:" + catalogRevision + ":" + binding(escrow, ""));
+    }
+
+    private static String binding(Escrow escrow, String sourceCheckpoint) {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             digest.update(escrow.operation().toString().getBytes(StandardCharsets.US_ASCII));
             digest.update(escrow.contributor().toString().getBytes(StandardCharsets.US_ASCII));
-            byte[] hash = digest.digest(escrow.resources().copy());
-            return new Document(2, "repair-v2:" + catalogRevision + ":" + HexFormat.of().formatHex(hash));
+            digest.update(sourceCheckpoint.getBytes(StandardCharsets.US_ASCII));
+            return HexFormat.of().formatHex(digest.digest(escrow.resources().copy()));
         } catch (NoSuchAlgorithmException unavailable) {
             throw new IllegalStateException("SHA-256 unavailable", unavailable);
         }
+    }
+
+    static Document witnessedJournal(Escrow escrow, long catalogRevision, String beforeSha256) {
+        nonnegative(catalogRevision);
+        return new Document(3, "repair-v3:" + catalogRevision + ":" + binding(escrow, beforeSha256) + ":" + beforeSha256);
+    }
+
+    static String witnessedBefore(Document journal, Escrow escrow, long catalogRevision) {
+        if (journal.version() != 3 || journal.content().length() < 64) return null;
+        String digest = journal.content().substring(journal.content().length() - 64);
+        return checkpointDigest(digest) && journal.equals(witnessedJournal(escrow, catalogRevision, digest)) ? digest : null;
+    }
+
+    private static boolean checkpointDigest(String sha256) {
+        return sha256 != null && sha256.matches("[0-9a-f]{64}");
     }
 
     static RepairPayment decode(Escrow escrow) {

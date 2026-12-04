@@ -25,6 +25,9 @@ class ResourceRepairTest {
     @TempDir Path temporary;
 
     private static final String RESOURCE = "minecraft:iron_ingot";
+    private static final String SOURCE_SAVE = "1".repeat(64);
+    private static final String DEBIT_SAVE = "2".repeat(64);
+    private static final String RESTORED_SAVE = "3".repeat(64);
     private final Owner owner = new Owner();
     private final AtomicLong time = new AtomicLong(1_000);
     private SqliteRepository repository;
@@ -214,6 +217,103 @@ class ResourceRepairTest {
         assertInstanceOf(RepositoryException.Conflict.class, generic.getCause());
         assertEquals(before.state(), read(before).state());
         assertEquals(id, read(before).activeOperation());
+    }
+
+    @Test void witnessedRepairRequiresBothExactSlotSavesAndRecordsTheCheckpointWithHp() throws Exception {
+        var tower = placed(repository, Form.COMPACT);
+        var inventory = new Inventory(3);
+        inventory.requireSave = true;
+        var unavailable = quote(tower, inventory);
+        assertEquals(REJECTED, owner.drain(unavailable.confirm()));
+        assertEquals(0, inventory.debits);
+        assertTrue(get(repository.operation(unavailable.operation())).isEmpty());
+
+        var paid = new Inventory(3);
+        paid.requireSave = true;
+        paid.saves.put(RepairPayment.SaveStage.BEFORE, SOURCE_SAVE);
+        paid.saves.put(RepairPayment.SaveStage.DEBIT, DEBIT_SAVE);
+        var ready = quote(tower, paid);
+        assertEquals(COMMITTED, owner.drain(ready.confirm()));
+        assertEquals(0, paid.quantity);
+        assertEquals(100, read(tower).state().tower().hp());
+        var complete = get(repository.operation(ready.operation())).orElseThrow();
+        assertEquals(3, complete.intent().effects().version());
+        assertTrue(complete.intent().effects().content().endsWith(":" + SOURCE_SAVE));
+        assertEquals("repair-save-v1:debit:" + DEBIT_SAVE, complete.evidence());
+    }
+
+    @Test void missingDebitOrRestoredSaveHoldsEscrowWithoutHealingOrReportingRefund() throws Exception {
+        var tower = placed(repository, Form.COMPACT);
+        var inventory = new Inventory(4);
+        inventory.requireSave = true;
+        inventory.saves.put(RepairPayment.SaveStage.BEFORE, SOURCE_SAVE);
+        var preview = quote(tower, inventory);
+        assertEquals(QUARANTINED, owner.drain(preview.confirm()));
+        assertEquals(1, inventory.quantity);
+        assertEquals(75, read(tower).state().tower().hp());
+        assertEquals(Phase.RECONCILING, get(repository.operation(preview.operation())).orElseThrow().phase());
+        assertEquals(PaymentPhase.RESERVED, get(repository.escrow(preview.operation())).orElseThrow().payment());
+
+        assertWitnessedRestoration(false, QUARANTINED, PaymentPhase.RESERVED, Phase.RECONCILING);
+    }
+
+    @Test void policyRevocationAllowsOnlyIndependentlyProvedRestoration() throws Exception {
+        assertWitnessedRestoration(true, RESTORED, PaymentPhase.REFUNDED, Phase.ROLLED_BACK);
+    }
+
+    private void assertWitnessedRestoration(boolean saved, RepairService.Outcome expected, PaymentPhase payment, Phase phase)
+            throws Exception {
+        var tower = placed(repository, Form.COMPACT, 5);
+        var inventory = new Inventory(4);
+        inventory.requireSave = true;
+        inventory.saves.put(RepairPayment.SaveStage.BEFORE, SOURCE_SAVE);
+        inventory.saves.put(RepairPayment.SaveStage.DEBIT, DEBIT_SAVE);
+        if (saved) inventory.saves.put(RepairPayment.SaveStage.RESTORED, RESTORED_SAVE);
+        inventory.afterDebitWitness = inventory.access::revoke;
+        var preview = quote(tower, inventory);
+        assertEquals(expected, owner.drain(preview.confirm()));
+        assertEquals(4, inventory.quantity);
+        assertEquals(75, read(tower).state().tower().hp());
+        assertEquals(payment, get(repository.escrow(preview.operation())).orElseThrow().payment());
+        var operation = get(repository.operation(preview.operation())).orElseThrow();
+        assertEquals(phase, operation.phase());
+        if (saved) assertEquals("repair-save-v1:restored:" + RESTORED_SAVE, operation.evidence());
+    }
+
+    @Test void witnessedAdmissionRejectsUnboundStaleOrReusedSettlementEvidence() throws Exception {
+        var tower = placed(repository, Form.COMPACT);
+        var inventory = new Inventory(4);
+        var payment = new RepairPayment(inventory.actor, inventory.session, 0, RESOURCE, 1,
+                inventory.bytes(4), inventory.bytes(3), inventory.bytes(1));
+        var id = UUID.randomUUID();
+        var source = new RepairPayment.SaveEvidence(id, 0, payment, RepairPayment.SaveStage.BEFORE, SOURCE_SAVE);
+        var admitted = get(repository.beginWitnessedRepair(id, tower, settings.revision(), payment, time.get(),
+                new CommitPermit(), source));
+        var observed = get(repository.advanceOperation(id, admitted.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED,
+                "Fixture observed exact debit"));
+        assertSettlementRejected(observed, tower);
+        var version = observed.rowVersion();
+        var mismatched = new RepairPayment(inventory.actor, inventory.session, 1, RESOURCE, 1,
+                inventory.bytes(4), inventory.bytes(3), inventory.bytes(1));
+        for (var invalid : List.of(
+                new RepairPayment.SaveEvidence(id, version, payment, RepairPayment.SaveStage.RESTORED, DEBIT_SAVE),
+                new RepairPayment.SaveEvidence(id, version, payment, RepairPayment.SaveStage.DEBIT, SOURCE_SAVE),
+                new RepairPayment.SaveEvidence(id, version - 1, payment, RepairPayment.SaveStage.DEBIT, DEBIT_SAVE),
+                new RepairPayment.SaveEvidence(id, version, mismatched, RepairPayment.SaveStage.DEBIT, DEBIT_SAVE),
+                new RepairPayment.SaveEvidence(UUID.randomUUID(), version, payment, RepairPayment.SaveStage.DEBIT, DEBIT_SAVE))) {
+            var rejected = assertThrows(ExecutionException.class, () -> get(repository.settleWitnessedRepair(id,
+                    version, settings.revision(), false, time::get, new CommitPermit(), invalid)));
+            assertInstanceOf(RepositoryException.Conflict.class, rejected.getCause());
+        }
+        var debit = new RepairPayment.SaveEvidence(id, version, payment, RepairPayment.SaveStage.DEBIT, DEBIT_SAVE);
+        var revoked = new CommitPermit();
+        revoked.revoke();
+        assertInstanceOf(RepositoryException.CommitRevoked.class,
+                assertThrows(ExecutionException.class, () -> get(repository.settleWitnessedRepair(id, version,
+                        settings.revision(), false, time::get, revoked, debit))).getCause());
+        assertSettlementRejected(observed, tower);
+        assertEquals(Phase.COMPLETE, get(repository.settleWitnessedRepair(id, version, settings.revision(),
+                false, time::get, new CommitPermit(), debit)).phase());
     }
 
     @Test void alteredRepairHpIsRejectedEvenWithOriginalBoundPayment() throws Exception {
@@ -523,6 +623,9 @@ class ResourceRepairTest {
         int receipts;
         boolean released;
         boolean restoreAllowed = true;
+        boolean requireSave;
+        final Map<RepairPayment.SaveStage, String> saves = new EnumMap<>(RepairPayment.SaveStage.class);
+        Runnable afterDebitWitness = () -> {};
 
         Inventory(int quantity) { this(quantity, UUID.randomUUID(), UUID.randomUUID()); }
 
@@ -577,6 +680,19 @@ class ResourceRepairTest {
             if (!debitMatches(payment)) return false;
             quantity = before;
             return true;
+        }
+
+        @Override public boolean requiresPlayerSave() { return requireSave; }
+
+        @Override public CompletableFuture<Optional<String>> save(RepairPayment payment, RepairPayment.SaveStage stage) {
+            owner.assertOwner();
+            if (stage == RepairPayment.SaveStage.DEBIT) {
+                assertTrue(debitMatches(payment));
+                afterDebitWitness.run();
+            } else {
+                assertTrue(sourceMatches(payment));
+            }
+            return CompletableFuture.completedFuture(Optional.ofNullable(saves.get(stage)));
         }
 
         @Override public void release() { released = true; lease.revoke(); }
