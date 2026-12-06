@@ -18,6 +18,7 @@ import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
 import org.bukkit.Chunk;
 import org.bukkit.NamespacedKey;
+import org.bukkit.World;
 import org.bukkit.entity.Item;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -27,10 +28,12 @@ import org.bukkit.event.entity.ItemDespawnEvent;
 import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -54,6 +57,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private volatile boolean closed;
     private volatile ObservedPickup observedPickup;
     private final Set<UUID> expiredDuringStartup = new HashSet<>();
+    private ChunkInspection inspection;
     private Active active;
 
     public PaperPortableStartup(JavaPlugin plugin, PaperHeldReservationGuard guard, GroundPolicy groundPolicy) {
@@ -198,43 +202,90 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             byChunk.computeIfAbsent(custodyAnchor, key -> new ArrayList<>());
         }
         Anchor current = custodyAnchor;
+        if (inspection != null || active != null) throw new IllegalStateException("Custody inspection already started");
+        var inspecting = new ChunkInspection(plugin);
+        inspection = inspecting;
         var chunks = new LinkedHashMap<Anchor, CompletableFuture<Chunk>>();
-        for (var anchor : byChunk.keySet()) {
-            var world = server.getWorld(anchor.world());
-            if (world == null) return CompletableFuture.completedFuture(null);
-            chunks.put(anchor, world.getChunkAtAsync(anchor.chunkX(), anchor.chunkZ(), false));
-        }
-        return CompletableFuture.allOf(chunks.values().toArray(CompletableFuture<?>[]::new)).thenApply(ignored -> {
-            if (closed || !server.isPrimaryThread() || !playersOffline()) return null;
-            if (drop != null && expiredDuringStartup.contains(drop.entity())) return null;
-            var verified = new ArrayList<CheckedChunk>();
-            CheckedChunk currentChunk = null;
-            for (var entry : byChunk.entrySet()) {
-                boolean currentEntry = entry.getKey().equals(current);
-                var checked = new CheckedChunk(chunks.get(entry.getKey()).join(), List.copyOf(entry.getValue()),
-                        currentEntry ? placed : null, currentEntry ? drop : null);
-                if (!checked.matches(stack, groundPolicy)) return null;
-                if (currentEntry) currentChunk = checked;
-                if (currentEntry || pickup != null) verified.add(checked);
+        try {
+            for (var anchor : byChunk.keySet()) {
+                var world = server.getWorld(anchor.world());
+                if (world == null) {
+                    finishInspection(inspecting);
+                    return CompletableFuture.completedFuture(null);
+                }
+                chunks.put(anchor, inspecting.load(world, anchor));
             }
-            if (currentChunk != null && !pinChunks(currentChunk, verified, stack, pickup != null)) return null;
-            return expected;
-        });
+            return inspecting.verify(chunks.values(), () -> {
+                if (closed || !server.isPrimaryThread() || !playersOffline()) return null;
+                if (drop != null && expiredDuringStartup.contains(drop.entity())) return null;
+                var verified = new ArrayList<CheckedChunk>();
+                CheckedChunk currentChunk = null;
+                for (var entry : byChunk.entrySet()) {
+                    boolean currentEntry = entry.getKey().equals(current);
+                    var checked = new CheckedChunk(chunks.get(entry.getKey()).join(), List.copyOf(entry.getValue()),
+                            currentEntry ? placed : null, currentEntry ? drop : null);
+                    if (!checked.matches(stack, groundPolicy)) return null;
+                    if (currentEntry) currentChunk = checked;
+                    if (currentEntry || pickup != null) verified.add(checked);
+                }
+                if (currentChunk != null) {
+                    active = new Active(currentChunk, List.copyOf(verified), stack, pickup != null);
+                    inspecting.transfer(pickup != null ? chunks.keySet() : Set.of(current));
+                }
+                return expected;
+            }, () -> finishInspection(inspecting));
+        } catch (RuntimeException unavailable) {
+            finishInspection(inspecting);
+            throw unavailable;
+        }
     }
 
-    private boolean pinChunks(CheckedChunk current, List<CheckedChunk> checked, ResourceBytes stack,
-                              boolean interruptedPickup) {
-        if (active != null) throw new IllegalStateException("Custody chunks already pinned");
-        var pinned = new ArrayList<CheckedChunk>();
-        try {
-            for (var next : checked) {
-                if (!next.chunk().addPluginChunkTicket(plugin)) return false;
-                pinned.add(next);
-            }
-            active = new Active(current, List.copyOf(pinned), stack, interruptedPickup);
-            return true;
-        } finally {
-            if (active == null) releaseChunks(pinned);
+    private void finishInspection(ChunkInspection inspecting) {
+        inspecting.close();
+        if (inspection == inspecting) inspection = null;
+    }
+
+    /** Owner-thread tickets for loads that must stay resident until the aggregate footprint check. */
+    static final class ChunkInspection implements AutoCloseable {
+        private final Plugin plugin;
+        private final LinkedHashMap<Anchor, Chunk> tickets = new LinkedHashMap<>();
+        private boolean closed;
+
+        ChunkInspection(Plugin plugin) {
+            this.plugin = plugin;
+        }
+
+        CompletableFuture<Chunk> load(World world, Anchor anchor) {
+            return world.getChunkAtAsync(anchor.chunkX(), anchor.chunkZ(), false).thenApply(chunk -> {
+                if (!plugin.getServer().isPrimaryThread()) throw new IllegalStateException("Paper owner required");
+                if (closed || chunk == null || !chunk.isLoaded() || chunk.getX() != anchor.chunkX()
+                        || chunk.getZ() != anchor.chunkZ() || !chunk.getWorld().getUID().equals(anchor.world())
+                        || !chunk.addPluginChunkTicket(plugin)) return null;
+                tickets.put(anchor, chunk);
+                return chunk;
+            });
+        }
+
+        <T> CompletableFuture<T> verify(Collection<CompletableFuture<Chunk>> chunks, Supplier<T> check,
+                                         Runnable finished) {
+            var server = plugin.getServer();
+            return CompletableFuture.allOf(chunks.toArray(CompletableFuture<?>[]::new))
+                    .thenApply(ignored -> closed ? null : check.get())
+                    .whenCompleteAsync((result, failure) -> finished.run(), task -> {
+                        if (server.isPrimaryThread()) task.run();
+                        else server.getScheduler().runTask(plugin, task);
+                    });
+        }
+
+        void transfer(Set<Anchor> anchors) {
+            tickets.keySet().removeAll(anchors);
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            for (var chunk : tickets.values()) chunk.removePluginChunkTicket(plugin);
+            tickets.clear();
         }
     }
 
@@ -414,6 +465,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         fencedPlayers = Set.of();
         observedPickup = null;
         expiredDuringStartup.clear();
+        if (inspection != null) finishInspection(inspection);
         if (active != null) {
             releaseChunks(active.pinned());
             active = null;

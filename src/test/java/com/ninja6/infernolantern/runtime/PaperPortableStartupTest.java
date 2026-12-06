@@ -1,20 +1,29 @@
 package com.ninja6.infernolantern.runtime;
 
+import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import org.bukkit.Chunk;
+import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Entity;
 import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.plugin.Plugin;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Function;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaperPortableStartupTest {
@@ -47,6 +56,138 @@ class PaperPortableStartupTest {
         assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:air")));
         for (var leftover : List.of(firstVisual, secondVisual, firstDrop, secondDrop)) {
             assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:cave_air", entity(leftover))));
+        }
+    }
+
+    @Test
+    void earlierChunkStaysLoadedUntilValidationAndOnlyTransferredTicketSurvives() {
+        var inspection = new PaperPortableStartup.ChunkInspection(plugin());
+        UUID world = UUID.randomUUID();
+        var earlier = new LoadedChunk(world, 0);
+        var later = new LoadedChunk(world, 1);
+        var first = inspection.load(earlier.world, earlier.anchor);
+        var second = inspection.load(later.world, later.anchor);
+        var verification = inspection.verify(List.of(first, second), () -> {
+            assertTrue(first.join().isLoaded());
+            assertTrue(second.join().isLoaded());
+            inspection.transfer(Set.of(later.anchor));
+            return true;
+        }, inspection::close);
+
+        earlier.loading.complete(earlier.chunk);
+        earlier.tryUnload();
+        assertFalse(verification.isDone());
+        assertTrue(earlier.ticket);
+        later.loading.complete(later.chunk);
+
+        assertTrue(verification.join());
+        assertFalse(earlier.ticket);
+        assertEquals(1, earlier.removals);
+        assertTrue(later.ticket);
+        assertEquals(0, later.removals);
+    }
+
+    @Test
+    void unavailableAndExceptionalLoadsReleaseTheEarlierTicket() {
+        for (boolean exceptional : List.of(false, true)) {
+            var inspection = new PaperPortableStartup.ChunkInspection(plugin());
+            UUID world = UUID.randomUUID();
+            var earlier = new LoadedChunk(world, 0);
+            var later = new LoadedChunk(world, 1);
+            var first = inspection.load(earlier.world, earlier.anchor);
+            var second = inspection.load(later.world, later.anchor);
+            var verification = inspection.verify(List.of(first, second), second::join, inspection::close);
+            earlier.loading.complete(earlier.chunk);
+            assertTrue(earlier.ticket);
+
+            if (exceptional) {
+                later.loading.completeExceptionally(new IllegalStateException("Chunk load failed"));
+                assertThrows(CompletionException.class, verification::join);
+            } else {
+                later.loading.complete(null);
+                assertNull(verification.join());
+            }
+            assertFalse(earlier.ticket);
+            assertEquals(1, earlier.removals);
+        }
+    }
+
+    @Test
+    void closeReleasesOwnedTicketAndPreventsLateAcquisition() {
+        var inspection = new PaperPortableStartup.ChunkInspection(plugin());
+        UUID world = UUID.randomUUID();
+        var earlier = new LoadedChunk(world, 0);
+        var later = new LoadedChunk(world, 1);
+        var first = inspection.load(earlier.world, earlier.anchor);
+        var second = inspection.load(later.world, later.anchor);
+        var verification = inspection.verify(List.of(first, second), () -> {
+            throw new AssertionError("Closed inspection ran validation");
+        }, inspection::close);
+        earlier.loading.complete(earlier.chunk);
+        inspection.close();
+        later.loading.complete(later.chunk);
+
+        assertNull(verification.join());
+        assertEquals(1, earlier.removals);
+        assertEquals(0, later.additions);
+    }
+
+    private static Plugin plugin() {
+        var server = proxy(Server.class, method -> switch (method) {
+            case "isPrimaryThread" -> true;
+            default -> throw new AssertionError(method);
+        });
+        return proxy(Plugin.class, method -> switch (method) {
+            case "getServer" -> server;
+            default -> throw new AssertionError(method);
+        });
+    }
+
+    private static final class LoadedChunk {
+        private final Anchor anchor;
+        private final CompletableFuture<Chunk> loading = new CompletableFuture<>();
+        private final World world;
+        private final Chunk chunk;
+        private boolean loaded = true;
+        private boolean ticket;
+        private int additions;
+        private int removals;
+
+        LoadedChunk(UUID id, int x) {
+            anchor = new Anchor(id, x, 0);
+            world = World.class.cast(Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[]{World.class},
+                    (instance, method, args) -> switch (method.getName()) {
+                        case "getUID" -> id;
+                        case "getChunkAtAsync" -> {
+                            assertEquals(List.of(x, 0, false), List.of(args));
+                            yield loading;
+                        }
+                        default -> throw new AssertionError(method.getName());
+                    }));
+            chunk = proxy(Chunk.class, method -> switch (method) {
+                case "getX" -> x;
+                case "getZ" -> 0;
+                case "getWorld" -> world;
+                case "isLoaded" -> loaded;
+                case "addPluginChunkTicket" -> {
+                    assertTrue(loaded);
+                    assertFalse(ticket);
+                    additions++;
+                    ticket = true;
+                    yield true;
+                }
+                case "removePluginChunkTicket" -> {
+                    assertTrue(ticket);
+                    removals++;
+                    ticket = false;
+                    yield true;
+                }
+                default -> throw new AssertionError(method);
+            });
+        }
+
+        void tryUnload() {
+            if (!ticket) loaded = false;
         }
     }
 
