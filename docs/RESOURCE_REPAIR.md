@@ -2,9 +2,10 @@
 
 Task #17 adds a revision-bound quote, owner-checked payment, durable escrow and
 repair cooling. The Paper storage-slot adapter and native eligibility checks
-are available to the production router. The repository entry point does not
-register a repair menu, deposit or confirmation listeners, or a repair startup
-handler. Java and Bedrock gestures and faulted native saves remain acceptance work.
+are available to the production router. Native compact startup recognizes
+terminal witnessed repair receipts. The repository does not register a repair
+menu, deposit or confirmation listener. Java and Bedrock gestures and faulted
+native saves remain acceptance work.
 
 ## Configuration and Quote
 
@@ -105,6 +106,23 @@ damage through the health service uses the configured cooling duration.
 Compaction, transfer and restart preserve the saved deadline.
 
 ## Recovery Scope and Acceptance
+
+Native compact custody admits repair only through witnessed admission on a
+settled compact tower. A terminal native receipt binds the matched player save
+hash, exact version-3 escrow journal, both tower snapshots, operation lineage
+and terminal outcome. Startup replays the award, placements, breaks and
+pickups in order. It requires a matching terminal escrow for every repair and
+preserves all fields except HP in a committed repair. A witnessed restoration
+leaves the original state. Generic repair receipts, mismatches, missing or
+extra escrow rows and unresolved repairs retain the startup hold. A dedicated
+budget of 16 native repair receipts includes restorations and leaves the
+original room for physical custody transitions intact.
+
+The receipt describes a payment already verified at settlement. A later
+catalog publication or lawful inventory movement does not require reading the
+old quote from the current catalog or the old payment from the current slot.
+The native witness still independently checks the current lantern custody
+and its recorded footprints before admitting the store.
 
 SQLite settlement and a Paper player save are independent. The built-in
 reconciliation port does not settle repair recipes automatically. For a
