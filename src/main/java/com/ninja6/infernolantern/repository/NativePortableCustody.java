@@ -491,11 +491,12 @@ public final class NativePortableCustody {
                     require(interrupted == null);
                     int index = operations.size();
                     int step = (index - 1) % COMPACT_CYCLE.size();
+                    long receiptVersion = integer(rows, "row_version");
                     if (RepairPayment.KIND.equals(rows.getObject("kind"))) {
                         require(step == 1 && ++repairs <= repairEscrows
                                 && tower.state().tower().id().equals(uuid(rows, "tower_id")));
                         var repair = readOperation(connection, rows, 3, expectedVersion);
-                        require(state.equals(repair.before()));
+                        require(repair.rowVersion() == receiptVersion && state.equals(repair.before()));
                         if (verifySettledRepair(connection, repair)) state = repair.intent().after();
                         expectedVersion = Math.addExact(expectedVersion, 2);
                         continue;
@@ -508,7 +509,6 @@ public final class NativePortableCustody {
                     require((noWrite || pickupRollback || index + rollbacks.size() < MAX_PHYSICAL_HISTORY)
                             && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
-                    long receiptVersion = integer(rows, "row_version");
                     boolean armedPickupReceipt = ITEM_PICKUP.equals(kind) && receiptVersion == 3 && !pickupRollback;
                     if (pickupRollback || pickupIntent) {
                         require(receiptVersion == (pickupIntent ? 0 : 2));

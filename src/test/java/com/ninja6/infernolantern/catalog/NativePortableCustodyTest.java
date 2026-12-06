@@ -291,6 +291,7 @@ class NativePortableCustodyTest {
     @ValueSource(strings = {
             "UPDATE operations SET evidence='repair-save-v1:debit:'||substr(evidence,29,64) WHERE kind='repair-payment'",
             "UPDATE operations SET evidence=substr(evidence,1,length(evidence)-1)||CASE substr(evidence,-1) WHEN '0' THEN '1' ELSE '0' END WHERE kind='repair-payment'",
+            "UPDATE operations SET row_version=2.5 WHERE kind='repair-payment'",
             "UPDATE repair_escrows SET contributor='00000000-0000-0000-0000-000000000003'",
             "UPDATE repair_escrows SET payment='REFUNDED',hp_phase='NOT_APPLIED'",
             "DELETE FROM repair_escrows",
