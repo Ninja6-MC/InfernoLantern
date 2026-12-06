@@ -611,6 +611,10 @@ public final class SqliteRepository {
         return submit(()->transaction(()->insertIntent(intent,allowReceipt,catalogRevision,managedOnly)));
     }
     private Operation insertIntent(Intent intent,boolean allowReceipt,long catalogRevision,boolean managedOnly)throws Exception{
+        return insertIntent(intent,allowReceipt,catalogRevision,managedOnly,null);
+    }
+    private Operation insertIntent(Intent intent,boolean allowReceipt,long catalogRevision,boolean managedOnly,
+            Escrow repairEscrow)throws Exception{
         // For generic intents the guard applies to every variant; structure callers retain legacy policy revisions.
         if(!managedOnly&&catalogRevision>=0)require(loadCatalog().revision()==catalogRevision,"Catalog changed before intent");
         Operation existing=loadOperation(intent.id());
@@ -618,7 +622,9 @@ public final class SqliteRepository {
         require(CampaignDelivery.KIND.equals(intent.kind())||!campaignOwnsTower(intent.towerId()),"Campaign delivery still owns the identity");
         TowerSnapshot tower=ownedTower(intent.towerId(),intent.expectedRowVersion(),null);Tower before=tower.state().tower(),after=intent.after().tower();
         if(portableWitness!=null&&!CampaignDelivery.KIND.equals(intent.kind())){
-            require(NativePortableCustody.admits(connection,intent,tower.state()),"Operation is outside the native portable custody flow");
+            boolean admitted=repairEscrow==null?NativePortableCustody.admits(connection,intent,tower.state())
+                    :NativePortableCustody.admitsRepair(connection,intent,tower.state(),repairEscrow);
+            require(admitted,"Operation is outside the native portable custody flow");
         }
         boolean managed=catalogManaged(before.variantId());
         if(STRUCTURE_BLAST.equals(intent.kind())||STRUCTURE_EXIT_BLAST.equals(intent.kind())){
@@ -682,7 +688,7 @@ public final class SqliteRepository {
                     var rows=p.executeQuery()){
                 require(!rows.next(),"Contributor already has an unsettled repair");
             }
-            State after=repaired(expected.state(),quote.resultingHp());
+            State after=RepairPayment.healed(expected.state(),quote.resultingHp());
             Escrow escrow=payment.escrow(id,t.id(),t.deploymentRevision());
             require(before==null||before.matches(id,0,payment,RepairPayment.SaveStage.BEFORE),
                     "Repair source checkpoint does not match admission");
@@ -690,7 +696,7 @@ public final class SqliteRepository {
                     :RepairPayment.witnessedJournal(escrow,catalogRevision,before.sha256());
             Intent intent=new Intent(id,t.id(),expected.rowVersion(),t.generation(),t.deploymentRevision(),
                     RepairPayment.KIND,after,journal);
-            Operation admitted=insertIntent(intent,false,catalogRevision,false);
+            Operation admitted=insertIntent(intent,false,catalogRevision,false,escrow);
             insertEscrow(escrow);
             return admitted;
         },permit));
@@ -746,9 +752,9 @@ public final class SqliteRepository {
                         "Repair checkpoint does not match the exact settlement");
             }
             double resultingHp=intent.after().tower().hp();
-            require(resultingHp>tower.hp()&&resultingHp<=tower.maximumHp()
-                    &&repaired(before,resultingHp).equals(intent.after()),
-                    "Repair may only increase health");
+            require(RepairPayment.changesOnlyHp(before,intent.after()),"Repair may only increase health");
+            if(portableWitness!=null)require(evidence!=null&&RepairPayment.nativeTerminalVersion(restored,next(operationVersion)),
+                    "Native repair settlement requires the exact witnessed phase");
             if(!restored){
                 if(loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
                 long now=clock.getAsLong();
@@ -765,16 +771,10 @@ public final class SqliteRepository {
                     (restored?HpPhase.NOT_APPLIED:HpPhase.APPLIED).name(),next(old.rowVersion()),id,old.rowVersion())==1,
                     "Repair escrow CAS lost");
             String receipt=evidence==null?(restored?"Exact source restored":"Exact debit and HP settled together")
+                    :portableWitness!=null?RepairPayment.nativeReceipt(operation,restored,next(operationVersion),evidence.sha256())
                     :"repair-save-v1:"+(restored?"restored:":"debit:")+evidence.sha256();
             return finishOperation(id,operationVersion,receipt,restored,false,-1,false,null);
         },permit));
-    }
-
-    private static State repaired(State before,double hp){
-        Tower t=before.tower();
-        Tower healed=new Tower(t.id(),t.variantId(),hp,t.maximumHp(),t.form(),t.generation(),
-                t.deploymentRevision(),t.controller(),t.position(),t.light(),t.defence(),t.expandAfter(),t.repairAfter());
-        return new State(healed,before.ground(),before.components());
     }
 
     /** Call for an owner-authorized valid damaging attack, with the exact ready row. */
@@ -1281,6 +1281,7 @@ public final class SqliteRepository {
 
     /** Exact resource bytes must be captured on the owning scheduler before this call. */
     public CompletableFuture<Escrow> saveEscrow(Escrow escrow,long expected,long operationVersion){Objects.requireNonNull(escrow);return submit(()->transaction(()->{
+        require(portableWitness==null,"Native escrow requires atomic witnessed repair admission");
         Operation op=requireOperation(escrow.operation(),operationVersion);
         require(!RepairPayment.KIND.equals(op.intent().kind()),"Use atomic repair settlement");
         require(op.intent().towerId().equals(escrow.towerId())&&op.intent().expectedDeploymentRevision()==escrow.deploymentRevision(),"Escrow operation mismatch");

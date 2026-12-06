@@ -86,6 +86,58 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
         return checkpointDigest(digest) && journal.equals(witnessedJournal(escrow, catalogRevision, digest)) ? digest : null;
     }
 
+    static String witnessedBefore(Document journal, Escrow escrow) {
+        if (journal.version() != 3 || !journal.content().startsWith("repair-v3:")) return null;
+        int end = journal.content().indexOf(':', "repair-v3:".length());
+        if (end < 0) return null;
+        long revision = Long.parseLong(journal.content(), "repair-v3:".length(), end, 10);
+        return revision > 0 ? witnessedBefore(journal, escrow, revision) : null;
+    }
+
+    static boolean changesOnlyHp(State before, State after) {
+        double hp = after.tower().hp();
+        return hp > before.tower().hp() && hp <= before.tower().maximumHp() && healed(before, hp).equals(after);
+    }
+
+    static State healed(State before, double hp) {
+        Tower t = before.tower();
+        Tower healed = new Tower(t.id(), t.variantId(), hp, t.maximumHp(), t.form(), t.generation(),
+                t.deploymentRevision(), t.controller(), t.position(), t.light(), t.defence(), t.expandAfter(), t.repairAfter());
+        return new State(healed, before.ground(), before.components());
+    }
+
+    static boolean nativeTerminalVersion(boolean restored, long version) {
+        return version == 2 || restored && version == 3;
+    }
+
+    static String nativeReceipt(Operation operation, boolean restored, long version, String checkpoint) throws IOException {
+        Intent intent = operation.intent();
+        String prefix = "repair-native-save-v1:" + (restored ? "restored:" : "debit:") + checkpoint + ":";
+        String header = prefix + intent.id() + ":" + intent.towerId() + ":" + intent.expectedRowVersion() + ":"
+                + intent.expectedGeneration() + ":" + intent.expectedDeploymentRevision() + ":" + version + ":"
+                + intent.effects().content() + "\n";
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            digest.update(header.getBytes(StandardCharsets.US_ASCII));
+            // Fixed-length hashes delimit the two exact snapshots.
+            var snapshotDigest = MessageDigest.getInstance("SHA-256");
+            digest.update(snapshotDigest.digest(SnapshotCodec.encode(operation.before())));
+            digest.update(snapshotDigest.digest(SnapshotCodec.encode(intent.after())));
+            return prefix + HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 unavailable", unavailable);
+        }
+    }
+
+    static boolean matchesNativeReceipt(Operation operation, boolean restored, String sourceCheckpoint) throws IOException {
+        String receipt = operation.evidence();
+        String prefix = "repair-native-save-v1:" + (restored ? "restored:" : "debit:");
+        if (!receipt.startsWith(prefix) || receipt.length() != prefix.length() + 129) return false;
+        String checkpoint = receipt.substring(prefix.length(), prefix.length() + 64);
+        return checkpointDigest(checkpoint) && (restored || !checkpoint.equals(sourceCheckpoint))
+                && receipt.equals(nativeReceipt(operation, restored, operation.rowVersion(), checkpoint));
+    }
+
     private static boolean checkpointDigest(String sha256) {
         return sha256 != null && sha256.matches("[0-9a-f]{64}");
     }

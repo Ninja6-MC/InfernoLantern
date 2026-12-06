@@ -6,6 +6,9 @@ import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
+import com.ninja6.infernolantern.repository.RepairPayment;
+import com.ninja6.infernolantern.repository.RepairPayment.SaveEvidence;
+import com.ninja6.infernolantern.repository.RepairPayment.SaveStage;
 import com.ninja6.infernolantern.repository.RepositoryException.NativeStartupHold;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
@@ -16,6 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
@@ -40,6 +44,10 @@ class NativePortableCustodyTest {
     private static final UUID SESSION = UUID.randomUUID();
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
+    private static final String REPAIR_BEFORE = "1".repeat(64);
+    private static final String REPAIR_DEBIT = "2".repeat(64);
+    private static final RepairPayment PAYMENT = new RepairPayment(ACTOR, SESSION, 8, "minecraft:iron_ingot", 1,
+            new ResourceBytes(new byte[]{1, 1}), new ResourceBytes(new byte[]{1}), new ResourceBytes(new byte[]{1}));
     @TempDir Path directory;
 
     @Test void reopensAwardOnlyAndPreservesIdempotence() throws Exception {
@@ -193,6 +201,152 @@ class NativePortableCustodyTest {
             get(reopened.closeAsync());
         }
         get(open(file, saved -> saved.retrieved() && saved.placed() == null && GROUND.equals(saved.item())).closeAsync());
+    }
+
+    @Test void replaysCommittedAndRestoredRepairsThroughTheOriginalCustodyCycle() throws Exception {
+        var file = directory.resolve("repair.db");
+        var initialRepo = open(file, checkpoint -> fail("Empty store"));
+        var position = new Position(WORLD, 20, 70, 4, "north");
+        CampaignDelivery delivery;
+        Operation placement;
+        try {
+            delivery = awardForRepair(initialRepo);
+            var portable = get(initialRepo.tower(delivery.tower())).orElseThrow();
+            UUID early = UUID.randomUUID();
+            assertThrows(ExecutionException.class, () -> get(initialRepo.beginWitnessedRepair(early, portable, 1, PAYMENT, 1,
+                    permit(), new SaveEvidence(early, 0, PAYMENT, SaveStage.BEFORE, REPAIR_BEFORE))));
+            placement = completeNativeStructure(initialRepo,
+                    nativePlacementIntent(initialRepo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+            var compact = get(initialRepo.tower(delivery.tower())).orElseThrow();
+            assertThrows(ExecutionException.class,
+                    () -> get(initialRepo.beginRepair(UUID.randomUUID(), compact, 1, PAYMENT, 1, permit())));
+            assertEquals(PaymentPhase.COMMITTED, finishRepair(initialRepo, delivery.tower(), false, false).payment());
+            assertEquals(PaymentPhase.REFUNDED, finishRepair(initialRepo, delivery.tower(), true, false).payment());
+            assertEquals(PaymentPhase.REFUNDED, finishRepair(initialRepo, delivery.tower(), true, true).payment());
+            assertEquals(PaymentPhase.COMMITTED, finishRepair(initialRepo, delivery.tower(), false, false).payment());
+        } finally {
+            get(initialRepo.closeAsync());
+        }
+
+        var witness = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var repo = open(file, witness::complete);
+        try {
+            var saved = get(witness);
+            assertEquals(placement, saved.placed().placement());
+            assertEquals(6, saved.tower().state().tower().hp());
+            assertEquals(placement.intent().after().components(), saved.tower().state().components());
+            assertEquals(12, saved.tower().rowVersion());
+            completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
+        } finally {
+            get(repo.closeAsync());
+        }
+        repo = open(file, saved -> saved.dropped() != null && saved.tower().state().tower().hp() == 6);
+        try {
+            pickUp(repo, delivery.tower(), position, GROUND, 4);
+            var sameCatalog = get(repo.catalog());
+            var kept = sameCatalog.variants().getFirst().lastValidDefinition();
+            assertEquals(2, get(repo.publishCatalog(sameCatalog, sameCatalog.configuration(), Map.of("test", kept), Set.of())).revision());
+        } finally {
+            get(repo.closeAsync());
+        }
+        get(open(file, saved -> saved.retrieved() && saved.tower().state().tower().hp() == 6
+                && saved.item().equals(GROUND) && saved.slot() == 4 && saved.history().size() == 4
+                && saved.tower().state().tower().id().equals(delivery.tower())).closeAsync());
+    }
+
+    @Test void repairHistoryBudgetPreservesTheReservedBreakAndPickup() throws Exception {
+        var file = directory.resolve("repair-limit.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        var position = new Position(WORLD, 4, 70, 4, "north");
+        try {
+            var delivery = awardForRepair(repo);
+            completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
+            for (int i = 0; i < 16; i++) finishRepair(repo, delivery.tower(), false, false);
+            var failure = assertThrows(ExecutionException.class,
+                    () -> beginRepair(repo, delivery.tower()));
+            assertInstanceOf(com.ninja6.infernolantern.repository.RepositoryException.Conflict.class, failure.getCause());
+            completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
+            pickUp(repo, delivery.tower(), position, GROUND, 4);
+        } finally {
+            get(repo.closeAsync());
+        }
+        get(open(file, saved -> saved.retrieved() && saved.tower().state().tower().hp() == 48).closeAsync());
+    }
+
+    @Test void pendingWitnessedRepairHoldsWithoutUsingThePaperWitness() throws Exception {
+        var file = directory.resolve("pending-repair.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try {
+            var delivery = awardForRepair(repo);
+            completeNativeStructure(repo,
+                    nativePlacementIntent(repo, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+            beginRepair(repo, delivery.tower());
+        } finally {
+            get(repo.closeAsync());
+        }
+        assertPreservedHold(file, saved -> fail("Pending repair must remain on hold"), NativeStartupHold.Reason.PENDING_OPERATIONS);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "UPDATE operations SET evidence='repair-save-v1:debit:'||substr(evidence,29,64) WHERE kind='repair-payment'",
+            "UPDATE operations SET evidence=substr(evidence,1,length(evidence)-1)||CASE substr(evidence,-1) WHEN '0' THEN '1' ELSE '0' END WHERE kind='repair-payment'",
+            "UPDATE repair_escrows SET contributor='00000000-0000-0000-0000-000000000003'",
+            "UPDATE repair_escrows SET payment='REFUNDED',hp_phase='NOT_APPLIED'",
+            "DELETE FROM repair_escrows",
+            "INSERT INTO repair_escrows SELECT p.id,e.tower_id,e.deployment_revision,e.contributor,e.resource_format,e.resources,e.payment,e.hp_phase,e.row_version,e.payload_version FROM repair_escrows e,operations p WHERE p.kind='structure-place'"
+    })
+    void mismatchedNativeRepairReceiptOrEscrowHoldsBeforePaperInspection(String update) throws Exception {
+        var file = directory.resolve("repair-mismatch.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try {
+            var delivery = awardForRepair(repo);
+            completeNativeStructure(repo,
+                    nativePlacementIntent(repo, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+            finishRepair(repo, delivery.tower(), false, false);
+        } finally {
+            get(repo.closeAsync());
+        }
+        try (var writer = SqliteTestConnections.open(file); var sql = writer.createStatement()) {
+            assertEquals(1, sql.executeUpdate(update));
+        }
+        assertPreservedHold(file, saved -> fail("Inconsistent terminal repair must remain on hold"));
+    }
+
+    @Test void aCoherentButUnboundHpEditCannotReplayACompletedRepair() throws Exception {
+        var file = directory.resolve("repair-hp-edit.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try {
+            var delivery = awardForRepair(repo);
+            var position = new Position(WORLD, 4, 70, 4, "north");
+            var intent = nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0);
+            var placement = get(repo.beginStructureIntent(intent, 1));
+            var unbound = new Escrow(intent.id(), intent.towerId(), 0, ACTOR, 1, PAYMENT.debit(),
+                    PaymentPhase.RESERVED, HpPhase.NOT_APPLIED, 0);
+            assertThrows(ExecutionException.class, () -> get(repo.saveEscrow(unbound, -1, placement.rowVersion())));
+            var applied = get(repo.advanceOperation(intent.id(), placement.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Effect verified"));
+            get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit()));
+            finishRepair(repo, delivery.tower(), false, false);
+        } finally {
+            get(repo.closeAsync());
+        }
+        try (var writer = SqliteTestConnections.open(file); var sql = writer.createStatement()) {
+            var snapshot = sql.executeQuery("SELECT after_state FROM operations WHERE kind='repair-payment'");
+            assertTrue(snapshot.next());
+            var after = ByteBuffer.wrap(snapshot.getBytes(1));
+            snapshot.close();
+            // Snapshot header, UUID, and length-prefixed variant precede the HP double.
+            int hp = 4 + 16 + 4 + after.getInt(20);
+            assertEquals(3.0, after.getDouble(hp));
+            after.putDouble(hp, 4.0);
+            try (var update = writer.prepareStatement("UPDATE operations SET after_state=? WHERE kind='repair-payment'")) {
+                update.setBytes(1, after.array());
+                assertEquals(1, update.executeUpdate());
+            }
+            assertEquals(1, sql.executeUpdate("UPDATE towers SET hp=4"));
+        }
+        assertPreservedHold(file, saved -> fail("The terminal receipt binds the exact quoted HP"));
     }
 
     @Test void placedCheckpointAfterRetrievalKeepsBothInventorySources() throws Exception {
@@ -1113,6 +1267,42 @@ class NativePortableCustodyTest {
 
     private static CampaignDelivery award(SqliteRepository repo, boolean acknowledge) throws Exception {
         return deliver(repo, register(repo), acknowledge);
+    }
+
+    private static CampaignDelivery awardForRepair(SqliteRepository repo) throws Exception {
+        var variant = variant();
+        variant.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 0));
+        var candidate = CatalogConfig.parse(config(Map.of("test", variant)));
+        var definition = CatalogCodec.definition(candidate.variants().get("test"));
+        var catalog = get(repo.publishCatalog(get(repo.catalog()), CatalogCodec.candidate(candidate),
+                Map.of("test", definition), Set.of()));
+        return deliver(repo, get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, catalog.revision(), permit())), true);
+    }
+
+    private static Operation beginRepair(SqliteRepository repo, UUID towerId) throws Exception {
+        var tower = get(repo.tower(towerId)).orElseThrow();
+        var id = UUID.randomUUID();
+        var witness = new SaveEvidence(id, 0, PAYMENT, SaveStage.BEFORE, REPAIR_BEFORE);
+        return get(repo.beginWitnessedRepair(id, tower, 1, PAYMENT, 1, permit(), witness));
+    }
+
+    private static Escrow finishRepair(SqliteRepository repo, UUID towerId, boolean restored, boolean debited) throws Exception {
+        var op = beginRepair(repo, towerId);
+        var id = op.intent().id();
+        if (!restored || debited) {
+            op = get(repo.advanceOperation(id, op.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED, "Observed debit"));
+        }
+        if (restored) {
+            op = get(repo.advanceOperation(id, op.rowVersion(), op.phase(), Phase.RECONCILING, "Observed restoration"));
+        }
+        var pending = op;
+        assertThrows(ExecutionException.class,
+                () -> get(repo.settleRepair(id, pending.rowVersion(), 1, restored, () -> 1, permit())));
+        var witness = new SaveEvidence(id, op.rowVersion(), PAYMENT, restored ? SaveStage.RESTORED : SaveStage.DEBIT,
+                restored ? REPAIR_BEFORE : REPAIR_DEBIT);
+        var terminal = get(repo.settleWitnessedRepair(id, op.rowVersion(), 1, restored, () -> 1, permit(), witness));
+        assertTrue(terminal.evidence().startsWith(restored ? "repair-native-save-v1:restored:" : "repair-native-save-v1:debit:"));
+        return get(repo.escrow(id)).orElseThrow();
     }
 
     private static CampaignProgress register(SqliteRepository repo) throws Exception {

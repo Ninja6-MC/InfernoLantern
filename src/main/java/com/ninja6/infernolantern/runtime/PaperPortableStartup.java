@@ -73,7 +73,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             return matchesFootprints(footprints, placement, drop, stack, chunk, groundPolicy);
         }
     }
-    private record Active(CheckedChunk current, List<CheckedChunk> pinned, ResourceBytes stack, boolean interruptedPickup) {}
+    private record Active(CheckedChunk current, List<CheckedChunk> pinned, ResourceBytes stack, boolean interruptedPickup,
+                          State placedState) {}
     record Footprint(long version, State placed, Ground drop) {
         private Anchor anchor() { return PaperPortableStartup.anchor(placed); }
     }
@@ -229,7 +230,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                     if (currentEntry || pickup != null) verified.add(checked);
                 }
                 if (currentChunk != null) {
-                    active = new Active(currentChunk, List.copyOf(verified), stack, pickup != null);
+                    active = new Active(currentChunk, List.copyOf(verified), stack, pickup != null,
+                            placed == null ? null : checkpoint.tower().state());
                     inspecting.transfer(pickup != null ? chunks.keySet() : Set.of(current));
                 }
                 return expected;
@@ -438,8 +440,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     public State placedState() {
-        if (active == null || active.current().placement() == null) return null;
-        return active.current().placement().placement().intent().after();
+        return active == null ? null : active.placedState();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
