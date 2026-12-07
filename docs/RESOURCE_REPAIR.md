@@ -3,9 +3,12 @@
 Task #17 adds a revision-bound quote, owner-checked payment, durable escrow and
 repair cooling. The Paper storage-slot adapter and native eligibility checks
 are available to the production router. Native compact startup recognizes
-terminal witnessed repair receipts. The repository does not register a repair
-menu, deposit or confirmation listener. Java and Bedrock gestures and faulted
-native saves remain acceptance work.
+terminal witnessed repair receipts. Authorized Java players can right-click a
+compact base to open private health and repair quote controls. Select an actual
+storage stack and adjust the offered count to see the exact useful cost and
+health gain. The view leaves all resources in player storage and offers no
+payment action. A production deposit and confirmation route still needs
+continuous slot protection.
 
 ## Configuration and Quote
 
@@ -38,7 +41,7 @@ The inventory port starts from a selected player storage slot. It retains all
 unspent items in that slot. The router must protect the exact slot through
 confirmation, debit, and any authorized restoration. This requires covering
 native transfer, drop, drag, swap, creative, death, disconnect, and external
-mutation paths before enabling the native menu. The adapter excludes marked
+mutation paths before enabling native payment. The adapter excludes marked
 lantern items from resource payment. Closing an undecided quote releases its
 slot lease without moving anything. A rejected or closed quote does not need
 a separate refund for unspent resources. Exact active-debit restoration does

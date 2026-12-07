@@ -165,7 +165,12 @@ class ResourceRepairTest {
     @Test void confirmedFinalPartialItemSettlesExactDebitAndDurableHpOnce() throws Exception {
         var before = placed(repository, Form.COMPACT);
         var inventory = new Inventory(8);
+        var definition = settings.entries().get(before.state().tower().variantId()).definition();
+        var display = RepairService.quote(definition, before.state().tower(), RESOURCE, 8).orElseThrow();
+        assertTrue(RepairService.quote(definition, before.state().tower(), "minecraft:stone", 8).isEmpty());
+        assertEquals(before, read(before));
         var preview = quote(before, inventory);
+        assertEquals(display, preview.details());
         assertEquals(3, preview.details().items());
         assertEquals(0, preview.details().hpGain().compareTo(BigDecimal.valueOf(25)));
         assertTrue(preview.details().partialFinalItem());

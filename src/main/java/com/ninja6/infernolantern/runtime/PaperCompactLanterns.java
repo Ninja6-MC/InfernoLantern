@@ -8,6 +8,7 @@ import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
@@ -79,6 +80,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final OverrideSessions sessions;
     private final PaperNativeAccess access;
     private final StructureLifecycle structures;
+    private final PaperCompactRepairView repairView;
     private final PaperGroundItems ground;
     private final BiPredicate<Player, String> javaReady;
     private final Function<String, PaperAwardInventory.Appearance> appearance;
@@ -105,6 +107,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         this.protection = Objects.requireNonNull(protection);
         this.access = new PaperNativeAccess(sessions, catalog, plugin.getLogger());
         this.structures = new StructureLifecycle(repository, scheduler);
+        this.repairView = new PaperCompactRepairView(plugin, repository, catalog, sessions, ground.identity(),
+                this::canInspectRepair);
     }
 
     /** Register before the general marked-item interaction guard. */
@@ -119,6 +123,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(this, plugin);
         manager.registerEvents(pistons, plugin);
+        manager.registerEvents(repairView, plugin);
         started = true;
     }
 
@@ -133,7 +138,10 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     @EventHandler(priority = EventPriority.HIGHEST)
     public void place(PlayerInteractEvent event) {
         ItemStack clicked = event.getItem();
-        if (!ground.identity().marked(clicked)) return;
+        if (!ground.identity().marked(clicked)) {
+            inspectRepair(event);
+            return;
+        }
         boolean denied = event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY;
         event.setCancelled(true);
         Block against = event.getClickedBlock();
@@ -159,6 +167,38 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var source = new Placement(player.getInventory().getHeldItemSlot(), token.get(), clicked.serializeAsBytes(),
                 cell(against), against.getBlockData().getAsString());
         submit(cell, base, player, actor, token.get().tower(), Action.PLACE, source);
+    }
+
+    private void inspectRepair(PlayerInteractEvent event) {
+        Block clicked = event.getClickedBlock();
+        if (closed || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK || clicked == null
+                || event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY) return;
+        Cell base = cell(clicked);
+        UUID tower = placed.get(base);
+        if (tower == null) return;
+        event.setCancelled(true);
+        if (event.getHand() == EquipmentSlot.HAND && !changing.contains(base)) repairView.open(event.getPlayer(), tower, base);
+    }
+
+    private boolean canInspectRepair(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                                     TowerSnapshot row, Cell base) {
+        var tower = row.state().tower();
+        if (tower.form() != Form.COMPACT || !base.equals(cell(tower.position())) || !tower.id().equals(placed.get(base))
+                || !row.mutationReady() || row.state().components().stream().noneMatch(component ->
+                        component.kind() == ComponentKind.BLOCK && component.world().equals(base.world()) && component.x() == base.x()
+                                && component.y() == base.y() && component.z() == base.z()
+                                && BASE_BLOCK.equals(component.expectedState()))) return false;
+        return access.repair(actor, settings, row, tower.deploymentRevision(), System.currentTimeMillis(),
+                (player, action, state, position, restoring) -> repairBaseAvailable(player, base, row)
+                        && protection.allowed(player, action, state, position, restoring)
+                        && repairBaseAvailable(player, base, row)).allowed();
+    }
+
+    private boolean repairBaseAvailable(Player player, Cell base, TowerSnapshot row) {
+        var tower = row.state().tower();
+        return !closed && !changing.contains(base) && tower.id().equals(placed.get(base)) && reachable(player, tower.position())
+                && javaReady.test(player, tower.variantId())
+                && BASE_BLOCK.equals(player.getWorld().getBlockAt(base.x(), base.y(), base.z()).getBlockData().getAsString());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -353,6 +393,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     @Override public void close() {
         requireOwner();
         closed = true;
+        repairView.close();
         structures.close();
         HandlerList.unregisterAll(this);
         HandlerList.unregisterAll(pistons);
