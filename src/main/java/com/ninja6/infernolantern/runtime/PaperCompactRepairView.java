@@ -240,18 +240,21 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                 "Expansion threshold: " + number(definition.expansionPercent()) + "%",
                 "Health needed to expand: " + number(remaining) + " HP")));
 
+        var rates = rates(definition);
         var accepted = new ArrayList<String>();
-        rates(definition).entrySet().stream().sorted(Map.Entry.comparingByKey())
+        rates.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .skip((long) menu.ratesPage * RATES_PER_PAGE).limit(RATES_PER_PAGE)
                 .forEach(rate -> accepted.add(rate.getKey() + ": " + number(rate.getValue()) + " HP per item"));
-        int pages = (rates(definition).size() + RATES_PER_PAGE - 1) / RATES_PER_PAGE;
+        int pages = (rates.size() + RATES_PER_PAGE - 1) / RATES_PER_PAGE;
         if (accepted.isEmpty()) accepted.add("No repair resources configured.");
         else if (pages > 1) accepted.add("Page " + (menu.ratesPage + 1) + " of " + pages);
         inventory.setItem(RATES, display(Material.BOOK, "Accepted repair resources", accepted));
         inventory.setItem(PREVIOUS, menu.ratesPage > 0 ? display(Material.ARROW, "Previous resource page", List.of()) : null);
         inventory.setItem(NEXT, menu.ratesPage + 1 < pages ? display(Material.ARROW, "Next resource page", List.of()) : null);
 
-        var details = menu.selected == null ? null
+        boolean adjustable = tower.hp() < tower.maximumHp() && menu.selected != null
+                && rates.containsKey(menu.selected.resource());
+        var details = !adjustable ? null
                 : RepairService.quote(definition, tower, menu.selected.resource(), menu.offered).orElse(null);
         var quote = new ArrayList<String>();
         if (details != null) {
@@ -264,13 +267,16 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             quote.add("This lantern is at full health.");
         } else if (menu.selected == null) {
             quote.add("Click an accepted stack in your inventory.");
+        } else if (adjustable) {
+            quote.add("Offered: " + menu.offered + " of " + menu.selected.count());
+            quote.add("This amount produces no health gain.");
         } else {
             quote.add(menu.selected.resource() + " cannot provide a repair quote.");
         }
         inventory.setItem(QUOTE, display(Material.PAPER, "Repair quote", quote));
-        inventory.setItem(LESS, details != null && menu.offered > 1
+        inventory.setItem(LESS, adjustable && menu.offered > 1
                 ? display(Material.RED_DYE, "Offer one fewer item", List.of()) : null);
-        inventory.setItem(MORE, details != null && menu.offered < menu.selected.count()
+        inventory.setItem(MORE, adjustable && menu.offered < menu.selected.count()
                 ? display(Material.LIME_DYE, "Offer one more item", List.of()) : null);
         inventory.setItem(PAYMENT, display(Material.BARRIER, "Payment unavailable",
                 List.of("Your resources stay in your inventory.")));
