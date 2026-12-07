@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.repair;
 
 import com.ninja6.infernolantern.catalog.CatalogService;
+import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepairPayment;
 import com.ninja6.infernolantern.repository.RepairPayment.SaveEvidence;
@@ -67,6 +68,18 @@ public final class RepairService {
                           BigDecimal hpGain, boolean partialFinalItem, double expansionPercent,
                           BigDecimal hpToExpansion, Map<String,Double> rates) {}
 
+    /** Calculate display values without taking inventory authority or reserving an operation. */
+    public static Optional<Details> quote(Definition definition, Tower tower, String resource, int offered) {
+        if (!definition.id().equals(tower.variantId()) || definition.repair() == null) return Optional.empty();
+        var rates = definition.repair().resources();
+        Double rate = rates.get(resource);
+        if (rate == null) return Optional.empty();
+        BigDecimal remaining = StructureLifecycle.expansionHealthShortfall(tower, definition.expansionPercent());
+        return RepairQuote.calculate(tower.hp(), tower.maximumHp(), rate, offered)
+                .map(quote -> new Details(resource, quote.items(), tower.hp(), tower.maximumHp(), quote.resultingHp(),
+                        quote.hpGain(), quote.partialFinalItem(), definition.expansionPercent(), remaining, rates));
+    }
+
     public final class Preview {
         private final UUID operation = UUID.randomUUID();
         private final CatalogService.Snapshot settings;
@@ -132,19 +145,13 @@ public final class RepairService {
             Authorization authorization = access.authorize(observed, now);
             if (authorization == null) return Optional.empty();
             var definition = settings.entries().get(tower.variantId()).definition();
-            var rates = definition.repair().resources();
             String resource = inventory.resource();
-            Double rate = rates.get(resource);
-            if (rate == null) return Optional.empty();
-            var quote = RepairQuote.calculate(tower.hp(), tower.maximumHp(), rate, inventory.offered()).orElse(null);
-            if (quote == null) return Optional.empty();
-            var payment = inventory.quote(quote.items());
-            if (payment == null || !authorization.owns(payment) || payment.items() != quote.items() || !payment.resource().equals(resource)
+            var details = quote(definition, tower, resource, inventory.offered()).orElse(null);
+            if (details == null) return Optional.empty();
+            var payment = inventory.quote(details.items());
+            if (payment == null || !authorization.owns(payment) || payment.items() != details.items() || !payment.resource().equals(resource)
                     || !inventory.sourceMatches(payment) || inventory.slotPermit() == null
                     || !catalog.isPublished(settings)) return Optional.empty();
-            BigDecimal remaining = StructureLifecycle.expansionHealthShortfall(tower, definition.expansionPercent());
-            var details = new Details(resource, quote.items(), tower.hp(), tower.maximumHp(), quote.resultingHp(),
-                    quote.hpGain(), quote.partialFinalItem(), definition.expansionPercent(), remaining, rates);
             return Optional.of(new Preview(settings, observed, inventory, access, payment, details));
         })).whenComplete((preview, failure) -> {
             if (failure != null || preview.isEmpty()) inventory.release();

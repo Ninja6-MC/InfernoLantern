@@ -98,6 +98,16 @@ class ResourceRepairTest {
         assertTrue(RepairQuote.calculate(90, 100, Double.MIN_VALUE, 64).isEmpty());
     }
 
+    @Test void configuredSubResolutionRateProducesAQuoteAtALargerOffer() throws Exception {
+        var definition = CatalogConfig.parse(repairConfig(1e-15, 0)).variants().get("test");
+        var tower = placed(repository, Form.COMPACT, 4, 80, 100).state().tower();
+        assertTrue(RepairService.quote(definition, tower, RESOURCE, 1).isEmpty());
+        assertTrue(RepairService.quote(definition, tower, RESOURCE, 7).isEmpty());
+        var details = RepairService.quote(definition, tower, RESOURCE, 8).orElseThrow();
+        assertEquals(8, details.items());
+        assertEquals(Math.nextUp(80.0), details.resultingHp());
+    }
+
     @Test void fractionalDamageRequiresOnlyOneItemForTheDurableMaximum() throws Exception {
         settings = get(catalog.reload(repairConfig(0.1, 0, 0.3, 50))).snapshot();
         var deployed = placed(repository, Form.EXPANDED, 4, 0.3, 0.3);
@@ -165,7 +175,12 @@ class ResourceRepairTest {
     @Test void confirmedFinalPartialItemSettlesExactDebitAndDurableHpOnce() throws Exception {
         var before = placed(repository, Form.COMPACT);
         var inventory = new Inventory(8);
+        var definition = settings.entries().get(before.state().tower().variantId()).definition();
+        var display = RepairService.quote(definition, before.state().tower(), RESOURCE, 8).orElseThrow();
+        assertTrue(RepairService.quote(definition, before.state().tower(), "minecraft:stone", 8).isEmpty());
+        assertEquals(before, read(before));
         var preview = quote(before, inventory);
+        assertEquals(display, preview.details());
         assertEquals(3, preview.details().items());
         assertEquals(0, preview.details().hpGain().compareTo(BigDecimal.valueOf(25)));
         assertTrue(preview.details().partialFinalItem());
