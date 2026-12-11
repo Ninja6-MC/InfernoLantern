@@ -75,7 +75,11 @@ Paper can save a debit before the owner rechecks the menu, permissions, protecti
 | Version 4, `RECONCILING` row 3 after an observed debit, saved slot still contains the remainder | Hold the reservation. The inventory may have been restored in memory before Paper saved the change. |
 | Same restoration phase, saved slot contains the original stack | Hold the reservation. The restored save can precede the refund receipt. Repeating the refund risks duplication. |
 | Missing or mismatched evidence, earlier pending formats, or other `RECONCILING` cases | Keep the hold. A missing match report cannot establish whether payment occurred. |
-| Verified terminal receipt, matching escrow and custody | Replay the recorded HP outcome without repeating any inventory action. Later legitimate inventory movement is allowed. |
+| Verified version-4 `COMPLETE` row 3 with `COMMITTED / APPLIED` escrow and matching custody | Keep the committed HP even if the caller never received the result. Do not charge again. |
+| Verified version-4 `ROLLED_BACK` row 4 after a saved debit and restoration, with `REFUNDED / NOT_APPLIED` escrow and matching custody | Keep the original HP. The source was already restored. Do not issue a second refund. |
+| Other supported terminal receipts with matching escrow and custody | Retain the recorded outcome without repeating inventory actions. |
+
+The SQLite sidecar hold takes precedence over every receipt. On a store eligible for inspection, startup verifies the [terminal repair receipt](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) against its journal and escrow. A lost callback does not reopen a settled payment. Later legitimate movement of the remaining items does not invalidate a terminal receipt.
 
 For a pending payment, stop the server and preserve the original database, sidecars, player files and world together. Review the [repair journal and checkpoint requirements](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) on an isolated copy. An empty slot is only the expected remainder when the payment exhausted the source stack. Even an exact match cannot prove that these files belong to the same save set. Never edit escrow rows, reissue resources or grant HP based on this status.
 
