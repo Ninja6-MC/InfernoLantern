@@ -1,6 +1,6 @@
 # Evidence-Bounded Interrupted-Operation Reconciliation
 
-Task #11 is **partial**. `ReconciliationService` implements explicit, asynchronous recovery calls. `RecoveryEnvelope` records a strict observation recipe, `PaperRecoveryPort` supplies a one-attempt item observation boundary, and `MatchedItemSaves` compares that observation with independently inspected save evidence. The general reconciliation service is still unwired. The opt-in compact Java runtime has one separate startup rollback for a pickup whose saved state matches the pre-pickup state.
+Task #11 is **partial**. `ReconciliationService` implements explicit, asynchronous recovery calls. `RecoveryEnvelope` records a strict observation recipe, `PaperRecoveryPort` supplies a one-attempt item observation boundary, and `MatchedItemSaves` compares that observation with independently inspected save evidence. The general reconciliation service is still unwired. The opt-in compact Java runtime can roll back narrowly verified pre-effect pickups and unarmed repairs during startup.
 
 Tasks #9/#10 and G1 remain open. Service tests and API doubles do not accept native placement, independent world/player-save recovery or the already audited test environment. Preserve that environment and its scenario evidence; do not install this development candidate there to try to clear quarantine.
 
@@ -61,6 +61,21 @@ route. Startup allows one such rollback per ground generation. A second
 interruption in that generation, or missing, altered, duplicate, or
 post-effect evidence, stays on hold. A store with SQLite sidecars also stays
 on hold with those files intact.
+
+## Native compact repair recovery matrix
+
+Paper can save a debit before the owner rechecks the menu, permissions, protection, combat and slot lease. Closing the menu during that interval can leave exactly the same player file and journal as an outstanding confirmation. A matching remainder therefore cannot authorize HP, a second charge or a refund.
+
+| Last durable evidence | Startup action |
+| --- | --- |
+| SQLite sidecars present | Hold before examining payment evidence. Preserve the database and sidecars together. |
+| Version 4, `INTENT` row 0, unarmed marker, reserved escrow, exact original player checkpoint and compact custody | Recheck under the writer transaction and release the reservation once. Record a rollback without an inventory write or HP change. |
+| Version 4, `INTENT` row 1, armed | Hold. The debit may already have run in memory even if the saved source still matches. |
+| Version 4, `EFFECTS_APPLIED` row 2, exact observed debit marker, reserved escrow and verified custody, saved slot matches the expected remainder | Report the matching remainder and unconfirmed settlement. Keep gameplay on hold and retain the reservation. |
+| Missing or mismatched evidence, earlier pending formats, or `RECONCILING` | Keep the hold. A missing match report cannot establish whether payment occurred. |
+| Verified terminal receipt, matching escrow and custody | Replay the recorded HP outcome without repeating any inventory action. Later legitimate inventory movement is allowed. |
+
+For a pending payment, stop the server and preserve the original database, sidecars, player files and world together. Review the [repair journal and checkpoint requirements](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) on an isolated copy. An empty slot is only the expected remainder when the payment exhausted the source stack. Even an exact match cannot prove that these files belong to the same save set. Never edit escrow rows, reissue resources or grant HP based on this status.
 
 ## Offline journal inspection
 

@@ -172,7 +172,16 @@ public final class PaperAwardSaveWitness {
 
     /** Sync and prove a counted storage slot. Zero expected bytes require an absent slot in a valid save. */
     public static Optional<SlotCheckpoint> syncStorageSlot(Path file, UUID player, int slot, ResourceBytes expected) {
-        Checkpoint saved = observe(file, player, slot, true, false);
+        return matchStorageSlot(observe(file, player, slot, true, false, null), expected);
+    }
+
+    /** Inspect a stopped player's remainder and lantern absence in one read, without syncing the save. */
+    public static Optional<SlotCheckpoint> inspectRepairRemainder(Path file, UUID player, int slot,
+                                                                  ResourceBytes remainder, UUID tower) {
+        return matchStorageSlot(observe(file, player, slot, false, false, Objects.requireNonNull(tower)), remainder);
+    }
+
+    private static Optional<SlotCheckpoint> matchStorageSlot(Checkpoint saved, ResourceBytes expected) {
         if (saved == null || (expected.size() == 0 ? saved.item() != null : !matches(saved, expected))) {
             return Optional.empty();
         }
@@ -221,15 +230,15 @@ public final class PaperAwardSaveWitness {
     }
 
     private static Checkpoint observe(Path file, UUID player, int slot, boolean sync) {
-        return observe(file, player, slot, sync, true);
+        return observe(file, player, slot, sync, true, null);
     }
 
-    private static Checkpoint observe(Path file, UUID player, int slot, boolean sync, boolean lantern) {
+    private static Checkpoint observe(Path file, UUID player, int slot, boolean sync, boolean lantern, UUID absentTower) {
         if (slot < 0 || slot >= 36) return null;
         byte[] saved = readPlayerSave(file, player, sync);
         if (saved == null) return null;
         try {
-            return checkpoint(saved, player, slot, lantern);
+            return checkpoint(saved, player, slot, lantern, absentTower);
         } catch (IOException | DataFormatException unavailable) {
             return null;
         }
@@ -290,8 +299,11 @@ public final class PaperAwardSaveWitness {
         file.force(true);
     }
 
-    private static Checkpoint checkpoint(byte[] bytes, UUID player, int slot, boolean lantern) throws IOException, DataFormatException {
-        Map<String, Nbt> root = readRoot(bytes).compound();
+    private static Checkpoint checkpoint(byte[] bytes, UUID player, int slot, boolean lantern, UUID absentTower)
+            throws IOException, DataFormatException {
+        Nbt saved = readRoot(bytes);
+        if (absentTower != null && containsTower(saved, absentTower)) return null;
+        Map<String, Nbt> root = saved.compound();
         if (!validPlayer(root, player)) return null;
         var items = inventory(root);
         if (items == null || !lantern && items.entries().stream().anyMatch(stack -> slotIndex(stack.compound()) >= 36)) {

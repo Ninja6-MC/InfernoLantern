@@ -64,6 +64,39 @@ class PaperAwardSaveWitnessTest {
     }
 
     @Test
+    void repairInspectionRequiresExactRemainderAndLanternAbsenceInTheSameSave() throws Exception {
+        byte[] data = player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 1);
+            slot(out, SLOT);
+            storageStack(out, 3);
+        });
+        var file = save(data);
+        var remaining = storageBytes(3);
+        var empty = new ResourceBytes(new byte[0]);
+        var proof = PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT, remaining, TOWER).orElseThrow();
+        assertEquals(WORLD, proof.world());
+        assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)), proof.sha256());
+        assertEquals(proof, PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT + 1, empty, TOWER).orElseThrow());
+        assertTrue(PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT, empty, TOWER).isEmpty());
+        assertTrue(PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT, storageBytes(4), TOWER).isEmpty());
+        assertTrue(PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT + 1, remaining, TOWER).isEmpty());
+        assertTrue(Arrays.equals(data, Files.readAllBytes(file)));
+
+        file = save(player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 1);
+            slot(out, SLOT);
+            storageStack(out, 3);
+            name(out, 10, "equipment");
+            name(out, 10, "offhand");
+            markedItem(out, TOWER, true);
+            out.writeByte(0);
+        }));
+        assertTrue(PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT, remaining, TOWER).isEmpty());
+        assertTrue(PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT + 1, empty, TOWER).isEmpty());
+        assertTrue(PaperAwardSaveWitness.inspectRepairRemainder(file, PLAYER, SLOT, remaining, UUID.randomUUID()).isPresent());
+    }
+
+    @Test
     void holdsDuplicateSlotsWrongIdentityVersionAndExtraGzipData() throws IOException {
         assertTrue(PaperAwardSaveWitness.savedSlot(save(player(PLAYER, DATA_VERSION, SLOT, SLOT)), PLAYER, SLOT).isEmpty());
         assertTrue(PaperAwardSaveWitness.savedSlot(save(player(UUID.randomUUID(), DATA_VERSION, SLOT)), PLAYER, SLOT).isEmpty());

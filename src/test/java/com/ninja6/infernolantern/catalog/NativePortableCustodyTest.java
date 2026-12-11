@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.catalog;
 
 import com.ninja6.infernolantern.item.ItemLifecycle;
+import com.ninja6.infernolantern.prototype.PrototypeLedger.CleanupInspection;
 import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repair.RepairService;
@@ -13,6 +14,7 @@ import com.ninja6.infernolantern.repository.RepairPayment.SaveStage;
 import com.ninja6.infernolantern.repository.RepositoryException.NativeStartupHold;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
+import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.junit.jupiter.api.Test;
@@ -376,6 +378,93 @@ class NativePortableCustodyTest {
                 NativeStartupHold.Reason.PENDING_OPERATIONS);
     }
 
+    @Test void matchingSavedRemainderIsDiagnosticOnlyAndRetainsTheReservation() throws Exception {
+        var file = Files.createDirectory(directory.resolve("native-runtime")).resolve("lanterns.db");
+        var debit = observedDebit(file);
+        byte[] before = Files.readAllBytes(file);
+        var initial = new AtomicReference<NativePortableCustody.Checkpoint>();
+        var checked = new AtomicBoolean();
+        var witness = new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                assertTrue(initial.compareAndSet(null, checkpoint));
+                assertEquals(new NativePortableCustody.InterruptedRepair(debit, PAYMENT, REPAIR_BEFORE),
+                        checkpoint.interruptedRepair());
+                assertTrue(checkpoint.interruptedRepair().debitObserved());
+                assertEquals(debit.before(), checkpoint.tower().state());
+                assertEquals(debit.intent().id(), checkpoint.tower().activeOperation());
+                assertNotNull(checkpoint.placed());
+                return true;
+            }
+
+            @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) {
+                assertSame(initial.get(), checkpoint);
+                return checked.compareAndSet(false, true);
+            }
+        };
+        var cells = new CompletableFuture<Set<Cell>>();
+        var runtime = new NativeCatalogRuntime(directory, new CleanupInspection(true, true, Set.of()),
+                Runnable::run, new Owner(), false, reserved -> {
+                    cells.complete(reserved);
+                    return CompletableFuture.completedFuture(true);
+                }, witness);
+        try {
+            assertEquals(NativeCatalogRuntime.Result.UNAVAILABLE, get(runtime.startup()));
+            assertTrue(checked.get());
+            assertNull(runtime.owner());
+            assertTrue(get(cells).contains(new Cell(WORLD, 4, 70, 4)));
+            String status = runtime.status(true);
+            assertTrue(status.contains("saved slot matches the expected repair remainder"), status);
+            assertTrue(status.contains("recorded native cells guarded"));
+            assertTrue(status.contains("native gameplay unavailable"));
+            assertFalse(status.contains(PAYMENT.contributor().toString()));
+            assertThrows(ExecutionException.class, () -> open(file, saved -> fail("Owner lease is retained")));
+            assertArrayEquals(before, Files.readAllBytes(file));
+        } finally {
+            get(runtime.stop());
+        }
+        assertArrayEquals(before, Files.readAllBytes(file));
+        assertPreservedHold(file, saved -> false, NativeStartupHold.Reason.PENDING_OPERATIONS);
+        assertPreservedHold(file, saved -> true, NativeStartupHold.Reason.PENDING_OPERATIONS);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "UPDATE operations SET effects_version=3,effects=replace(effects,'repair-v4:','repair-v3:'),row_version=1 WHERE kind='repair-payment'",
+            "UPDATE operations SET row_version=1 WHERE kind='repair-payment'",
+            "UPDATE operations SET evidence='Observed debit' WHERE kind='repair-payment'",
+            "UPDATE operations SET phase='RECONCILING' WHERE kind='repair-payment'",
+            "UPDATE operations SET effects=substr(effects,1,length(effects)-1)||'0' WHERE kind='repair-payment'",
+            "UPDATE repair_escrows SET contributor='00000000-0000-0000-0000-000000000003'",
+            "UPDATE repair_escrows SET payment='REFUNDED'",
+            "UPDATE repair_escrows SET row_version=1",
+            "DELETE FROM repair_escrows"
+    })
+    void invalidOrLegacyDebitCannotReachTheRemainderWitness(String update) throws Exception {
+        var file = directory.resolve("ambiguous-debit.db");
+        observedDebit(file);
+        try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+            assertEquals(1, sql.executeUpdate(update));
+        }
+        assertPreservedHold(file, saved -> fail("Unverified debit"), NativeStartupHold.Reason.PENDING_OPERATIONS);
+    }
+
+    private static Operation observedDebit(Path file) throws Exception {
+        var repo = open(file, saved -> fail("Empty store"));
+        try {
+            var armed = get(repo.armNativeRepairDebit(placedRepair(repo), permit()));
+            var id = armed.intent().id();
+            var debit = get(repo.advanceOperation(id, armed.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED, "Observed debit"));
+            assertEquals(2, debit.rowVersion());
+            assertEquals(0, debit.before().tower().hp());
+            var escrow = get(repo.escrow(id)).orElseThrow();
+            assertEquals(PaymentPhase.RESERVED, escrow.payment());
+            assertEquals(HpPhase.NOT_APPLIED, escrow.hpPhase());
+            return debit;
+        } finally {
+            get(repo.closeAsync());
+        }
+    }
+
     @Test void unarmedRepairRequiresTwoMatchingProofsAndRollsBackExactlyOnce() throws Exception {
         var file = directory.resolve("unarmed-repair.db");
         var pending = interruptedRepair(file);
@@ -390,6 +479,7 @@ class NativePortableCustodyTest {
                 assertTrue(initial.compareAndSet(null, checkpoint));
                 assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE),
                         checkpoint.interruptedRepair());
+                assertFalse(checkpoint.interruptedRepair().debitObserved());
                 assertEquals(pending.before(), checkpoint.tower().state());
                 assertEquals(id, checkpoint.tower().activeOperation());
                 assertNotNull(checkpoint.placed());

@@ -40,7 +40,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
         }
     }
     private enum State {
-        OPENING, CLEANUP_BLOCKED, SIDECARS_BLOCKED, JOURNAL_BLOCKED, RECORDS_BLOCKED, UNAVAILABLE,
+        OPENING, CLEANUP_BLOCKED, SIDECARS_BLOCKED, JOURNAL_BLOCKED, REPAIR_BLOCKED, RECORDS_BLOCKED, UNAVAILABLE,
         UNPUBLISHED, PUBLISHED, CLOSED
     }
     private enum ReservationStatus {
@@ -242,6 +242,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
         return switch (hold.reason()) {
             case SIDECARS -> State.SIDECARS_BLOCKED;
             case PENDING_OPERATIONS -> State.JOURNAL_BLOCKED;
+            case REPAIR_REMAINDER_MATCHED -> State.REPAIR_BLOCKED;
             case RECORDED_STATE -> State.RECORDS_BLOCKED;
         };
     }
@@ -285,6 +286,8 @@ public final class NativeCatalogRuntime implements AutoCloseable {
                     + reservationStatus();
             case JOURNAL_BLOCKED -> "blocked by pending native operations; preserve the database and matching saves for recovery review"
                     + reservationStatus();
+            case REPAIR_BLOCKED -> "blocked by pending native operations; saved slot matches the expected repair remainder"
+                    + "; settlement unconfirmed; preserve the database and matching saves for review" + reservationStatus();
             case RECORDS_BLOCKED -> "blocked by recorded native gameplay evidence; preserve the database and matching saves for review"
                     + reservationStatus();
             case UNAVAILABLE -> "storage or bundled assets unavailable";
