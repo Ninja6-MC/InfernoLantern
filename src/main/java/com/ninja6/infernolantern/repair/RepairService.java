@@ -174,9 +174,22 @@ public final class RepairService {
                                 : repository.beginRepair(p.operation, p.observed, p.settings.revision(), p.payment,
                                         admission.now(), admission.permit()))
                         .handle((operation,failure) -> {
-                            if (failure == null) return debit(p, operation);
+                            if (failure == null) return armDebit(p, operation);
                             return knownRejection(failure) ? done(Outcome.REJECTED) : quarantine(p.operation);
                         }).thenCompose(result -> result));
+    }
+
+    private CompletableFuture<Outcome> armDebit(Preview p, Operation operation) {
+        if (!repository.requiresNativeRepairDebitFence()) return debit(p, operation);
+        return scheduler.supply(anchor(p.observed.state().tower()), () -> authorize(p, false))
+                .thenCompose(admission -> admission == null ? restore(p, operation)
+                        : repository.armNativeRepairDebit(operation, admission.permit())
+                                .handle((armed, failure) -> {
+                                    if (failure == null) return debit(p, armed);
+                                    // Only a proven pre-commit revocation leaves this intent safe to restore.
+                                    return rejectedBeforeArm(failure) ? restore(p, operation) : quarantine(p.operation);
+                                }).thenCompose(result -> result))
+                .exceptionallyCompose(failure -> quarantine(p.operation));
     }
 
     private CompletableFuture<Outcome> debit(Preview p, Operation operation) {
@@ -279,6 +292,11 @@ public final class RepairService {
                 && (t.form() == Form.COMPACT || t.form() == Form.EXPANDED && t.hp() > 0)
                 && t.hp() < t.maximumHp() && entry != null && entry.status() == VariantStatus.ACTIVE
                 && entry.definition().repair() != null && catalog.isPublished(settings);
+    }
+
+    private static boolean rejectedBeforeArm(Throwable failure) {
+        while (failure instanceof CompletionException && failure.getCause() != null) failure = failure.getCause();
+        return failure instanceof RepositoryException.CommitRevoked && failure.getSuppressed().length == 0;
     }
 
     private static boolean knownRejection(Throwable failure) {

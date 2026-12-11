@@ -62,7 +62,10 @@ not need a free inventory slot.
    source session and slot, resource key and count, and exact
    source/debit/remainder bytes. A second viewer of the same tower or another
    unsettled repair by that contributor cannot admit payment.
-3. The owner revalidates authorization and debits only the quoted portion
+3. Native version-4 intents start at row version 0. After another owner
+   authorization, SQLite commits the debit marker at row version 1 before
+   dispatching the inventory callback. Only the original unarmed intent can
+   acquire this marker once. The owner revalidates and debits the quoted portion
    from the exact source. The operation records an observed debit. Paper
    separately saves and verifies the exact remainder, including an explicitly
    empty slot when the stack was exhausted. The owner rechecks current
@@ -73,7 +76,7 @@ not need a free inventory slot.
    and updates the tower in one transaction. It preserves controller,
    deployment and item generations, switches and both saved timers.
    New repair journal entries bind the operation and exact escrow, including
-   contributor, connection, slot and payment bytes. Witnessed version-3
+   contributor, connection, slot and payment bytes. Witnessed version-3 and version-4
    journals also record the source checkpoint hash and require a matching
    settlement checkpoint for the exact operation version and outcome. The
    terminal receipt keeps its checkpoint hash alongside the escrow and HP
@@ -112,12 +115,12 @@ Compaction, transfer and restart preserve the saved deadline.
 
 Native compact custody admits repair only through witnessed admission on a
 settled compact tower. A terminal native receipt binds the matched player save
-hash, exact version-3 escrow journal, both tower snapshots, operation lineage
+hash, exact version-3 or version-4 escrow journal, both tower snapshots, operation lineage
 and terminal outcome. Startup replays the award, placements, breaks and
-pickups in order. It requires a matching terminal escrow for every repair and
+pickups in order. It requires a matching escrow for every repair and
 preserves all fields except HP in a committed repair. A witnessed restoration
 leaves the original state. Generic repair receipts, mismatches, missing or
-extra escrow rows and unresolved repairs retain the startup hold. A dedicated
+extra escrow rows and ambiguous repairs retain the startup hold. A dedicated
 budget of 16 native repair receipts includes restorations and leaves the
 original room for physical custody transitions intact.
 
@@ -127,15 +130,20 @@ old quote from the current catalog or the old payment from the current slot.
 The native witness still independently checks the current lantern custody
 and its recorded footprints before admitting the store.
 
-SQLite settlement and a Paper player save are independent. The built-in
-reconciliation port does not settle repair recipes automatically. For a
-pending escrow, a trusted matched save showing the exact original slot and
-unmodified HP can establish BEFORE for an authorized rollback; a matched
-save proving the exact debit, tower, contributor and deployment can establish
-AFTER for reviewed reconciliation. An empty or similar-looking slot alone
-cannot prove either outcome. Mismatched save sets, unknown custody, lost
-connection proof or altered bytes remain administrative. Maintain terminal
-receipt provenance and never repeat its debit or refund.
+Startup can roll back one final version-4 repair still at the exact unarmed
+intent with a reserved escrow and unchanged compact tower. It checks the
+offline contributor's original slot bytes and full player file hash, the
+placer's saved lantern absence and the pinned world footprints. The writer
+repeats the journal and custody checks inside the recovery transaction.
+The rollback releases the reservation and records REFUNDED / NOT_APPLIED
+with a dedicated receipt. It writes no inventory, geometry or HP. A later
+startup replays that receipt without repeating the rollback.
+
+A matching source save alone cannot prove whether an authorized debit ran in
+memory. Armed intents, earlier pending formats, applied or reconciling
+operations, mismatched evidence and SQLite sidecars keep gameplay on hold.
+Preserve the database, sidecars and matching world and player saves together
+for review. Never repeat a debit or refund based on slot appearance alone.
 
 The local regressions cover decimal and partial quotes, simultaneous
 viewers, cross-tower payer contention, revoked queued commits, exact slot

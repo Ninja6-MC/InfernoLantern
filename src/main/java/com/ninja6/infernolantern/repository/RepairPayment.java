@@ -18,6 +18,11 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 public record RepairPayment(UUID contributor, UUID session, int slot, String resource, int items,
                             ResourceBytes before, ResourceBytes remainder, ResourceBytes debit) {
     static final String KIND = "repair-payment";
+    static final int FENCED_VERSION = 4;
+    static final String UNARMED = "Native repair recorded before debit admission";
+    static final String ARMED = "Native repair debit admitted";
+    static final String DEBIT_OBSERVED = "Exact inventory debit observed; player save remains independent";
+    private static final String STARTUP_ROLLBACK = "repair-native-unarmed-v1:";
     static final int RESOURCE_FORMAT = 1;
     private static final int HEADER_BYTES = 2 * Long.BYTES + 5 * Integer.BYTES + Short.BYTES;
 
@@ -76,21 +81,33 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
     }
 
     static Document witnessedJournal(Escrow escrow, long catalogRevision, String beforeSha256) {
+        return witnessedJournal(escrow, catalogRevision, beforeSha256, 3);
+    }
+
+    static Document fencedJournal(Escrow escrow, long catalogRevision, String beforeSha256) {
+        return witnessedJournal(escrow, catalogRevision, beforeSha256, FENCED_VERSION);
+    }
+
+    private static Document witnessedJournal(Escrow escrow, long catalogRevision, String beforeSha256, int version) {
         nonnegative(catalogRevision);
-        return new Document(3, "repair-v3:" + catalogRevision + ":" + binding(escrow, beforeSha256) + ":" + beforeSha256);
+        return new Document(version, "repair-v" + version + ":" + catalogRevision + ":"
+                + binding(escrow, beforeSha256) + ":" + beforeSha256);
     }
 
     static String witnessedBefore(Document journal, Escrow escrow, long catalogRevision) {
-        if (journal.version() != 3 || journal.content().length() < 64) return null;
+        int version = journal.version();
+        if ((version != 3 && version != FENCED_VERSION) || journal.content().length() < 64) return null;
         String digest = journal.content().substring(journal.content().length() - 64);
-        return checkpointDigest(digest) && journal.equals(witnessedJournal(escrow, catalogRevision, digest)) ? digest : null;
+        return checkpointDigest(digest) && journal.equals(witnessedJournal(escrow, catalogRevision, digest, version))
+                ? digest : null;
     }
 
     static String witnessedBefore(Document journal, Escrow escrow) {
-        if (journal.version() != 3 || !journal.content().startsWith("repair-v3:")) return null;
-        int end = journal.content().indexOf(':', "repair-v3:".length());
+        String prefix = "repair-v" + journal.version() + ":";
+        if (!journal.content().startsWith(prefix)) return null;
+        int end = journal.content().indexOf(':', prefix.length());
         if (end < 0) return null;
-        long revision = Long.parseLong(journal.content(), "repair-v3:".length(), end, 10);
+        long revision = Long.parseLong(journal.content(), prefix.length(), end, 10);
         return revision > 0 ? witnessedBefore(journal, escrow, revision) : null;
     }
 
@@ -106,13 +123,24 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
         return new State(healed, before.ground(), before.components());
     }
 
-    static boolean nativeTerminalVersion(boolean restored, long version) {
+    static boolean nativeTerminalVersion(Operation operation, boolean restored, long version) {
+        if (operation.intent().effects().version() == FENCED_VERSION) {
+            return restored ? version >= 2 && version <= 4 : version == 3;
+        }
         return version == 2 || restored && version == 3;
     }
 
     static String nativeReceipt(Operation operation, boolean restored, long version, String checkpoint) throws IOException {
-        Intent intent = operation.intent();
         String prefix = "repair-native-save-v1:" + (restored ? "restored:" : "debit:") + checkpoint + ":";
+        return boundReceipt(operation, version, prefix);
+    }
+
+    static String startupRollback(Operation operation, String sourceCheckpoint) throws IOException {
+        return boundReceipt(operation, 2, STARTUP_ROLLBACK + sourceCheckpoint + ":");
+    }
+
+    private static String boundReceipt(Operation operation, long version, String prefix) throws IOException {
+        Intent intent = operation.intent();
         String header = prefix + intent.id() + ":" + intent.towerId() + ":" + intent.expectedRowVersion() + ":"
                 + intent.expectedGeneration() + ":" + intent.expectedDeploymentRevision() + ":" + version + ":"
                 + intent.effects().content() + "\n";
@@ -131,6 +159,10 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
 
     static boolean matchesNativeReceipt(Operation operation, boolean restored, String sourceCheckpoint) throws IOException {
         String receipt = operation.evidence();
+        if (receipt.startsWith(STARTUP_ROLLBACK)) {
+            return restored && operation.rowVersion() == 2 && operation.intent().effects().version() == FENCED_VERSION
+                    && receipt.equals(startupRollback(operation, sourceCheckpoint));
+        }
         String prefix = "repair-native-save-v1:" + (restored ? "restored:" : "debit:");
         if (!receipt.startsWith(prefix) || receipt.length() != prefix.length() + 129) return false;
         String checkpoint = receipt.substring(prefix.length(), prefix.length() + 64);
