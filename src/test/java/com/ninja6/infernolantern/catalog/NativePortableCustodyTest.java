@@ -11,6 +11,7 @@ import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.RepairPayment;
 import com.ninja6.infernolantern.repository.RepairPayment.SaveEvidence;
 import com.ninja6.infernolantern.repository.RepairPayment.SaveStage;
+import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.RepositoryException.NativeStartupHold;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
@@ -258,6 +259,71 @@ class NativePortableCustodyTest {
         get(open(file, saved -> saved.retrieved() && saved.tower().state().tower().hp() == 6
                 && saved.item().equals(GROUND) && saved.slot() == 4 && saved.history().size() == 4
                 && saved.tower().state().tower().id().equals(delivery.tower())).closeAsync());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void terminalRepairSurvivesLostAcknowledgementAndDuplicateSettlement(boolean restored) throws Exception {
+        var file = directory.resolve("unacknowledged-repair.db");
+        var initial = open(file, checkpoint -> fail("Empty store"));
+        var deferred = new AtomicReference<Runnable>();
+        Operation pending;
+        Escrow reserved;
+        SaveEvidence saved;
+        CompletableFuture<Void> acknowledgement;
+        try {
+            var armed = get(initial.armNativeRepairDebit(placedRepair(initial), permit()));
+            var id = armed.intent().id();
+            var debit = get(initial.advanceOperation(id, armed.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED,
+                    "Observed debit"));
+            pending = restored ? get(initial.advanceOperation(id, debit.rowVersion(), Phase.EFFECTS_APPLIED,
+                    Phase.RECONCILING, "Observed restoration")) : debit;
+            reserved = get(initial.escrow(id)).orElseThrow();
+            saved = new SaveEvidence(id, pending.rowVersion(), PAYMENT, restored ? SaveStage.RESTORED : SaveStage.DEBIT,
+                    restored ? REPAIR_BEFORE : REPAIR_DEBIT);
+            // Drain the accepted write without delivering its result to the caller.
+            acknowledgement = initial.settleWitnessedRepair(id, pending.rowVersion(), 1, restored, () -> 1, permit(), saved)
+                    .thenAcceptAsync(receipt -> fail("Acknowledgement was lost"), deferred::set);
+        } finally {
+            get(initial.closeAsync());
+        }
+        assertNotNull(deferred.get());
+        assertFalse(acknowledgement.isDone());
+
+        var intent = pending.intent();
+        var tower = new TowerSnapshot(restored ? pending.before() : intent.after(), intent.expectedRowVersion() + 2, null);
+        var escrow = new Escrow(intent.id(), intent.towerId(), reserved.deploymentRevision(), reserved.contributor(),
+                reserved.resourceFormat(), reserved.resources(), restored ? PaymentPhase.REFUNDED : PaymentPhase.COMMITTED,
+                restored ? HpPhase.NOT_APPLIED : HpPhase.APPLIED, 1);
+        var cells = List.of(new Reservation(new Cell(WORLD, 4, 70, 4), intent.towerId(), null));
+        Operation terminal = null;
+        for (int restart = 0; restart < 2; restart++) {
+            var repo = open(file, checkpoint -> checkpoint.tower().equals(tower) && checkpoint.interruptedRepair() == null);
+            try {
+                var receipt = get(repo.operation(intent.id())).orElseThrow();
+                if (restart == 0) {
+                    assertEquals(intent, receipt.intent());
+                    assertEquals(pending.before(), receipt.before());
+                    assertEquals(restored ? Phase.ROLLED_BACK : Phase.COMPLETE, receipt.phase());
+                    assertEquals(restored ? 4 : 3, receipt.rowVersion());
+                    assertTrue(receipt.evidence().startsWith("repair-native-save-v1:"
+                            + (restored ? "restored:" : "debit:") + saved.sha256() + ":"));
+                    terminal = receipt;
+                } else {
+                    assertEquals(terminal, receipt);
+                }
+                var duplicate = assertThrows(ExecutionException.class, () -> get(repo.settleWitnessedRepair(
+                        intent.id(), pending.rowVersion(), 1, restored, () -> 1, permit(), saved)));
+                assertInstanceOf(RepositoryException.Conflict.class, duplicate.getCause());
+                assertEquals(terminal, get(repo.operation(intent.id())).orElseThrow());
+                assertEquals(escrow, get(repo.escrow(intent.id())).orElseThrow());
+                assertEquals(tower, get(repo.tower(intent.towerId())).orElseThrow());
+                assertEquals(cells, get(repo.structureCells(intent.towerId())));
+            } finally {
+                get(repo.closeAsync());
+            }
+        }
+        assertFalse(acknowledgement.isDone());
     }
 
     @Test void repairHistoryBudgetPreservesTheReservedBreakAndPickup() throws Exception {
