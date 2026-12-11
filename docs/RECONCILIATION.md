@@ -83,6 +83,59 @@ The SQLite sidecar hold takes precedence over every receipt. On a store eligible
 
 For a pending payment, stop the server and preserve the original database, sidecars, player files and world together. Review the [repair journal and checkpoint requirements](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) on an isolated copy. An empty slot is only the expected remainder when the payment exhausted the source stack. Even an exact match cannot prove that these files belong to the same save set. Never edit escrow rows, reissue resources or grant HP based on this status.
 
+## Offline backup verification
+
+A settled database can pass startup checks with an older player save. Use the
+read-only Python 3 tool on Linux to check a compact Paper backup before restore.
+
+1. Stop Paper and all other writers. Keep the source frozen through fingerprinting
+   and copying. Capture the native store, owner marker, sidecars and saves together.
+   Run this on the trusted source, with the server directory as the root.
+
+   ```sh
+   python3 scripts/verify_native_capture.py fingerprint /srv/paper
+   ```
+
+2. Record the printed SHA-256 with the server identity and capture time in a
+   separately protected backup catalog. Retain that record outside the backup.
+   Never establish the expected digest from the candidate restore.
+3. Set `EXPECTED` from the trusted record for that capture. Check an isolated,
+   frozen copy before using it, keeping the original intact.
+
+   ```sh
+   python3 scripts/verify_native_capture.py verify /restore/paper --expected-sha256 "$EXPECTED"
+   ```
+
+| Verify exit | Meaning |
+| --- | --- |
+| 0 | Covered files match and no recognized sidecar is present. Continue recovery review. |
+| 1 | The digest differs. Keep the set offline. |
+| 2 | Invalid input or a capture that could not be safely checked. Keep the set offline. |
+| 3 | Bytes match but SQLite sidecars require a hold. Preserve them with the database. |
+
+Fingerprinting includes `lanterns.db-wal`, `lanterns.db-shm` and
+`lanterns.db-journal` when present. Never remove them to clear a hold. If the
+trusted record is missing, the backup remains unverified. A match cannot prove
+the source was quiescent, consistent or valid. This check neither opens SQLite
+nor parses player data, and it never authorizes startup or compensation.
+
+Coverage includes every regular file under `world/` and
+`plugins/InfernoLantern/native-runtime/`. Other trees, file metadata and empty
+directories are outside the digest. Check separately for any external saves.
+The tool requires nonempty `lanterns.db`, `lanterns.db.owner`, `world/level.dat`,
+a UUID-named `.dat` in `world/players/data/` and at least one nonempty region
+file in each of `world/dimensions/minecraft/overworld/{region,entities}/`.
+Symlinks, hardlinked files, special files and detected changes fail the check.
+Limits are 100,000 entries including directories, 256 GiB total file content,
+64 path components and 4,096 bytes per relative path.
+
+For independent verification, start SHA-256 with the ASCII bytes of
+`InfernoLantern/native-capture/v1` followed by one zero byte. In ascending
+raw Linux path byte order, append each root-relative path's byte length as a
+four-byte big-endian integer, the path bytes (slash separators, no leading
+`./`) and the raw 32-byte SHA-256 of that file. Use the resulting digest as
+64 lowercase hexadecimal digits.
+
 ## Offline journal inspection
 
 Run the developer tool on an isolated copy of a stopped server's native store
