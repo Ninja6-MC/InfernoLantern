@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,6 +57,140 @@ class NativePortableCustodyTest {
     private static final RepairPayment PAYMENT = new RepairPayment(ACTOR, SESSION, 8, "minecraft:iron_ingot", 1,
             new ResourceBytes(new byte[]{1, 1}), new ResourceBytes(new byte[]{1}), new ResourceBytes(new byte[]{1}));
     @TempDir Path directory;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void settledExpandedHistoryMatchesAfterEveryReopen(boolean adminRecovery) throws Exception {
+        var file = directory.resolve("lanterns.db");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        UUID towerId;
+        Operation placement, expanded;
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        try {
+            towerId = awardForRepair(repo, 1).tower();
+            placement = completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, true);
+            expanded = completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", false));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, checkpoint::complete);
+        try {
+            var saved = get(checkpoint);
+            assertEquals(placement, saved.placed().placement());
+            assertEquals(expanded, saved.placed().current());
+            assertEquals(expanded.intent().after(), saved.tower().state());
+            assertEquals(3, get(reopened.structureCells(towerId)).size());
+            var exit = completeNativeStructure(reopened,
+                    expandedIntent(reopened, towerId, adminRecovery ? "ADMIN_RECOVER" : "COMPACT", false));
+            assertEquals(60_100, exit.intent().after().tower().expandAfter());
+            assertNull(exit.intent().after().tower().controller());
+            assertEquals(3, exit.intent().after().tower().hp());
+        } finally {
+            get(reopened.closeAsync());
+        }
+
+        var afterExit = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var exited = open(file, afterExit::complete);
+        try {
+            var saved = get(afterExit);
+            assertEquals(2, saved.expandedHistory().size());
+            if (adminRecovery) {
+                assertNull(saved.placed());
+                assertEquals(expanded, saved.dropped().placement().current());
+                assertEquals(STRUCTURE_EXIT_RECOVER, saved.dropped().breaking().intent().kind());
+                assertEquals(0, get(exited.structureCells(towerId)).size());
+            } else {
+                assertEquals(STRUCTURE_EXIT_COMPACT, saved.placed().current().intent().kind());
+                assertNull(saved.dropped());
+                assertEquals(1, get(exited.structureCells(towerId)).size());
+                completeNativeStructure(exited, nativeBreakIntent(exited, towerId));
+            }
+            pickUp(exited, towerId, position, GROUND, 4);
+        } finally {
+            get(exited.closeAsync());
+        }
+        var portable = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var retrieved = open(file, portable::complete);
+        try {
+            var saved = get(portable);
+            assertTrue(retrieved.resumedWorldCustody());
+            assertTrue(saved.retrieved());
+            assertEquals(4, saved.slot());
+            assertEquals(4, saved.tower().state().tower().generation());
+            assertEquals(60_100, saved.tower().state().tower().expandAfter());
+            assertEquals(towerId, saved.tower().state().tower().id());
+        } finally {
+            get(retrieved.closeAsync());
+        }
+    }
+
+    @Test void mismatchedExpandedVisualLineageHoldsBeforePaperInspection() throws Exception {
+        var file = directory.resolve("lanterns.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        try {
+            var towerId = awardForRepair(repo, 1).tower();
+            var position = new Position(WORLD, 4, 70, 4, "NORTH");
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, true);
+            completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", true));
+        } finally {
+            get(repo.closeAsync());
+        }
+        assertPreservedHold(file, saved -> fail("The mismatched visual must not reach the witness"));
+    }
+
+    private static Intent expandedIntent(SqliteRepository repo, UUID towerId, String action, boolean corruptVisual)
+            throws Exception {
+        var before = get(repo.tower(towerId)).orElseThrow();
+        var current = before.state().tower();
+        var base = current.position();
+        var baseCell = new Cell(base.world(), base.x(), base.y(), base.z());
+        var baseBlock = before.state().components().getFirst();
+        var priorVisual = before.state().components().getLast();
+        var operation = UUID.randomUUID();
+        boolean expand = action.equals("EXPAND");
+        boolean drop = action.equals("ADMIN_RECOVER");
+        boolean timed = !expand;
+        String kind = expand ? "structure-expand" : drop ? STRUCTURE_EXIT_RECOVER : STRUCTURE_EXIT_COMPACT;
+        var form = expand ? Form.EXPANDED : drop ? Form.GROUND : Form.COMPACT;
+        var tower = new Tower(towerId, current.variantId(), current.hp(), current.maximumHp(),
+                form, current.generation() + (drop ? 1 : 0), current.deploymentRevision() + 1, expand ? ACTOR : null,
+                drop ? null : base, current.light(), current.defence(), current.expandAfter(), current.repairAfter());
+        var nextVisual = new Component("visual.0", ComponentKind.ENTITY, base.world(), base.x(), base.y(), base.z(),
+                null, null, UUID.randomUUID(), "minecraft:armor_stand");
+        var expected = new ArrayList<Component>();
+        var captured = new LinkedHashMap<Cell, String>();
+        captured.put(baseCell, baseBlock.expectedState());
+        if (!drop) expected.add(baseBlock);
+        if (expand) {
+            for (int offset = 1; offset <= 2; offset++) {
+                var clearance = new Cell(base.world(), base.x(), base.y() + offset, base.z());
+                expected.add(new Component("cell." + offset, ComponentKind.BLOCK, clearance.world(),
+                        clearance.x(), clearance.y(), clearance.z(), "minecraft:air", "minecraft:air", null, null));
+                captured.put(clearance, "minecraft:air");
+            }
+        }
+        var anchor = anchor(base);
+        var ground = drop ? new Ground(UUID.randomUUID(), anchor.world(), anchor.chunkX(), anchor.chunkZ(), operation, "active") : null;
+        var helmet = Base64.getEncoder().encodeToString(HELMET.copy());
+        var policy = new Policy(1, 1, 60_000, 90, drop);
+        String priorHelmet = corruptVisual ? "AA==" : helmet;
+        var original = new Document(1, "Request[operation=" + operation + ", tower=" + towerId + ", rowVersion="
+                + before.rowVersion() + ", generation=" + current.generation() + ", revision=" + current.deploymentRevision()
+                + ", actor=" + ACTOR + ", session=" + SESSION + ", action=" + action + ", base=" + base + ", policy=" + policy
+                + "]\nSource=none;captured=" + captured + ";blocks=" + expected + ";visualTemplates="
+                + (drop ? List.of() : List.of(helmet)) + ";beforeVisuals=[" + priorVisual.entity() + ":" + priorHelmet
+                + "];stagedVisuals=" + (drop ? List.of() : List.of(nextVisual.entity()))
+                + ";stagedGround=" + (drop ? ground.entity() : "none"));
+        if (!drop) expected.add(nextVisual);
+        var effects = timed ? RecoveryEnvelope.timedStructure(kind, anchor, original, 60_000)
+                : RecoveryEnvelope.structure(kind, anchor, original, null);
+        return new Intent(operation, towerId, before.rowVersion(), current.generation(), current.deploymentRevision(),
+                kind, new State(tower, ground, expected), effects);
+    }
 
     @Test void reopensAwardOnlyAndPreservesIdempotence() throws Exception {
         var file = directory.resolve("lanterns.db");
@@ -1705,7 +1840,12 @@ class NativePortableCustodyTest {
     }
 
     private static CampaignDelivery awardForRepair(SqliteRepository repo) throws Exception {
+        return awardForRepair(repo, 50);
+    }
+
+    private static CampaignDelivery awardForRepair(SqliteRepository repo, int threshold) throws Exception {
         var variant = variant();
+        variant.put("expansion-hp-percent", threshold);
         variant.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 0));
         var candidate = CatalogConfig.parse(config(Map.of("test", variant)));
         var definition = CatalogCodec.definition(candidate.variants().get("test"));
@@ -1909,7 +2049,9 @@ class NativePortableCustodyTest {
         var admitted = get(repo.beginStructureIntent(intent, 1));
         var applied = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
                 Phase.EFFECTS_APPLIED, "Effect verified"));
-        return get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit()));
+        return timedStructureExit(intent.kind())
+                ? get(repo.completeStructureExit(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit(), () -> 100))
+                : get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit()));
     }
 
     private static void place(SqliteRepository repo, UUID towerId, Position position, ResourceBytes source, int slot) throws Exception {

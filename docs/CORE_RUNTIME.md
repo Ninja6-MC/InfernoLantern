@@ -137,8 +137,10 @@ never waits on the Paper thread for SQL or reload authorization.
 Enable the native catalog and configure a direct Java pack mode. Then add the
 following settings under `native-catalog`. The variant must be active in the
 published catalog, and the named, enabled plugin must register exactly one
-`PaperNativeAccess.PhysicalAccess` service for the base and drop clearance when
-placing or breaking, and for any restoration of the base.
+`PaperNativeAccess.PhysicalAccess` service. The runtime checks the base and
+drop clearance for placement and break, and the affected footprint for
+expansion, compaction and expanded recovery. The provider must also be able to
+authorize restoration of the cells changed by a transition.
 
 ```yaml
 compact-gameplay:
@@ -163,17 +165,28 @@ Break the compact base and walk over its drop. The same tower identity advances
 from portable to compact to ground and back to portable. The retrieved item
 can be placed again, including after a clean restart.
 
+Right-click a placed base with an unmarked hand item to open its controls.
+The **Expand lantern** button requires the configured HP threshold, expired
+cooldown or approved session override, current permissions and available
+clearance. The declared variant geometry defines the full clearance in the
+placement orientation, including air cells. For this runtime it must fit
+inside one loaded chunk. A successful expansion replaces the visual and
+assigns the player as controller. The **Compact lantern** button returns the
+tower to its base, clears the controller and starts the expansion cooldown.
+The controls bind to the tower revision shown when the menu opens.
+Direct breaking of an expanded base requires the existing explicit admin
+session override and delivers one ground item.
+
 Ground lanterns survive fire and lava and expire normally by default. Set
 `survives-fire-lava: false` to allow lethal heat damage, or `despawns: false`
 to keep ground lanterns from expiring. The settings are independent. Choose
 them before awarding the lantern. Startup checks the policy associated with
 existing custody and holds when the configuration differs.
 
-Clean restart admission covers a settled compact placement, a settled
-structure-break drop, and a portable item in its exact recorded player slot.
-For a placed lantern, startup checks the
-original reservation, the expected base block, and the exact saved visual and
-helmet. The placer’s saved inventory must have no copy of that lantern. The
+Clean restart admission covers settled compact or expanded placement, a
+settled structure-break or expanded recovery drop, and a portable item in its
+exact recorded player slot. For a placed lantern, startup checks the
+reservations, recorded footprint and exact saved visual and helmet. The placer’s saved inventory must have no copy of that lantern. The
 startup uses the saved catalog configuration and rechecks the placed evidence
 before enabling gameplay. The player can then break and retrieve the same
 lantern. Startup checks that each placement consumed the exact item
@@ -200,6 +213,8 @@ The 20-record physical custody inspection bound includes up to 16 compensated
 placements. Proven no-write award cancellations remain in the journal and do
 not consume that physical history capacity. The runtime admits a new
 placement only if the remaining journal capacity can hold a full cycle.
+The separate expansion history budget reserves space for an exit when
+admitting an expansion.
 Leave the portable item in its recorded slot before stopping. A restart with
 an unacknowledged delivery, a moved portable item, or uncertain evidence holds
 the store for review. The compact runtime can
@@ -216,9 +231,9 @@ compact mode, and the existing cascade holds incompatible persisted state.
 | Route | Current boundary |
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
-| Item lifecycle, placement and recovery | Compact Java mode covers repeated place, break, pickup, and verified compact, break-drop, and portable restarts. Other lifecycle paths require their native owners and matching save evidence. |
+| Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
 | Switches, lighting, combat, blasts and pistons | Requires loaded component, protection-provider and owner registration. |
-| Repair, health view and campaign awards | One Java campaign award is supported in compact mode. Repair and the health view still require native menu/session routing. |
+| Repair, health view and campaign awards | One Java campaign award and a compact health and repair quote are supported. Player-facing payment remains pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
 

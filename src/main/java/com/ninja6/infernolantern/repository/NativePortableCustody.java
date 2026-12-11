@@ -3,6 +3,8 @@ package com.ninja6.infernolantern.repository;
 import com.ninja6.infernolantern.catalog.CatalogCodec;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
+import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
+import com.ninja6.infernolantern.structure.StructureLifecycle;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -15,19 +17,27 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 
-/** Read-only expectation for the single-award compact lifecycle. */
+/** Read-only expectation for the native single-award structure lifecycle. */
 public final class NativePortableCustody {
     private static final List<String> COMPACT_CYCLE = List.of("structure-place", "structure-break", "item-pickup");
     private static final int MAX_COMPENSATED_PLACEMENTS = 16;
     private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
+    private static final int MAX_EXPANDED_HISTORY = 16;
+    private static final String EXPAND = "structure-expand";
+    private static final Set<String> EXPANDED_TRANSITIONS = Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER);
     private static final int MAX_REPAIR_HISTORY = 16;
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
@@ -50,7 +60,12 @@ public final class NativePortableCustody {
                         RecoveryEnvelope.Inventory placementSource, RecoveryEnvelope.Inventory pickupSource) {}
 
     /** The final completed placement, its consumed item, and its staged stand helmet. */
-    public record Placed(Operation placement, RecoveryEnvelope.Inventory source, ResourceBytes helmet) {}
+    public record Placed(Operation placement, RecoveryEnvelope.Inventory source, ResourceBytes helmet,
+                         Operation current, ResourceBytes compactHelmet) {
+        Placed(Operation placement, RecoveryEnvelope.Inventory source, ResourceBytes helmet) {
+            this(placement, source, helmet, placement, helmet);
+        }
+    }
 
     /** The final completed break and the compact placement that it restored. */
     public record SettledDrop(Placed placement, Operation breaking) {}
@@ -73,12 +88,14 @@ public final class NativePortableCustody {
     public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
                              List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles,
                              Placed placed, SettledDrop dropped, InterruptedPickup interruptedPickup,
-                             List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair) {
+                             List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair,
+                             List<Operation> expandedHistory) {
         public Checkpoint {
             history = List.copyOf(history);
             rollbacks = List.copyOf(rollbacks);
             cycles = List.copyOf(cycles);
             pickupRollbacks = List.copyOf(pickupRollbacks);
+            expandedHistory = List.copyOf(expandedHistory);
         }
 
         public boolean retrieved() {
@@ -122,11 +139,15 @@ public final class NativePortableCustody {
         if (generation == 0) return false;
         int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
         boolean loss = step == COMPACT_CYCLE.size() - 1 && ITEM_LOSS.equals(intent.kind());
-        if (!loss && !COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
+        boolean expandedTurn = EXPANDED_TRANSITIONS.contains(intent.kind());
+        if (before.tower().form() == Form.EXPANDED && !expandedTurn
+                || !expandedTurn && !loss && !COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
         var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
         return recipe != null && RecoveryEnvelope.supports(shape, recipe)
-                && (!loss || admitsGroundLoss(connection, intent, before, recipe)) && hasPhysicalRoom(connection, step);
+                && (!loss || admitsGroundLoss(connection, intent, before, recipe))
+                && (!expandedTurn || hasExpandedRoom(connection, intent.kind()))
+                && hasPhysicalRoom(connection, step);
     }
 
     /** Called only inside witnessed repair admission, before the matching escrow is inserted. */
@@ -158,8 +179,28 @@ public final class NativePortableCustody {
                 || !intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))) return false;
         var breaking = SqliteRepository.loadOperation(connection, ground.deliveryOperation());
         return breaking != null && breaking.phase() == Phase.COMPLETE && breaking.rowVersion() == 2
-                && "structure-break".equals(breaking.intent().kind()) && VERIFIED_STRUCTURE.equals(breaking.evidence())
+                && isGroundExit(breaking.intent().kind()) && VERIFIED_STRUCTURE.equals(breaking.evidence())
                 && before.equals(breaking.intent().after());
+    }
+
+    private static boolean isGroundExit(String kind) {
+        return "structure-break".equals(kind) || STRUCTURE_EXIT_RECOVER.equals(kind);
+    }
+
+    private static boolean hasExpandedRoom(Connection connection, String kind) throws SQLException {
+        // Reserve an exit and one compensated exit attempt before starting an expansion.
+        try (var query = connection.prepareStatement("""
+                SELECT count(*)
+                FROM (SELECT 1 FROM operations WHERE kind IN (?, ?, ?) LIMIT ?)
+                """)) {
+            query.setString(1, EXPAND);
+            query.setString(2, STRUCTURE_EXIT_COMPACT);
+            query.setString(3, STRUCTURE_EXIT_RECOVER);
+            query.setInt(4, MAX_EXPANDED_HISTORY);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && rows.getInt(1) <= MAX_EXPANDED_HISTORY - (EXPAND.equals(kind) ? 3 : 1);
+            }
+        }
     }
 
     /** Reserve room for all remaining physical steps before changing custody. */
@@ -167,13 +208,15 @@ public final class NativePortableCustody {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
-                      WHERE kind<>? AND NOT (phase='ROLLED_BACK' AND (kind=? OR (kind=? AND evidence=?))) LIMIT ?)
+                      WHERE kind NOT IN (?,?,?) AND NOT (phase='ROLLED_BACK' AND (kind=? OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, RepairPayment.KIND);
-            query.setString(2, CampaignDelivery.KIND);
-            query.setString(3, ITEM_PICKUP);
-            query.setString(4, PICKUP_ROLLBACK);
-            query.setInt(5, MAX_PHYSICAL_HISTORY);
+            query.setString(2, EXPAND);
+            query.setString(3, STRUCTURE_EXIT_COMPACT);
+            query.setString(4, CampaignDelivery.KIND);
+            query.setString(5, ITEM_PICKUP);
+            query.setString(6, PICKUP_ROLLBACK);
+            query.setInt(7, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -227,7 +270,7 @@ public final class NativePortableCustody {
                 require("GROUND".equals(form) || "COMPACT".equals(form));
                 uuid(row, "active_operation");
             } else {
-                require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form) || "GROUND".equals(form))
+                require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form) || "EXPANDED".equals(form) || "GROUND".equals(form))
                         && row.getObject("active_operation") == null);
             }
             require(row.getObject("hp") instanceof Number && row.getObject("maximum_hp") instanceof Number);
@@ -238,8 +281,9 @@ public final class NativePortableCustody {
         var tower = SqliteRepository.loadTower(connection, towerId);
         require(tower != null && tower.mutationReady() != pendingRecovery);
         boolean compact = tower.state().tower().form() == Form.COMPACT;
+        boolean expanded = tower.state().tower().form() == Form.EXPANDED;
         boolean grounded = tower.state().tower().form() == Form.GROUND;
-        if (!compact) requireNoSpatialState(connection);
+        if (!compact && !expanded) requireNoSpatialState(connection);
         verifyGroundRow(connection, tower);
         var award = readAward(connection);
         boolean pending = tower.state().tower().form() == Form.LOST;
@@ -252,6 +296,10 @@ public final class NativePortableCustody {
                 0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
         var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows);
         if (pending) return Optional.empty();
+
+        if (!journal.expandedHistory().isEmpty()) {
+            return Optional.of(verifyExpandedHistory(connection, tower, journal, award, dormant));
+        }
 
         var history = journal.completed();
         var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
@@ -296,7 +344,7 @@ public final class NativePortableCustody {
             }
         }
         return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed, dropped,
-                journal.interruptedPickup(), journal.pickupRollbacks(), journal.interruptedRepair()));
+                journal.interruptedPickup(), journal.pickupRollbacks(), journal.interruptedRepair(), List.of()));
     }
 
     private static boolean includesEntity(State state, UUID entity) {
@@ -426,6 +474,238 @@ public final class NativePortableCustody {
         return List.copyOf(cycles);
     }
 
+    private static Checkpoint verifyExpandedHistory(Connection connection, TowerSnapshot tower, History journal,
+                                                    Award award, State dormant) throws Exception {
+        var history = journal.completed();
+        var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
+        require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
+        var ordered = new ArrayList<>(history.subList(1, history.size()));
+        for (var operation : journal.expandedHistory()) {
+            if (operation.phase() != Phase.COMPLETE || !STRUCTURE_EXIT_RECOVER.equals(operation.intent().kind()))
+                ordered.add(operation);
+        }
+        ordered.sort(Comparator.comparingLong(op -> op.intent().expectedRowVersion()));
+
+        var cycles = new ArrayList<Cycle>();
+        var seenEntities = new HashSet<UUID>();
+        Placed placed = null;
+        Operation broken = null;
+        for (var op : ordered) {
+            switch (op.intent().kind()) {
+                case "structure-place" -> {
+                    require(placed == null);
+                    placed = verifySettledPlacement(op);
+                    require(addEntityIds(seenEntities, op.intent().after()));
+                    if (cycles.isEmpty()) require(placed.source().bytes().equals(delivery.active()));
+                }
+                case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, "structure-break" -> {
+                    require(placed != null && broken == null);
+                    var visual = verifyStructureChange(op, placed);
+                    require(addEntityIds(seenEntities, op.intent().after()));
+                    if (op.phase() == Phase.COMPLETE) {
+                        if (visual == null) {
+                            broken = op;
+                        } else {
+                            placed = new Placed(placed.placement(), placed.source(), visual, op, placed.compactHelmet());
+                        }
+                    }
+                }
+                case ITEM_PICKUP -> {
+                    require(placed != null && broken != null);
+                    var pick = shape(op);
+                    var drop = broken.intent().after().ground();
+                    require(pick.inventory() != null && pick.inventory().slot() < 36
+                            && pick.anchor().equals(new Anchor(
+                                    drop.world(), drop.chunkX(), drop.chunkZ())));
+                    cycles.add(new Cycle(placed.placement(), broken, op, placed.source(), pick.inventory()));
+                    placed = null;
+                    broken = null;
+                }
+                default -> throw new IOException("Unsupported native operation");
+            }
+        }
+
+        var pickup = cycles.isEmpty() ? null : cycles.getLast().pickupSource();
+        UUID holder = pickup == null ? delivery.recipient() : pickup.actor();
+        int slot = pickup == null ? delivery.slot() : pickup.slot();
+        for (var rollback : journal.rollbacks()) {
+            require(addEntityIds(seenEntities, rollback.intent().after()));
+            var source = verifyPlacementRollback(rollback, delivery);
+            if (rollback.before().tower().generation() == tower.state().tower().generation()) {
+                holder = source.actor();
+                slot = source.slot();
+            }
+        }
+        if (placed != null) {
+            holder = placed.source().actor();
+            slot = placed.source().slot();
+        }
+        boolean isPlaced = tower.state().tower().position() != null;
+        require(isPlaced == (placed != null && broken == null)
+                && (tower.state().ground() != null) == (broken != null));
+        if (isPlaced) {
+            var expectedCells = new HashSet<>(blocks(tower.state()).keySet());
+            require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new).equals(expectedCells));
+        }
+        var dropped = broken == null ? null : new SettledDrop(placed, broken);
+        return new Checkpoint(holder, slot, pickup == null ? delivery.active() : pickup.bytes(), tower, history,
+                journal.rollbacks(), List.copyOf(cycles), isPlaced ? placed : null, dropped, journal.interruptedPickup(),
+                journal.pickupRollbacks(), journal.interruptedRepair(), journal.expandedHistory());
+    }
+
+    private static boolean addEntityIds(Set<UUID> seen, State state) {
+        return state.components().stream().filter(c -> c.kind() == ComponentKind.ENTITY)
+                .allMatch(c -> seen.add(c.entity())) && (state.ground() == null || seen.add(state.ground().entity()));
+    }
+
+    /** Compare the recorded capture against the exact manifest and previously vouched visual. */
+    private static ResourceBytes verifyStructureChange(Operation op, Placed previous) throws IOException {
+        var after = op.intent().after();
+        var before = op.before();
+        var base = before.tower().position();
+        var original = previous.current().intent().after();
+        require(base != null && original.components().equals(before.components()));
+        var context = RecoveryEnvelope.decode(op.intent().effects()).orElseThrow(IOException::new);
+        boolean complete = op.phase() == Phase.COMPLETE;
+        require((complete ? VERIFIED_STRUCTURE : COMPENSATED).equals(op.evidence()) && context.inventory() == null);
+        String kind = op.intent().kind();
+        String action = switch (kind) {
+            case EXPAND -> "EXPAND";
+            case STRUCTURE_EXIT_COMPACT -> "COMPACT";
+            case STRUCTURE_EXIT_RECOVER -> "ADMIN_RECOVER";
+            case "structure-break" -> "BREAK";
+            default -> throw new IOException("Unsupported structure transition");
+        };
+        require(RecoveryEnvelope.supports(provisionalExit(op, context, complete), context));
+        String evidence = context.original().content();
+        int separator = evidence.indexOf('\n');
+        require(separator > 0);
+        String request = evidence.substring(0, separator);
+        UUID actor = verifyStructureRequest(request, op.intent(), action, base);
+        var policy = STRUCTURE_POLICY.matcher(request.substring(request.indexOf(", policy=Policy[")));
+        require(policy.matches());
+        long duration = Long.parseLong(policy.group(2));
+        boolean override = Boolean.parseBoolean(policy.group(4));
+        if (EXPAND.equals(kind)) {
+            double percent = Double.parseDouble(policy.group(1));
+            require(actor.equals(after.tower().controller()) && Double.isFinite(percent) && percent > 0 && percent <= 100
+                    && StructureLifecycle.hasExpansionHealth(before.tower(), percent)
+                    && (override || Long.parseLong(policy.group(3)) >= before.tower().expandAfter()));
+        }
+        if (timedStructureExit(kind)) {
+            require(context.exitCooldownMillis() != null && context.exitCooldownMillis() == duration);
+            require(STRUCTURE_EXIT_RECOVER.equals(kind) ? override
+                    : override || actor.equals(before.tower().controller()));
+        }
+
+        var priorBlocks = blocks(before);
+        var captured = new LinkedHashMap<Cell, String>();
+        priorBlocks.forEach((cell, component) -> {
+            if (!component.originalState().equals(component.expectedState()))
+                captured.put(cell, component.expectedState());
+        });
+        var oldVisual = visual(before, base);
+        String oldHelmet = Base64.getEncoder().encodeToString(previous.helmet().copy());
+        var now = blocks(after);
+        Component newVisual = null;
+        if (after.ground() == null) {
+            require(base.equals(after.tower().position()));
+            newVisual = visual(after, base);
+            var anchor = new Cell(base.world(), base.x(), base.y(), base.z());
+            require(now.containsKey(anchor) && now.get(anchor).equals(priorBlocks.get(anchor)));
+            if (after.tower().form() == Form.EXPANDED) verifyExpandedBox(base, now.keySet());
+            else require(now.size() == 1);
+            for (var entry : now.entrySet()) {
+                var next = entry.getValue();
+                var old = priorBlocks.get(entry.getKey());
+                if (!entry.getKey().equals(anchor)) {
+                    require(next.originalState().equals(next.expectedState())
+                            && (NATIVE_PLACEMENT_TERRAIN.contains(next.originalState())
+                                || "minecraft:water[level=0]".equals(next.originalState())));
+                }
+                captured.put(entry.getKey(), old != null && !old.originalState().equals(old.expectedState())
+                        ? old.expectedState() : next.originalState());
+            }
+        }
+        String prefix = "Source=none;captured=" + captured + ";blocks=" + now.values().stream().toList()
+                + ";visualTemplates=[";
+        String suffix = "];beforeVisuals=[" + oldVisual.entity() + ":" + oldHelmet + "];stagedVisuals="
+                + (newVisual == null ? "[];stagedGround=" + after.ground().entity()
+                                    : "[" + newVisual.entity() + "];stagedGround=none");
+        String physical = evidence.substring(separator + 1);
+        require(physical.startsWith(prefix) && physical.endsWith(suffix)
+                && physical.length() >= prefix.length() + suffix.length());
+        String encoded = physical.substring(prefix.length(), physical.length() - suffix.length());
+        if (newVisual == null) {
+            require(encoded.isEmpty());
+            return null;
+        }
+        require(!encoded.isEmpty());
+        byte[] helmet = Base64.getDecoder().decode(encoded);
+        require(Base64.getEncoder().encodeToString(helmet).equals(encoded));
+        return new ResourceBytes(helmet);
+    }
+
+    private static final Pattern STRUCTURE_POLICY = Pattern.compile(
+            ", policy=Policy\\[revision=[0-9]+, expansionPercent=([^,]+), cooldownMillis=([0-9]+), now=([0-9]+), explicitOverride=(true|false)\\]\\]");
+
+    private static Operation provisionalExit(Operation op, RecoveryEnvelope.Context context, boolean complete)
+            throws IOException {
+        if (!timedStructureExit(op.intent().kind()) || !complete) return op;
+        var intent = op.intent();
+        var after = intent.after();
+        var tower = after.tower();
+        Long duration = context.exitCooldownMillis();
+        require(duration != null && (duration == 0 ? tower.expandAfter() == 0 : tower.expandAfter() >= duration));
+        var provisional = new Tower(tower.id(), tower.variantId(), tower.hp(), tower.maximumHp(), tower.form(),
+                tower.generation(), tower.deploymentRevision(), tower.controller(), tower.position(), tower.light(),
+                tower.defence(), op.before().tower().expandAfter(), tower.repairAfter());
+        var pending = new Intent(intent.id(), intent.towerId(), intent.expectedRowVersion(), intent.expectedGeneration(),
+                intent.expectedDeploymentRevision(), intent.kind(), new State(provisional, after.ground(), after.components()),
+                intent.effects());
+        return new Operation(pending, op.before(), op.phase(), op.rowVersion(), op.evidence());
+    }
+
+    private static Map<Cell, Component> blocks(State state) throws IOException {
+        var components = state.components().stream().filter(c -> c.kind() == ComponentKind.BLOCK).toList();
+        var byCell = new LinkedHashMap<Cell, Component>();
+        var byId = components.stream().collect(Collectors.toMap(Component::id, component -> component));
+        for (int i = 0; i < components.size(); i++) {
+            var block = byId.get("cell." + i);
+            require(block != null && byCell.put(new Cell(block.world(), block.x(), block.y(), block.z()), block) == null);
+        }
+        return byCell;
+    }
+
+    private static Component visual(State state, Position base) throws IOException {
+        var entities = state.components().stream().filter(c -> c.kind() == ComponentKind.ENTITY).toList();
+        require(entities.size() == 1);
+        var visual = entities.getFirst();
+        require("visual.0".equals(visual.id()) && "minecraft:armor_stand".equals(visual.entityType())
+                && visual.world().equals(base.world()) && visual.x() == base.x() && visual.y() == base.y()
+                && visual.z() == base.z());
+        return visual;
+    }
+
+    private static void verifyExpandedBox(Position base, Set<Cell> cells) throws IOException {
+        long width = cells.stream().mapToInt(Cell::x).max().orElseThrow() - (long) cells.stream().mapToInt(Cell::x).min().orElseThrow() + 1;
+        long height = cells.stream().mapToInt(Cell::y).max().orElseThrow() - (long) base.y() + 1;
+        long depth = cells.stream().mapToInt(Cell::z).max().orElseThrow() - (long) cells.stream().mapToInt(Cell::z).min().orElseThrow() + 1;
+        require(width <= 16 && depth <= 16 && height > 0 && height <= MAX_COMPONENTS
+                && height * width * depth == cells.size());
+        for (Cell cell : cells) {
+            require(cell.world().equals(base.world()) && cell.y() >= base.y()
+                    && cell.x() >> 4 == base.x() >> 4 && cell.z() >> 4 == base.z() >> 4);
+            require(switch (base.orientation()) {
+                case "NORTH" -> cell.x() >= base.x() && cell.z() >= base.z();
+                case "EAST" -> cell.x() <= base.x() && cell.z() >= base.z();
+                case "SOUTH" -> cell.x() <= base.x() && cell.z() <= base.z();
+                case "WEST" -> cell.x() >= base.x() && cell.z() <= base.z();
+                default -> false;
+            });
+        }
+    }
+
     private static Award readAward(Connection connection) throws Exception {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM awards LIMIT 2")) {
@@ -481,12 +761,13 @@ public final class NativePortableCustody {
     }
 
     private record History(List<Operation> completed, List<Operation> rollbacks, InterruptedPickup interruptedPickup,
-                           List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair) {}
+                           List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair, List<Operation> expandedHistory) {}
 
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant,
                                        boolean pendingRecovery, int repairEscrows) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
+        var expandedHistory = new ArrayList<Operation>();
         var pickupRollbacks = new ArrayList<InterruptedPickup>();
         var pickupRollbackGenerations = new HashSet<Long>();
         InterruptedPickup interrupted = null;
@@ -505,10 +786,10 @@ public final class NativePortableCustody {
                 while (rows.next()) {
                     require(interrupted == null && interruptedRepair == null);
                     int index = operations.size();
-                    int step = (index - 1) % COMPACT_CYCLE.size();
+                    int step = (int) ((state.tower().generation() - 1) % COMPACT_CYCLE.size());
                     long receiptVersion = integer(rows, "row_version");
                     if (RepairPayment.KIND.equals(rows.getObject("kind"))) {
-                        require(step == 1 && ++repairs <= repairEscrows
+                        require(step == 1 && state.tower().form() == Form.COMPACT && ++repairs <= repairEscrows
                                 && tower.state().tower().id().equals(uuid(rows, "tower_id")));
                         int effectsVersion = Math.toIntExact(integer(rows, "effects_version"));
                         require(effectsVersion == 3 || effectsVersion == RepairPayment.FENCED_VERSION);
@@ -524,7 +805,23 @@ public final class NativePortableCustody {
                         }
                         continue;
                     }
+                    String actualKind = text(rows, "kind");
+                    if (EXPANDED_TRANSITIONS.contains(actualKind)) {
+                        require(expandedHistory.size() < MAX_EXPANDED_HISTORY);
+                        var op = readOperation(connection, rows, timedStructureExit(actualKind) ? 3 : 2, expectedVersion);
+                        require(state.equals(op.before()) && op.rowVersion() == receiptVersion
+                                && (op.phase() == Phase.COMPLETE && receiptVersion == 2
+                                    || op.phase() == Phase.ROLLED_BACK && (receiptVersion == 2 || receiptVersion == 3)));
+                        expandedHistory.add(op);
+                        if (op.phase() == Phase.COMPLETE) {
+                            state = op.intent().after();
+                            if (STRUCTURE_EXIT_RECOVER.equals(actualKind)) operations.add(op);
+                        }
+                        expectedVersion = Math.addExact(expectedVersion, 2);
+                        continue;
+                    }
                     String kind = index == 0 ? CampaignDelivery.KIND : COMPACT_CYCLE.get(step);
+                    require(state.tower().form() != Form.EXPANDED);
                     boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
                     boolean noWrite = index == 0 && rolledBack;
                     boolean pickupRollback = ITEM_PICKUP.equals(kind) && rolledBack;
@@ -572,7 +869,7 @@ public final class NativePortableCustody {
         }
         boolean pending = award.status() == AwardStatus.PENDING;
         int finalStep = switch (tower.state().tower().form()) {
-            case COMPACT -> 1;
+            case COMPACT, EXPANDED -> 1;
             case GROUND -> 2;
             default -> 0;
         };
@@ -582,7 +879,7 @@ public final class NativePortableCustody {
         require(tower.state().equals(state) && expectedVersion == tower.rowVersion()
                 && pendingRecovery == (interrupted != null || interruptedRepair != null)
                 && repairs == repairEscrows);
-        return new History(operations, rollbacks, interrupted, pickupRollbacks, interruptedRepair);
+        return new History(operations, rollbacks, interrupted, pickupRollbacks, interruptedRepair, expandedHistory);
     }
 
     /** Payment was independently witnessed at settlement. Later valid inventory movement does not change that receipt. */

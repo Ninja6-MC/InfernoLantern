@@ -205,7 +205,8 @@ public final class SqliteRepository {
                             // A matching remainder cannot prove final authorization. Keep the immutable hold.
                             hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
                         }else{
-                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
+                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null
+                                    ||!checkpoint.expandedHistory().isEmpty());
                             validateStoredRows();
                             return new StartupInspection(null,pending?checkpoint:null);
                         }

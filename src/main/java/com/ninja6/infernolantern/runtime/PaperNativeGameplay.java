@@ -70,7 +70,7 @@ public final class PaperNativeGameplay implements AutoCloseable {
         items = new ItemLifecycle(repository, scheduler);
         ground = new PaperGroundItems(plugin, repository, items, scheduler, variant -> groundPolicy, false);
         compact = new PaperCompactLanterns(plugin, repository, scheduler, catalog, sessions, ground,
-                this::javaReady, this::appearance, (player, action, before, target, restoring) -> {
+                this::javaReady, variant -> appearance(definition(variant, false)), (player, action, before, target, restoring) -> {
                     var provider = protection(protectionProvider);
                     return provider != null && provider.getProvider().allowed(player, action, before, target, restoring)
                             && provider.equals(protection(protectionProvider));
@@ -111,21 +111,28 @@ public final class PaperNativeGameplay implements AutoCloseable {
     }
 
     private Definition activeDefinition(String variant) {
+        return definition(variant, true);
+    }
+
+    private Definition definition(String variant, boolean activeOnly) {
         var snapshot = catalog.current().orElse(null);
         if (snapshot == null || !catalog.isPublished(snapshot)) return null;
         var entry = snapshot.entries().get(variant);
-        return entry != null && entry.status() == VariantStatus.ACTIVE ? entry.definition() : null;
+        return entry != null && (!activeOnly || entry.status() == VariantStatus.ACTIVE) ? entry.definition() : null;
     }
 
     private boolean javaReady(Player player, String variant) {
-        var definition = activeDefinition(variant);
+        var definition = definition(variant, false);
         var delivery = packs.get();
         return ready() && definition != null && delivery != null
                 && delivery.readiness(player, PackPlan.Models.of(definition)) != null;
     }
 
     private PaperAwardInventory.Appearance appearance(String variant) {
-        var definition = activeDefinition(variant);
+        return appearance(activeDefinition(variant));
+    }
+
+    private PaperAwardInventory.Appearance appearance(Definition definition) {
         if (definition == null) return null;
         ItemStack item = new ItemStack(Material.PAPER);
         var meta = item.getItemMeta();

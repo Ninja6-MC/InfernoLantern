@@ -6,6 +6,7 @@ import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.repair.RepairService;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
@@ -37,7 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** Private read-only controls for a single observed compact base and catalog revision. */
+/** Private controls tied to the observed tower and catalog revision. */
 final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int SIZE = 27;
     private static final int HEALTH = 4;
@@ -47,12 +48,23 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int MORE = 15;
     private static final int PREVIOUS = 19;
     private static final int PAYMENT = 22;
+    private static final int TRANSITION = 24;
     private static final int NEXT = 25;
     private static final int RATES_PER_PAGE = 8;
 
     @FunctionalInterface
     interface Access {
         boolean allowed(OverrideSessions.Session actor, CatalogService.Snapshot settings, TowerSnapshot row, Cell base);
+    }
+
+    @FunctionalInterface
+    interface Transition {
+        boolean submit(Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                       TowerSnapshot row, Cell base);
+    }
+
+    record Controls(boolean repair, boolean transition) {
+        boolean available() { return repair || transition; }
     }
 
     private record Selection(int slot, String resource, int count, ResourceBytes bytes) {}
@@ -64,6 +76,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         private final CatalogService.Snapshot settings;
         private final TowerSnapshot row;
         private final Cell base;
+        private final Controls controls;
         private InventoryView view;
         private Selection selected;
         private int offered;
@@ -71,13 +84,15 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         private boolean checking;
 
         private Menu(JavaPlugin plugin, Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
-                     TowerSnapshot row, Cell base) {
+                     TowerSnapshot row, Cell base, Controls controls) {
             this.player = player;
             this.actor = actor;
             this.settings = settings;
             this.row = row;
             this.base = base;
-            inventory = plugin.getServer().createInventory(this, SIZE, line("Lantern repair"));
+            this.controls = controls;
+            String title = row.state().tower().form() == Form.COMPACT ? "Lantern repair" : "Lantern controls";
+            inventory = plugin.getServer().createInventory(this, SIZE, line(title));
         }
 
         @Override public Inventory getInventory() { return inventory; }
@@ -89,18 +104,23 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private final OverrideSessions sessions;
     private final PaperItemIdentity identity;
     private final Access access;
+    private final Access canTransition;
+    private final Transition transition;
     private final Map<UUID, Object> opening = new HashMap<>();
     private final Map<UUID, Menu> menus = new HashMap<>();
     private boolean closed;
 
     PaperCompactRepairView(JavaPlugin plugin, SqliteRepository repository, CatalogService catalog,
-                           OverrideSessions sessions, PaperItemIdentity identity, Access access) {
+                           OverrideSessions sessions, PaperItemIdentity identity, Access access,
+                           Access canTransition, Transition transition) {
         this.plugin = plugin;
         this.repository = repository;
         this.catalog = catalog;
         this.sessions = sessions;
         this.identity = identity;
         this.access = access;
+        this.canTransition = canTransition;
+        this.transition = transition;
     }
 
     void open(Player player, UUID tower, Cell base) {
@@ -115,13 +135,19 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             if (!opening.remove(actor.actor(), attempt) || player.getOpenInventory() != view
                     || !actor.id().equals(sessions.currentSession(player)) || !player.getItemOnCursor().isEmpty()) return;
             var row = failure == null ? found.orElse(null) : null;
-            if (row == null || !access.allowed(actor, settings, row, base)) {
+            if (row == null) {
+                unavailable(player);
+                return;
+            }
+            var controls = new Controls(access.allowed(actor, settings, row, base),
+                    canTransition.allowed(actor, settings, row, base));
+            if (!controls.available()) {
                 unavailable(player);
                 return;
             }
             if (player.getOpenInventory() != view || !actor.id().equals(sessions.currentSession(player))
                     || !player.getItemOnCursor().isEmpty()) return;
-            var menu = new Menu(plugin, player, actor, settings, row, base);
+            var menu = new Menu(plugin, player, actor, settings, row, base, controls);
             render(menu);
             menus.put(actor.actor(), menu);
             menu.view = player.openInventory(menu.inventory);
@@ -137,6 +163,16 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         if (denied || event.getView() != menu.view || event.getClick() != ClickType.LEFT || event.getWhoClicked() != menu.player
                 || !current(menu) || menu.checking) return;
         int raw = event.getRawSlot();
+        if (raw == TRANSITION && menu.controls.transition()) {
+            menu.checking = true;
+            owner(() -> {
+                if (!current(menu)) return;
+                dismiss(menu);
+                if (!transition.submit(menu.player, menu.actor, menu.settings, menu.row, menu.base)) unavailable(menu.player);
+            });
+            return;
+        }
+        if (!menu.controls.repair()) return;
         boolean storage = raw >= SIZE && event.getClickedInventory() instanceof PlayerInventory;
         if (!storage && (raw != LESS && raw != MORE && raw != PREVIOUS && raw != NEXT
                 || event.getCurrentItem() == null || event.getCurrentItem().isEmpty())) return;
@@ -213,7 +249,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     }
 
     private static void unavailable(Player player) {
-        player.sendActionBar(line("This lantern's repair controls are unavailable."));
+        player.sendActionBar(line("This lantern's controls are unavailable."));
     }
 
     private void owner(Runnable action) {
@@ -234,11 +270,16 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         Inventory inventory = menu.inventory;
         var tower = menu.row.state().tower();
         var definition = definition(menu);
+        boolean compact = tower.form() == Form.COMPACT;
         var remaining = StructureLifecycle.expansionHealthShortfall(tower, definition.expansionPercent());
         inventory.setItem(HEALTH, display(Material.IRON_BLOCK, "Lantern health", List.of(
                 "Health: " + number(tower.hp()) + " / " + number(tower.maximumHp()) + " HP",
                 "Expansion threshold: " + number(definition.expansionPercent()) + "%",
                 "Health needed to expand: " + number(remaining) + " HP")));
+        if (menu.controls.transition()) {
+            inventory.setItem(TRANSITION, display(Material.PISTON, compact ? "Expand lantern" : "Compact lantern", List.of()));
+        }
+        if (!menu.controls.repair()) return;
 
         var rates = rates(definition);
         var accepted = new ArrayList<String>();

@@ -222,6 +222,19 @@ class PaperStructureEffectsTest {
         assertFalse(dropped.playerPickup);
         assertEquals("minecraft:barrier",blocks.get(new Cell(worldId,4,70,4)));
     }
+    @Test void administrativeRecoveryAlsoStagesAboveTheSolidBase(){
+        var effects=new PaperStructureEffects(player,liveSession::get,(r,s)->permission,layout(),0,
+                new BlastTemplate(),GroundPolicy.DEFAULT,item->{},false);
+        var source=before();
+        var tower=new Tower(towerId,"fixture",75,100,Form.EXPANDED,2,1,actor,base,true,false,0,44);
+        var expanded=new TowerSnapshot(new State(tower,null,source.state().components()),2,null);
+        var request=new Request(UUID.randomUUID(),towerId,2,2,1,actor,session,Action.ADMIN_RECOVER,base,
+                new Policy(1,50,200,1000,true));
+        assertNotNull(effects.prepare(request,expanded));
+        assertEquals(base.y()+1.5,dropped.item.getLocation().getY());
+        assertFalse(dropped.playerPickup);
+        assertEquals("minecraft:barrier",blocks.get(new Cell(worldId,4,70,4)));
+    }
     @Test void actualBlastAdapterCancelsStageButNeverOverwritesExternalEditing(){
         var effects=new PaperStructureEffects(blastPhysical,new BlastTemplate(),GroundPolicy.DEFAULT,
                 item->fail("No item may activate"));
