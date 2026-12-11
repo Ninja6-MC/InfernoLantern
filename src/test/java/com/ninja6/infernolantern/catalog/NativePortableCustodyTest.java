@@ -402,7 +402,10 @@ class NativePortableCustodyTest {
             owner.run(); // Revalidation denies settlement after the witnessed debit.
             owner.await(); // RECONCILING committed, restore queued.
             if (cut != RestorationCut.BEFORE_RESTORE) owner.run();
-            if (cut == RestorationCut.AFTER_SAVE || cut == RestorationCut.SETTLED) owner.run();
+            if (cut == RestorationCut.AFTER_SAVE || cut == RestorationCut.SETTLED) {
+                owner.await(); // The writer may still be attaching the restoration continuation.
+                owner.run();
+            }
             boolean settled = cut == RestorationCut.SETTLED;
             if (settled) assertEquals(RepairService.Outcome.RESTORED, owner.drain(result));
             else {
