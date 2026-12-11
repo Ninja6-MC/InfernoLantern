@@ -94,6 +94,13 @@ an interrupted publication link. In catalog-only mode, pending journal phases, t
 other gameplay state and unmanaged variants hold publication and reload. A
 terminal receipt alone does not establish that the physical saves match.
 
+**Restore the native store, worlds and player files from the same stopped-server
+backup.** Keep the owner marker and any SQLite sidecars with the database.
+A compact runtime can report ready with an older player file even when that
+file reverses a settled charge or refund. If the backup set is uncertain,
+keep the server offline and preserve all copies for
+[repair recovery review](RESOURCE_REPAIR.md#restoring-backups-after-settlement).
+
 The status command distinguishes pending operations, recorded state and
 unexamined sidecars from an unavailable store with unknown evidence. Preserve
 the original files, including any sidecars and matching saves, for
