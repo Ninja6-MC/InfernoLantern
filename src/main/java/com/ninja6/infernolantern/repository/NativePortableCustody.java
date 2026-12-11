@@ -58,6 +58,9 @@ public final class NativePortableCustody {
     /** The pickup operation and the recorded player's destination slot and ground source bytes. */
     public record InterruptedPickup(Operation operation, RecoveryEnvelope.Inventory destination) {}
 
+    /** A repair with no durable authority to debit, bound to its witnessed source. */
+    public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint) {}
+
     /**
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
      * A pickup witness must derive the resulting portable item from the source and final generation.
@@ -68,7 +71,7 @@ public final class NativePortableCustody {
     public record Checkpoint(UUID holder, int slot, ResourceBytes item, TowerSnapshot tower,
                              List<Operation> history, List<Operation> rollbacks, List<Cycle> cycles,
                              Placed placed, SettledDrop dropped, InterruptedPickup interruptedPickup,
-                             List<InterruptedPickup> pickupRollbacks) {
+                             List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair) {
         public Checkpoint {
             history = List.copyOf(history);
             rollbacks = List.copyOf(rollbacks);
@@ -87,14 +90,16 @@ public final class NativePortableCustody {
         boolean matches(Checkpoint checkpoint) throws Exception;
 
         default boolean recheckInterruptedPickup(Checkpoint checkpoint) throws Exception { return false; }
+
+        default boolean recheckInterruptedRepair(Checkpoint checkpoint) throws Exception { return false; }
     }
 
     record Match(Checkpoint checkpoint) {}
 
-    static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingPickup) {
+    static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingRecovery) {
         try {
             byte[] before = fingerprint(file);
-            var checkpoint = read(connection, pendingPickup);
+            var checkpoint = read(connection, pendingRecovery);
             if ((checkpoint.isEmpty() || witness.matches(checkpoint.get())) && Arrays.equals(before, fingerprint(file)))
                 return Optional.of(new Match(checkpoint.orElse(null)));
         } catch (InterruptedException interrupted) {
@@ -122,6 +127,7 @@ public final class NativePortableCustody {
                 && before.tower().generation() > 0
                 && (before.tower().generation() - 1) % COMPACT_CYCLE.size() == 1
                 && RepairPayment.changesOnlyHp(before, intent.after())
+                && intent.effects().version() == RepairPayment.FENCED_VERSION
                 && RepairPayment.witnessedBefore(intent.effects(), escrow) != null
                 && countRepairEscrows(connection) < MAX_REPAIR_HISTORY;
     }
@@ -181,7 +187,7 @@ public final class NativePortableCustody {
         return digest.digest();
     }
 
-    static Optional<Checkpoint> read(Connection connection, boolean pendingPickup) throws Exception {
+    static Optional<Checkpoint> read(Connection connection, boolean pendingRecovery) throws Exception {
         int repairEscrows = countRepairEscrows(connection);
         require(repairEscrows <= MAX_REPAIR_HISTORY);
         try (var query = connection.createStatement()) {
@@ -201,7 +207,7 @@ public final class NativePortableCustody {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM towers LIMIT 2")) {
             if (!row.next()) {
-                require(!pendingPickup && repairEscrows == 0);
+                require(!pendingRecovery && repairEscrows == 0);
                 requireNoSpatialState(connection);
                 verifyGroundRow(connection, null);
                 verifyUnstartedAward(connection);
@@ -209,8 +215,8 @@ public final class NativePortableCustody {
             }
             towerId = uuid(row, "id");
             Object form = row.getObject("form");
-            if (pendingPickup) {
-                require("GROUND".equals(form));
+            if (pendingRecovery) {
+                require("GROUND".equals(form) || "COMPACT".equals(form));
                 uuid(row, "active_operation");
             } else {
                 require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form) || "GROUND".equals(form))
@@ -222,7 +228,7 @@ public final class NativePortableCustody {
             require(!row.next());
         }
         var tower = SqliteRepository.loadTower(connection, towerId);
-        require(tower != null && tower.mutationReady() != pendingPickup);
+        require(tower != null && tower.mutationReady() != pendingRecovery);
         boolean compact = tower.state().tower().form() == Form.COMPACT;
         boolean grounded = tower.state().tower().form() == Form.GROUND;
         if (!compact) requireNoSpatialState(connection);
@@ -236,7 +242,7 @@ public final class NativePortableCustody {
         var definition = verifyProgress(connection, award, pending ? 0 : 1, pending ? towerId : null);
         var dormant = new State(new Tower(towerId, definition.id(), 0, definition.maximumHp(), Form.LOST,
                 0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
-        var journal = readHistory(connection, tower, award, dormant, pendingPickup, repairEscrows);
+        var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows);
         if (pending) return Optional.empty();
 
         var history = journal.completed();
@@ -282,7 +288,7 @@ public final class NativePortableCustody {
             }
         }
         return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed, dropped,
-                journal.interruptedPickup(), journal.pickupRollbacks()));
+                journal.interruptedPickup(), journal.pickupRollbacks(), journal.interruptedRepair()));
     }
 
     private static boolean includesEntity(State state, UUID entity) {
@@ -467,15 +473,16 @@ public final class NativePortableCustody {
     }
 
     private record History(List<Operation> completed, List<Operation> rollbacks, InterruptedPickup interruptedPickup,
-                           List<InterruptedPickup> pickupRollbacks) {}
+                           List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair) {}
 
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant,
-                                       boolean pendingPickup, int repairEscrows) throws Exception {
+                                       boolean pendingRecovery, int repairEscrows) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
         var pickupRollbacks = new ArrayList<InterruptedPickup>();
         var pickupRollbackGenerations = new HashSet<Long>();
         InterruptedPickup interrupted = null;
+        InterruptedRepair interruptedRepair = null;
         long cancellations = 0;
         int repairs = 0;
         State state = dormant;
@@ -488,24 +495,32 @@ public final class NativePortableCustody {
                      + " FROM operations ORDER BY expected_version")) {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
-                    require(interrupted == null);
+                    require(interrupted == null && interruptedRepair == null);
                     int index = operations.size();
                     int step = (index - 1) % COMPACT_CYCLE.size();
                     long receiptVersion = integer(rows, "row_version");
                     if (RepairPayment.KIND.equals(rows.getObject("kind"))) {
                         require(step == 1 && ++repairs <= repairEscrows
                                 && tower.state().tower().id().equals(uuid(rows, "tower_id")));
-                        var repair = readOperation(connection, rows, 3, expectedVersion);
+                        int effectsVersion = Math.toIntExact(integer(rows, "effects_version"));
+                        require(effectsVersion == 3 || effectsVersion == RepairPayment.FENCED_VERSION);
+                        var repair = readOperation(connection, rows, effectsVersion, expectedVersion);
                         require(repair.rowVersion() == receiptVersion && state.equals(repair.before()));
-                        if (verifySettledRepair(connection, repair)) state = repair.intent().after();
-                        expectedVersion = Math.addExact(expectedVersion, 2);
+                        if (pendingRecovery && repair.phase() == Phase.INTENT) {
+                            require(repair.intent().id().equals(tower.activeOperation()));
+                            interruptedRepair = verifyInterruptedRepair(connection, repair);
+                            expectedVersion = Math.addExact(expectedVersion, 1);
+                        } else {
+                            if (verifySettledRepair(connection, repair)) state = repair.intent().after();
+                            expectedVersion = Math.addExact(expectedVersion, 2);
+                        }
                         continue;
                     }
                     String kind = index == 0 ? CampaignDelivery.KIND : COMPACT_CYCLE.get(step);
                     boolean rolledBack = "ROLLED_BACK".equals(rows.getObject("phase"));
                     boolean noWrite = index == 0 && rolledBack;
                     boolean pickupRollback = ITEM_PICKUP.equals(kind) && rolledBack;
-                    boolean pickupIntent = pendingPickup && ITEM_PICKUP.equals(kind) && "INTENT".equals(rows.getObject("phase"));
+                    boolean pickupIntent = pendingRecovery && ITEM_PICKUP.equals(kind) && "INTENT".equals(rows.getObject("phase"));
                     require((noWrite || pickupRollback || index + rollbacks.size() < MAX_PHYSICAL_HISTORY)
                             && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
@@ -556,18 +571,40 @@ public final class NativePortableCustody {
         require(pending ? cancellations > 0 && operations.isEmpty()
                 : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == finalStep);
         require(award.rowVersion() == 2L * cancellations + (pending ? 0 : 2));
-        require(tower.state().equals(state) && expectedVersion == tower.rowVersion() && pendingPickup == (interrupted != null)
+        require(tower.state().equals(state) && expectedVersion == tower.rowVersion()
+                && pendingRecovery == (interrupted != null || interruptedRepair != null)
                 && repairs == repairEscrows);
-        return new History(operations, rollbacks, interrupted, pickupRollbacks);
+        return new History(operations, rollbacks, interrupted, pickupRollbacks, interruptedRepair);
     }
 
     /** Payment was independently witnessed at settlement. Later valid inventory movement does not change that receipt. */
     private static boolean verifySettledRepair(Connection connection, Operation repair) throws Exception {
+        boolean restored = repair.phase() == Phase.ROLLED_BACK;
+        require((restored || repair.phase() == Phase.COMPLETE)
+                && RepairPayment.nativeTerminalVersion(repair, restored, repair.rowVersion()));
+        var escrow = verifiedRepairEscrow(connection, repair, 1, restored ? PaymentPhase.REFUNDED : PaymentPhase.COMMITTED,
+                restored ? HpPhase.NOT_APPLIED : HpPhase.APPLIED);
+        RepairPayment.decode(escrow);
+        String sourceCheckpoint = RepairPayment.witnessedBefore(repair.intent().effects(), escrow);
+        require(sourceCheckpoint != null && RepairPayment.matchesNativeReceipt(repair, restored, sourceCheckpoint));
+        return !restored;
+    }
+
+    private static InterruptedRepair verifyInterruptedRepair(Connection connection, Operation repair) throws Exception {
+        require(repair.intent().effects().version() == RepairPayment.FENCED_VERSION
+                && repair.rowVersion() == 0 && RepairPayment.UNARMED.equals(repair.evidence()));
+        var escrow = verifiedRepairEscrow(connection, repair, 0, PaymentPhase.RESERVED, HpPhase.NOT_APPLIED);
+        var payment = RepairPayment.decode(escrow);
+        String checkpoint = RepairPayment.witnessedBefore(repair.intent().effects(), escrow);
+        require(checkpoint != null);
+        return new InterruptedRepair(repair, payment, checkpoint);
+    }
+
+    private static Escrow verifiedRepairEscrow(Connection connection, Operation repair, long version,
+                                                PaymentPhase payment, HpPhase hpPhase) throws Exception {
         var intent = repair.intent();
         var tower = repair.before().tower();
-        boolean restored = repair.phase() == Phase.ROLLED_BACK;
-        require((restored || repair.phase() == Phase.COMPLETE) && RepairPayment.nativeTerminalVersion(restored, repair.rowVersion())
-                && tower.form() == Form.COMPACT && RepairPayment.changesOnlyHp(repair.before(), intent.after()));
+        require(tower.form() == Form.COMPACT && RepairPayment.changesOnlyHp(repair.before(), intent.after()));
         try (var query = connection.prepareStatement("SELECT operation_id,tower_id,deployment_revision,contributor,"
                 + "resource_format,payment,hp_phase,row_version,payload_version,typeof(resources) AS resource_type,"
                 + "length(resources) AS resource_size,CASE WHEN typeof(resources)='blob' AND length(resources) BETWEEN 1 AND ?"
@@ -577,21 +614,17 @@ public final class NativePortableCustody {
             try (var row = query.executeQuery()) {
                 require(row.next() && "blob".equals(row.getObject("resource_type"))
                         && integer(row, "resource_size") > 0 && integer(row, "resource_size") <= MAX_PAYLOAD
-                        && integer(row, "payload_version") == 1 && integer(row, "row_version") == 1
+                        && integer(row, "payload_version") == 1 && integer(row, "row_version") == version
                         && integer(row, "resource_format") == RepairPayment.RESOURCE_FORMAT);
                 var escrow = new Escrow(uuid(row, "operation_id"), uuid(row, "tower_id"), integer(row, "deployment_revision"),
                         uuid(row, "contributor"), RepairPayment.RESOURCE_FORMAT, new ResourceBytes(row.getBytes("bounded_resources")),
-                        PaymentPhase.valueOf(text(row, "payment")), HpPhase.valueOf(text(row, "hp_phase")), 1);
+                        PaymentPhase.valueOf(text(row, "payment")), HpPhase.valueOf(text(row, "hp_phase")), version);
                 require(escrow.operation().equals(intent.id()) && escrow.towerId().equals(tower.id())
                         && escrow.deploymentRevision() == tower.deploymentRevision()
-                        && escrow.payment() == (restored ? PaymentPhase.REFUNDED : PaymentPhase.COMMITTED)
-                        && escrow.hpPhase() == (restored ? HpPhase.NOT_APPLIED : HpPhase.APPLIED));
-                RepairPayment.decode(escrow);
-                String sourceCheckpoint = RepairPayment.witnessedBefore(intent.effects(), escrow);
-                require(sourceCheckpoint != null && RepairPayment.matchesNativeReceipt(repair, restored, sourceCheckpoint));
+                        && escrow.payment() == payment && escrow.hpPhase() == hpPhase);
+                return escrow;
             }
         }
-        return !restored;
     }
 
     private static InterruptedPickup verifyPickupAttempt(Operation operation, String evidence) throws IOException {

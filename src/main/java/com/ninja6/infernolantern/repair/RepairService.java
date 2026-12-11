@@ -174,9 +174,18 @@ public final class RepairService {
                                 : repository.beginRepair(p.operation, p.observed, p.settings.revision(), p.payment,
                                         admission.now(), admission.permit()))
                         .handle((operation,failure) -> {
-                            if (failure == null) return debit(p, operation);
+                            if (failure == null) return armDebit(p, operation);
                             return knownRejection(failure) ? done(Outcome.REJECTED) : quarantine(p.operation);
                         }).thenCompose(result -> result));
+    }
+
+    private CompletableFuture<Outcome> armDebit(Preview p, Operation operation) {
+        if (!repository.requiresNativeRepairDebitFence()) return debit(p, operation);
+        return scheduler.supply(anchor(p.observed.state().tower()), () -> authorize(p, false))
+                .thenCompose(admission -> admission == null ? restore(p, operation)
+                        : repository.armNativeRepairDebit(operation, admission.permit())
+                                .thenCompose(armed -> debit(p, armed)))
+                .exceptionallyCompose(failure -> quarantine(p.operation));
     }
 
     private CompletableFuture<Outcome> debit(Preview p, Operation operation) {

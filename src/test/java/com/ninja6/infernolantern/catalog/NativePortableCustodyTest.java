@@ -273,18 +273,128 @@ class NativePortableCustodyTest {
         get(open(file, saved -> saved.retrieved() && saved.tower().state().tower().hp() == 48).closeAsync());
     }
 
-    @Test void pendingWitnessedRepairHoldsWithoutUsingThePaperWitness() throws Exception {
-        var file = directory.resolve("pending-repair.db");
+    @Test void onlyTheFirstAuthorizedArmCanEnableNativeDebit() throws Exception {
+        var file = directory.resolve("armed-repair.db");
         var repo = open(file, checkpoint -> fail("Empty store"));
         try {
-            var delivery = awardForRepair(repo);
-            completeNativeStructure(repo,
-                    nativePlacementIntent(repo, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
-            beginRepair(repo, delivery.tower());
+            var pending = placedRepair(repo);
+            var id = pending.intent().id();
+            assertEquals(4, pending.intent().effects().version());
+            assertEquals(0, pending.rowVersion());
+            assertThrows(ExecutionException.class, () -> get(repo.advanceOperation(id, 0,
+                    Phase.INTENT, Phase.EFFECTS_APPLIED, "Skipped debit authorization")));
+            var revoked = permit();
+            revoked.revoke();
+            assertThrows(ExecutionException.class, () -> get(repo.armNativeRepairDebit(pending, revoked)));
+            assertEquals(pending, get(repo.operation(id)).orElseThrow());
+            var armed = get(repo.armNativeRepairDebit(pending, permit()));
+            assertEquals(Phase.INTENT, armed.phase());
+            assertEquals(1, armed.rowVersion());
+            assertEquals(pending.intent(), armed.intent());
+            assertNotEquals(pending.evidence(), armed.evidence());
+            assertThrows(ExecutionException.class, () -> get(repo.armNativeRepairDebit(pending, permit())));
+            assertThrows(ExecutionException.class, () -> get(repo.armNativeRepairDebit(armed, permit())));
+            assertEquals(armed, get(repo.operation(id)).orElseThrow());
         } finally {
             get(repo.closeAsync());
         }
-        assertPreservedHold(file, saved -> fail("Pending repair must remain on hold"), NativeStartupHold.Reason.PENDING_OPERATIONS);
+        assertPreservedHold(file, saved -> fail("An armed debit might already have run"),
+                NativeStartupHold.Reason.PENDING_OPERATIONS);
+    }
+
+    @Test void unarmedRepairRequiresTwoMatchingProofsAndRollsBackExactlyOnce() throws Exception {
+        var file = directory.resolve("unarmed-repair.db");
+        var pending = interruptedRepair(file);
+        var id = pending.intent().id();
+        var tower = pending.intent().towerId();
+        assertPreservedHold(file, saved -> false, NativeStartupHold.Reason.PENDING_OPERATIONS);
+        assertPreservedHold(file, saved -> true, NativeStartupHold.Reason.PENDING_OPERATIONS);
+        var initial = new AtomicReference<NativePortableCustody.Checkpoint>();
+        var finalCheck = new AtomicBoolean();
+        var repo = open(file, new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                assertTrue(initial.compareAndSet(null, checkpoint));
+                assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE),
+                        checkpoint.interruptedRepair());
+                assertEquals(pending.before(), checkpoint.tower().state());
+                assertEquals(id, checkpoint.tower().activeOperation());
+                assertNotNull(checkpoint.placed());
+                assertNull(checkpoint.interruptedPickup());
+                return true;
+            }
+
+            @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) {
+                assertSame(initial.get(), checkpoint);
+                return finalCheck.compareAndSet(false, true);
+            }
+        });
+        Operation rollback;
+        TowerSnapshot released;
+        Escrow escrow;
+        try {
+            assertTrue(finalCheck.get());
+            assertTrue(repo.resumedWorldCustody());
+            released = get(repo.tower(tower)).orElseThrow();
+            assertEquals(pending.before(), released.state());
+            assertTrue(released.mutationReady());
+            assertEquals(pending.intent().expectedRowVersion() + 2, released.rowVersion());
+            rollback = get(repo.operation(id)).orElseThrow();
+            assertEquals(pending.intent(), rollback.intent());
+            assertEquals(Phase.ROLLED_BACK, rollback.phase());
+            assertEquals(2, rollback.rowVersion());
+            assertTrue(rollback.evidence().startsWith("repair-native-unarmed-v1:" + REPAIR_BEFORE + ":"));
+            escrow = get(repo.escrow(id)).orElseThrow();
+            assertEquals(PaymentPhase.REFUNDED, escrow.payment());
+            assertEquals(HpPhase.NOT_APPLIED, escrow.hpPhase());
+            assertEquals(1, escrow.rowVersion());
+            assertThrows(ExecutionException.class, () -> get(repo.armNativeRepairDebit(pending, permit())));
+        } finally {
+            get(repo.closeAsync());
+        }
+        var retry = open(file, saved -> saved.interruptedRepair() == null && saved.tower().equals(released));
+        try {
+            assertEquals(rollback, get(retry.operation(id)).orElseThrow());
+            assertEquals(escrow, get(retry.escrow(id)).orElseThrow());
+            assertEquals(PaymentPhase.COMMITTED, finishRepair(retry, tower, false, false).payment());
+        } finally {
+            get(retry.closeAsync());
+        }
+        get(open(file, saved -> saved.tower().state().tower().hp() == 3).closeAsync());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "UPDATE operations SET effects_version=3,effects=replace(effects,'repair-v4:','repair-v3:') WHERE kind='repair-payment'",
+            "UPDATE operations SET evidence='Intent recorded; world effects unverified' WHERE kind='repair-payment'",
+            "UPDATE operations SET phase='RECONCILING',row_version=1 WHERE kind='repair-payment'",
+            "UPDATE operations SET effects=substr(effects,1,length(effects)-1)||'0' WHERE kind='repair-payment'",
+            "UPDATE repair_escrows SET row_version=1",
+            "UPDATE repair_escrows SET payment='REFUNDED'",
+            "DELETE FROM repair_escrows"
+    })
+    void ambiguousRepairCannotReachTheStartupWitness(String update) throws Exception {
+        var file = directory.resolve("ambiguous-repair.db");
+        interruptedRepair(file);
+        try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+            assertEquals(1, sql.executeUpdate(update));
+        }
+        assertPreservedHold(file, saved -> fail("Ambiguous debit evidence"), NativeStartupHold.Reason.PENDING_OPERATIONS);
+    }
+
+    private static Operation interruptedRepair(Path file) throws Exception {
+        var repo = open(file, saved -> fail("Empty store"));
+        try {
+            return placedRepair(repo);
+        } finally {
+            get(repo.closeAsync());
+        }
+    }
+
+    private static Operation placedRepair(SqliteRepository repo) throws Exception {
+        var delivery = awardForRepair(repo);
+        completeNativeStructure(repo,
+                nativePlacementIntent(repo, delivery.tower(), new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+        return beginRepair(repo, delivery.tower());
     }
 
     @ParameterizedTest
@@ -1291,6 +1401,7 @@ class NativePortableCustodyTest {
         var op = beginRepair(repo, towerId);
         var id = op.intent().id();
         if (!restored || debited) {
+            op = get(repo.armNativeRepairDebit(op, permit()));
             op = get(repo.advanceOperation(id, op.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED, "Observed debit"));
         }
         if (restored) {

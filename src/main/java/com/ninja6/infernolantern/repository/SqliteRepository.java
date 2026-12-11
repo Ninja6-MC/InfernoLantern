@@ -146,10 +146,10 @@ public final class SqliteRepository {
             else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
-            if(recovery!=null&&!rollbackInterruptedPickup(recovery)){
+            if(recovery!=null&&!rollbackInterruptedCustody(recovery)){
                 connection.close();
                 connection=null;
-                // The Paper startup witness already guarded this verified break footprint.
+                // The Paper startup witness already guarded the verified footprint.
                 retainStartupHold(new ExistingHold(new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS),
                         onHeld==null?null:recoveryFootprint(recovery)));
                 return;
@@ -218,12 +218,13 @@ public final class SqliteRepository {
     }
 
     private static Set<Cell> recoveryFootprint(NativePortableCustody.Checkpoint recovery){
-        var position=recovery.dropped().placement().placement().intent().after().tower().position();
+        var placement=recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
+        var position=placement.placement().intent().after().tower().position();
         return Set.of(new Cell(position.world(),position.x(),position.y(),position.z()),
                 new Cell(position.world(),position.x(),Math.addExact(position.y(),1),position.z()));
     }
 
-    private boolean rollbackInterruptedPickup(NativePortableCustody.Checkpoint recovery)throws Exception{
+    private boolean rollbackInterruptedCustody(NativePortableCustody.Checkpoint recovery)throws Exception{
         return transaction(()->{
             try {
                 if(NativePortableCustody.read(connection,true).filter(recovery::equals).isEmpty())return false;
@@ -231,12 +232,18 @@ public final class SqliteRepository {
                 return false;
             }
             try {
-                if(!portableWitness.recheckInterruptedPickup(recovery))return false;
+                boolean matched=recovery.interruptedRepair()!=null?portableWitness.recheckInterruptedRepair(recovery)
+                        :portableWitness.recheckInterruptedPickup(recovery);
+                if(!matched)return false;
             } catch(InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return false;
             } catch(Exception unavailable) {
                 return false;
+            }
+            if(recovery.interruptedRepair()!=null){
+                rollbackInterruptedRepair(recovery);
+                return true;
             }
             var operation=recovery.interruptedPickup().operation();
             var tower=recovery.tower();
@@ -249,6 +256,22 @@ public final class SqliteRepository {
                     "Pickup recovery tower CAS lost");
             return true;
         });
+    }
+    private void rollbackInterruptedRepair(NativePortableCustody.Checkpoint recovery)throws Exception{
+        var repair=recovery.interruptedRepair();
+        var tower=recovery.tower();
+        UUID id=repair.operation().intent().id();
+        require(update("UPDATE repair_escrows SET payment='REFUNDED',row_version=1"
+                        +" WHERE operation_id=? AND payment='RESERVED' AND hp_phase='NOT_APPLIED' AND row_version=0",id)==1,
+                "Startup repair escrow CAS lost");
+        require(update("UPDATE operations SET phase='ROLLED_BACK',row_version=2,evidence=?"
+                        +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                RepairPayment.startupRollback(repair.operation(),repair.sourceCheckpoint()),id,RepairPayment.UNARMED)==1,
+                "Startup repair operation CAS lost");
+        require(update("UPDATE structure_cells SET operation_id=NULL WHERE tower_id=? AND operation_id=?",
+                tower.state().tower().id(),id)==1,"Startup repair reservation CAS lost");
+        require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
+                next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),id)==1,"Startup repair tower CAS lost");
     }
     private <T> CompletableFuture<T> submit(Callable<T> action) {
         var future=new CompletableFuture<T>();
@@ -647,7 +670,8 @@ public final class SqliteRepository {
         require(before.generation()==intent.expectedGeneration()&&before.deploymentRevision()==intent.expectedDeploymentRevision(),"Stale representation generation/revision");
         require(before.variantId().equals(after.variantId())&&after.generation()>=before.generation()&&after.deploymentRevision()>=before.deploymentRevision(),"Intent identity/revision regression");
         byte[] beforeBytes=SnapshotCodec.encode(tower.state()),afterBytes=SnapshotCodec.encode(intent.after());
-        String evidence=nativePickup(intent.kind())?NativePortableCustody.PICKUP_INTENT:"Intent recorded; world effects unverified";
+        String evidence=nativePickup(intent.kind())?NativePortableCustody.PICKUP_INTENT
+                :fencedNativeRepair(intent)?RepairPayment.UNARMED:"Intent recorded; world effects unverified";
         update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)",intent.id(),intent.towerId(),intent.expectedRowVersion(),intent.expectedGeneration(),intent.expectedDeploymentRevision(),intent.kind(),beforeBytes,afterBytes,intent.effects().version(),intent.effects().content(),Phase.INTENT.name(),evidence);
         syncCells(intent.towerId(), List.of(tower.state(), intent.after()), intent.id());
         invalidateObservations(intent.towerId());
@@ -693,12 +717,38 @@ public final class SqliteRepository {
             require(before==null||before.matches(id,0,payment,RepairPayment.SaveStage.BEFORE),
                     "Repair source checkpoint does not match admission");
             Document journal=before==null?RepairPayment.journal(escrow,catalogRevision)
+                    :requiresNativeRepairDebitFence()?RepairPayment.fencedJournal(escrow,catalogRevision,before.sha256())
                     :RepairPayment.witnessedJournal(escrow,catalogRevision,before.sha256());
             Intent intent=new Intent(id,t.id(),expected.rowVersion(),t.generation(),t.deploymentRevision(),
                     RepairPayment.KIND,after,journal);
             Operation admitted=insertIntent(intent,false,catalogRevision,false,escrow);
             insertEscrow(escrow);
             return admitted;
+        },permit));
+    }
+
+    public boolean requiresNativeRepairDebitFence(){return portableWitness!=null;}
+
+    private boolean fencedNativeRepair(Intent intent){
+        return requiresNativeRepairDebitFence()&&RepairPayment.KIND.equals(intent.kind())
+                &&intent.effects().version()==RepairPayment.FENCED_VERSION;
+    }
+
+    /** Record durable authority before dispatching any native debit to the owner. */
+    public CompletableFuture<Operation> armNativeRepairDebit(Operation intent,CommitPermit permit){
+        Objects.requireNonNull(intent);
+        Objects.requireNonNull(permit);
+        return submit(()->transaction(()->{
+            UUID id=intent.intent().id();
+            require(fencedNativeRepair(intent.intent())&&intent.phase()==Phase.INTENT&&intent.rowVersion()==0
+                    &&RepairPayment.UNARMED.equals(intent.evidence())&&intent.equals(requireOperation(id,0)),
+                    "Native repair has no fresh debit intent");
+            var owned=ownedTower(intent.intent().towerId(),next(intent.intent().expectedRowVersion()),id);
+            require(owned.state().equals(intent.before()),"Native repair source changed");
+            require(update("UPDATE operations SET row_version=1,evidence=?"
+                            +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                    RepairPayment.ARMED,id,RepairPayment.UNARMED)==1,"Native repair arm CAS lost");
+            return loadOperation(id);
         },permit));
     }
 
@@ -753,8 +803,12 @@ public final class SqliteRepository {
             }
             double resultingHp=intent.after().tower().hp();
             require(RepairPayment.changesOnlyHp(before,intent.after()),"Repair may only increase health");
-            if(portableWitness!=null)require(evidence!=null&&RepairPayment.nativeTerminalVersion(restored,next(operationVersion)),
-                    "Native repair settlement requires the exact witnessed phase");
+            if(portableWitness!=null){
+                require(evidence!=null&&RepairPayment.nativeTerminalVersion(operation,restored,next(operationVersion)),
+                        "Native repair settlement requires the exact witnessed phase");
+                if(fencedNativeRepair(intent)&&!restored)require(RepairPayment.DEBIT_OBSERVED.equals(operation.evidence()),
+                        "Native repair debit was not verified");
+            }
             if(!restored){
                 if(loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
                 long now=clock.getAsLong();
@@ -848,6 +902,11 @@ public final class SqliteRepository {
             require(from==Phase.INTENT&&expected==1&&NativePortableCustody.PICKUP_ARMED.equals(op.evidence()),
                     "Native pickup effects were not armed");
             recorded=NativePortableCustody.PICKUP_EFFECTS_APPLIED;
+        }
+        if(fencedNativeRepair(op.intent())&&to==Phase.EFFECTS_APPLIED){
+            require(from==Phase.INTENT&&expected==1&&RepairPayment.ARMED.equals(op.evidence()),
+                    "Native repair debit was not armed");
+            recorded=RepairPayment.DEBIT_OBSERVED;
         }
         require(update("UPDATE operations SET phase=?,row_version=?,evidence=? WHERE id=? AND row_version=? AND phase=?",to.name(),next(expected),recorded,id,expected,from.name())==1,"Operation CAS lost");return loadOperation(id);
     }));}
