@@ -141,9 +141,28 @@ startup replays that receipt without repeating the rollback.
 
 A matching source save alone cannot prove whether an authorized debit ran in
 memory. Armed intents, earlier pending formats, applied or reconciling
-operations, mismatched evidence and SQLite sidecars keep gameplay on hold.
+operations, failed custody checks and SQLite sidecars keep gameplay on hold.
 Preserve the database, sidecars and matching world and player saves together
 for review. Never repeat a debit or refund based on slot appearance alone.
+
+### Restoring backups after settlement
+
+A ready status cannot certify that a restored player file belongs to the
+same backup as the database. Players can legitimately move items after
+settlement, so startup does not require their current slot to match an old
+receipt. In isolated Paper tests, replacing only the player file produced
+both of these results with the original compact lantern still present.
+
+| Settled operation | Earlier player file substituted | Result on startup |
+| --- | --- | --- |
+| Two of five ingots paid for 80 HP | Before the debit | Ready with 80 HP and all five ingots |
+| Two ingots restored after rejection | After the debit but before restoration | Ready with zero HP and only three ingots |
+
+Before reopening to players, verify the backup source and capture time for
+the whole set. If the files came from different captures, keep the server
+offline and recover a complete matched set. Preserve the originals for
+review if no such set is available. Do not replay payment, edit HP or issue
+another refund to compensate for a suspected mismatch.
 
 ### Interrupted restoration
 
