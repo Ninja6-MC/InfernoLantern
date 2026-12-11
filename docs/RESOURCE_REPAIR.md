@@ -145,6 +145,19 @@ operations, mismatched evidence and SQLite sidecars keep gameplay on hold.
 Preserve the database, sidecars and matching world and player saves together
 for review. Never repeat a debit or refund based on slot appearance alone.
 
+### Interrupted restoration
+
+For a version-4 repair rejected after the debit save, the repository records
+`RECONCILING` at operation row version 3 before the owner restores the slot.
+The escrow stays `RESERVED / NOT_APPLIED` until the refund transaction commits.
+For example, a player who offered two of five ingots can have three saved
+ingots both before restoration and after the live stack returns to five.
+Even a save containing all five can precede the final lease check and receipt.
+All three interruptions retain the [pending operation hold](RECONCILIATION.md#native-compact-repair-recovery-matrix).
+The saved-remainder diagnostic applies only to the earlier `EFFECTS_APPLIED`
+phase. A successful restoration records `ROLLED_BACK` at row version 4
+and releases the tower without changing HP.
+
 The local regressions cover decimal and partial quotes, simultaneous
 viewers, cross-tower payer contention, revoked queued commits, exact slot
 restoration, failed database settlement, interrupted state after reopen,

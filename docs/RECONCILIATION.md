@@ -72,7 +72,9 @@ Paper can save a debit before the owner rechecks the menu, permissions, protecti
 | Version 4, `INTENT` row 0, unarmed marker, reserved escrow, exact original player checkpoint and compact custody | Recheck under the writer transaction and release the reservation once. Record a rollback without an inventory write or HP change. |
 | Version 4, `INTENT` row 1, armed | Hold. The debit may already have run in memory even if the saved source still matches. |
 | Version 4, `EFFECTS_APPLIED` row 2, exact observed debit marker, reserved escrow and verified custody, saved slot matches the expected remainder | Report the matching remainder and unconfirmed settlement. Keep gameplay on hold and retain the reservation. |
-| Missing or mismatched evidence, earlier pending formats, or `RECONCILING` | Keep the hold. A missing match report cannot establish whether payment occurred. |
+| Version 4, `RECONCILING` row 3 after an observed debit, saved slot still contains the remainder | Hold the reservation. The inventory may have been restored in memory before Paper saved the change. |
+| Same restoration phase, saved slot contains the original stack | Hold the reservation. The restored save can precede the refund receipt. Repeating the refund risks duplication. |
+| Missing or mismatched evidence, earlier pending formats, or other `RECONCILING` cases | Keep the hold. A missing match report cannot establish whether payment occurred. |
 | Verified terminal receipt, matching escrow and custody | Replay the recorded HP outcome without repeating any inventory action. Later legitimate inventory movement is allowed. |
 
 For a pending payment, stop the server and preserve the original database, sidecars, player files and world together. Review the [repair journal and checkpoint requirements](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) on an isolated copy. An empty slot is only the expected remainder when the payment exhausted the source stack. Even an exact match cannot prove that these files belong to the same save set. Never edit escrow rows, reissue resources or grant HP based on this status.

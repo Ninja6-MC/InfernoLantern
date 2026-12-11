@@ -20,6 +20,7 @@ import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
@@ -278,6 +279,55 @@ class NativePortableCustodyTest {
         get(open(file, saved -> saved.retrieved() && saved.tower().state().tower().hp() == 48).closeAsync());
     }
 
+    private static final class RepairSlot implements RepairService.Inventory {
+        private final Owner owner;
+        private final CommitPermit slot = permit();
+        private final List<SaveStage> saves = new ArrayList<>();
+        private ResourceBytes live = PAYMENT.before();
+        private ResourceBytes saved;
+        private int debits;
+
+        RepairSlot(Owner owner) { this.owner = owner; }
+
+        @Override public String resource() { return PAYMENT.resource(); }
+        @Override public int offered() { return PAYMENT.items(); }
+        @Override public RepairPayment quote(int items) { return PAYMENT; }
+        @Override public boolean sourceMatches(RepairPayment payment) { return live.equals(payment.before()); }
+        @Override public CommitPermit slotPermit() { return slot; }
+        @Override public boolean debit(RepairPayment payment) {
+            owner.assertOwner();
+            debits++;
+            if (!sourceMatches(payment)) return false;
+            live = payment.remainder();
+            return true;
+        }
+        @Override public boolean debitMatches(RepairPayment payment) { return live.equals(payment.remainder()); }
+        @Override public boolean restore(RepairPayment payment) {
+            owner.assertOwner();
+            if (debitMatches(payment)) live = payment.before();
+            return sourceMatches(payment);
+        }
+        @Override public boolean requiresPlayerSave() { return true; }
+        @Override public CompletableFuture<Optional<String>> save(RepairPayment payment, SaveStage stage) {
+            owner.assertOwner();
+            saves.add(stage);
+            saved = live;
+            return CompletableFuture.completedFuture(Optional.of(debitMatches(payment) ? REPAIR_DEBIT : REPAIR_BEFORE));
+        }
+        @Override public void release() { slot.revoke(); }
+    }
+
+    private static TowerSnapshot placeRepairTarget(SqliteRepository repo, CatalogService catalog) throws Exception {
+        var variant = variant();
+        variant.put("repair", Map.of("resources", Map.of(PAYMENT.resource(), 3), "cooling-ms", 0));
+        var settings = get(catalog.reload(config(Map.of("test", variant)))).snapshot();
+        var progress = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, settings.revision(), permit()));
+        var tower = deliver(repo, progress, true).tower();
+        completeNativeStructure(repo,
+                nativePlacementIntent(repo, tower, new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+        return get(repo.tower(tower)).orElseThrow();
+    }
+
     @Test void menuCancellationAfterReservationRestoresWithoutDispatchingNativeDebit() throws Exception {
         var file = directory.resolve("cancel-before-arm.db");
         var owner = new Owner();
@@ -286,34 +336,10 @@ class NativePortableCustodyTest {
         TowerSnapshot released;
         Operation rollback;
         try {
-            var variant = variant();
-            variant.put("repair", Map.of("resources", Map.of(PAYMENT.resource(), 3), "cooling-ms", 0));
-            var settings = get(catalog.reload(config(Map.of("test", variant)))).snapshot();
-            var progress = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, settings.revision(), permit()));
-            var tower = deliver(repo, progress, true).tower();
-            completeNativeStructure(repo,
-                    nativePlacementIntent(repo, tower, new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
-            var before = get(repo.tower(tower)).orElseThrow();
-            var inventory = new RepairService.Inventory() {
-                final CommitPermit slot = permit();
-                final List<SaveStage> saves = new ArrayList<>();
-                int debits;
-                @Override public String resource() { return PAYMENT.resource(); }
-                @Override public int offered() { return PAYMENT.items(); }
-                @Override public RepairPayment quote(int items) { return PAYMENT; }
-                @Override public boolean sourceMatches(RepairPayment payment) { return PAYMENT.equals(payment) && debits == 0; }
-                @Override public CommitPermit slotPermit() { return slot; }
-                @Override public boolean debit(RepairPayment payment) { debits++; return false; }
-                @Override public boolean debitMatches(RepairPayment payment) { return false; }
-                @Override public boolean restore(RepairPayment payment) { return sourceMatches(payment); }
-                @Override public boolean requiresPlayerSave() { return true; }
-                @Override public CompletableFuture<Optional<String>> save(RepairPayment payment, SaveStage stage) {
-                    owner.assertOwner();
-                    saves.add(stage);
-                    return CompletableFuture.completedFuture(Optional.of(REPAIR_BEFORE));
-                }
-                @Override public void release() { slot.revoke(); }
-            };
+            var before = placeRepairTarget(repo, catalog);
+            var tower = before.state().tower().id();
+            var settings = catalog.current().orElseThrow();
+            var inventory = new RepairSlot(owner);
             var service = new RepairService(repo, catalog, owner, () -> 1);
             var preview = owner.drain(service.preview(settings, before, inventory,
                     (observed, now) -> new RepairService.Authorization(ACTOR, SESSION, permit()))).orElseThrow();
@@ -346,6 +372,74 @@ class NativePortableCustodyTest {
             assertEquals(rollback, get(reopened.operation(rollback.intent().id())).orElseThrow());
         } finally {
             get(reopened.closeAsync());
+        }
+    }
+
+    private enum RestorationCut { BEFORE_RESTORE, BEFORE_SAVE, AFTER_SAVE, SETTLED }
+
+    @ParameterizedTest
+    @EnumSource(RestorationCut.class)
+    void interruptedRestorationKeepsTheTowerReservedUntilRefundSettlement(RestorationCut cut) throws Exception {
+        var file = directory.resolve("restoration.db");
+        var owner = new Owner();
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        var catalog = new CatalogService(repo, owner, definition -> {}, published -> CompletableFuture.completedFuture(null));
+        var inventory = new RepairSlot(owner);
+        TowerSnapshot before;
+        try {
+            before = placeRepairTarget(repo, catalog);
+            var tower = before.state().tower().id();
+            var service = new RepairService(repo, catalog, owner, () -> 1);
+            var preview = owner.drain(service.preview(catalog.current().orElseThrow(), before, inventory,
+                    (observed, now) -> inventory.debits == 0
+                            ? new RepairService.Authorization(ACTOR, SESSION, permit()) : null)).orElseThrow();
+            var result = preview.confirm();
+            while (!inventory.saves.contains(SaveStage.DEBIT)) {
+                owner.await();
+                owner.run();
+            }
+            owner.await();
+            owner.run(); // Revalidation denies settlement after the witnessed debit.
+            owner.await(); // RECONCILING committed, restore queued.
+            if (cut != RestorationCut.BEFORE_RESTORE) owner.run();
+            if (cut == RestorationCut.AFTER_SAVE || cut == RestorationCut.SETTLED) {
+                owner.await(); // The writer may still be attaching the restoration continuation.
+                owner.run();
+            }
+            boolean settled = cut == RestorationCut.SETTLED;
+            if (settled) assertEquals(RepairService.Outcome.RESTORED, owner.drain(result));
+            else {
+                owner.await();
+                assertFalse(result.isDone());
+            }
+
+            assertEquals(1, inventory.debits);
+            assertEquals(cut == RestorationCut.BEFORE_RESTORE ? PAYMENT.remainder() : PAYMENT.before(), inventory.live);
+            boolean saved = cut == RestorationCut.AFTER_SAVE || settled;
+            assertEquals(saved ? PAYMENT.before() : PAYMENT.remainder(), inventory.saved);
+            assertEquals(saved ? List.of(SaveStage.BEFORE, SaveStage.DEBIT, SaveStage.RESTORED)
+                    : List.of(SaveStage.BEFORE, SaveStage.DEBIT), inventory.saves);
+            var id = preview.operation();
+            var operation = get(repo.operation(id)).orElseThrow();
+            assertEquals(settled ? Phase.ROLLED_BACK : Phase.RECONCILING, operation.phase());
+            assertEquals(settled ? 4 : 3, operation.rowVersion());
+            var escrow = get(repo.escrow(id)).orElseThrow();
+            assertEquals(settled ? PaymentPhase.REFUNDED : PaymentPhase.RESERVED, escrow.payment());
+            assertEquals(HpPhase.NOT_APPLIED, escrow.hpPhase());
+            assertEquals(settled ? 1 : 0, escrow.rowVersion());
+            var current = get(repo.tower(tower)).orElseThrow();
+            assertEquals(settled ? null : id, current.activeOperation());
+            assertEquals(before.state(), current.state());
+        } finally {
+            catalog.close();
+            get(repo.closeAsync());
+        }
+        if (cut == RestorationCut.SETTLED) {
+            get(open(file, checkpoint -> checkpoint.tower().mutationReady()
+                    && checkpoint.tower().state().equals(before.state())).closeAsync());
+        } else {
+            assertPreservedHold(file, checkpoint -> fail("Restoration cannot use the observed-debit witness"),
+                    NativeStartupHold.Reason.PENDING_OPERATIONS);
         }
     }
 
