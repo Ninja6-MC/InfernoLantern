@@ -96,6 +96,8 @@ terminal receipt alone does not establish that the physical saves match.
 
 **Restore the native store, worlds and player files from the same stopped-server
 backup.** Keep the owner marker and any SQLite sidecars with the database.
+[Verify the offline backup](RECONCILIATION.md#offline-backup-verification)
+against an independently retained capture digest before restoring it.
 A compact runtime can report ready with an older player file even when that
 file reverses a settled charge or refund. If the backup set is uncertain,
 keep the server offline and preserve all copies for
