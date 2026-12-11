@@ -67,7 +67,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     private record Expected(Path holderFile, ResourceBytes item, Path destinationFile) {}
-    private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected) {}
+    private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected, String remainderHash) {}
     private record CheckedChunk(Chunk chunk, List<Footprint> footprints, Placed placement, Ground drop) {
         boolean matches(ResourceBytes stack, GroundPolicy groundPolicy) {
             return matchesFootprints(footprints, placement, drop, stack, chunk, groundPolicy);
@@ -94,8 +94,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 : pickup == null ? holder : pickup.destination().actor();
         fencedPlayers = holder.equals(actor) ? Set.of(holder) : Set.of(holder, actor);
         Expected expected = awaitOwner(() -> inspect(checkpoint));
-        if (closed || expected == null || !matchesSaves(checkpoint, expected)) return false;
-        if (pickup != null || repair != null) observedRecovery = new ObservedRecovery(checkpoint, expected);
+        if (closed || expected == null) return false;
+        var observed = observeSaves(checkpoint, expected);
+        if (observed == null) return false;
+        if (pickup != null || repair != null) observedRecovery = observed;
         return !closed;
     }
 
@@ -112,7 +114,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private boolean recheckRecovery(NativePortableCustody.Checkpoint checkpoint) throws Exception {
         var observed = observedRecovery;
         if (closed || observed == null || !observed.checkpoint().equals(checkpoint)
-                || !matchesSaves(checkpoint, observed.expected())) return false;
+                || !observed.equals(observeSaves(checkpoint, observed.expected()))) return false;
         return awaitOwner(() -> CompletableFuture.completedFuture(
                 !closed && active != null && active.recovering() && recheckWorldCustody()));
     }
@@ -130,6 +132,22 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             }
         });
         return expected.get(30, TimeUnit.SECONDS);
+    }
+
+    private static ObservedRecovery observeSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
+        var repair = checkpoint.interruptedRepair();
+        if (repair == null || !repair.debitObserved()) {
+            return matchesSaves(checkpoint, expected) ? new ObservedRecovery(checkpoint, expected, null) : null;
+        }
+        var payment = repair.payment();
+        var tower = checkpoint.tower().state().tower();
+        if (!checkpoint.holder().equals(payment.contributor())
+                && !PaperAwardSaveWitness.matchesSavedAbsence(expected.holderFile(), checkpoint.holder(), tower.id()))
+            return null;
+        return PaperAwardSaveWitness.inspectRepairRemainder(expected.destinationFile(), payment.contributor(),
+                        payment.slot(), payment.remainder(), tower.id())
+                .filter(save -> save.world().equals(tower.position().world()) && !save.sha256().equals(repair.sourceCheckpoint()))
+                .map(save -> new ObservedRecovery(checkpoint, expected, save.sha256())).orElse(null);
     }
 
     private static boolean matchesSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {

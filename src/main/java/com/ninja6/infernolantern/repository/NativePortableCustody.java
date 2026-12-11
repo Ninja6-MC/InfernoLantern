@@ -58,8 +58,10 @@ public final class NativePortableCustody {
     /** The pickup operation and the recorded player's destination slot and ground source bytes. */
     public record InterruptedPickup(Operation operation, RecoveryEnvelope.Inventory destination) {}
 
-    /** A repair with no durable authority to debit, bound to its witnessed source. */
-    public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint) {}
+    /** Only an unarmed intent can roll back. An observed debit is evidence for inspection only. */
+    public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint) {
+        public boolean debitObserved() { return operation.phase() == Phase.EFFECTS_APPLIED; }
+    }
 
     /**
      * The journal provides exact active award bytes, or source ground bytes for a pickup.
@@ -99,9 +101,15 @@ public final class NativePortableCustody {
     static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingRecovery) {
         try {
             byte[] before = fingerprint(file);
-            var checkpoint = read(connection, pendingRecovery);
-            if ((checkpoint.isEmpty() || witness.matches(checkpoint.get())) && Arrays.equals(before, fingerprint(file)))
-                return Optional.of(new Match(checkpoint.orElse(null)));
+            var checkpoint = read(connection, pendingRecovery).orElse(null);
+            if (checkpoint != null) {
+                if (!witness.matches(checkpoint)) return Optional.empty();
+                // Debit diagnostics never enter the writer transaction. Repeat both checks here.
+                var repair = checkpoint.interruptedRepair();
+                if (repair != null && repair.debitObserved() && !witness.recheckInterruptedRepair(checkpoint))
+                    return Optional.empty();
+            }
+            if (Arrays.equals(before, fingerprint(file))) return Optional.of(new Match(checkpoint));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception unavailable) { /* Preserve an unrecognized or unavailable checkpoint. */ }
@@ -506,7 +514,7 @@ public final class NativePortableCustody {
                         require(effectsVersion == 3 || effectsVersion == RepairPayment.FENCED_VERSION);
                         var repair = readOperation(connection, rows, effectsVersion, expectedVersion);
                         require(repair.rowVersion() == receiptVersion && state.equals(repair.before()));
-                        if (pendingRecovery && repair.phase() == Phase.INTENT) {
+                        if (pendingRecovery && repair.pending()) {
                             require(repair.intent().id().equals(tower.activeOperation()));
                             interruptedRepair = verifyInterruptedRepair(connection, repair);
                             expectedVersion = Math.addExact(expectedVersion, 1);
@@ -591,8 +599,12 @@ public final class NativePortableCustody {
     }
 
     private static InterruptedRepair verifyInterruptedRepair(Connection connection, Operation repair) throws Exception {
-        require(repair.intent().effects().version() == RepairPayment.FENCED_VERSION
-                && repair.rowVersion() == 0 && RepairPayment.UNARMED.equals(repair.evidence()));
+        require(repair.intent().effects().version() == RepairPayment.FENCED_VERSION);
+        require(switch (repair.phase()) {
+            case INTENT -> repair.rowVersion() == 0 && RepairPayment.UNARMED.equals(repair.evidence());
+            case EFFECTS_APPLIED -> repair.rowVersion() == 2 && RepairPayment.DEBIT_OBSERVED.equals(repair.evidence());
+            default -> false;
+        });
         var escrow = verifiedRepairEscrow(connection, repair, 0, PaymentPhase.RESERVED, HpPhase.NOT_APPLIED);
         var payment = RepairPayment.decode(escrow);
         String checkpoint = RepairPayment.witnessedBefore(repair.intent().effects(), escrow);

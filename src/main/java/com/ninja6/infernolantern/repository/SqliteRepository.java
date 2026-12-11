@@ -201,9 +201,14 @@ public final class SqliteRepository {
                     var verified=NativePortableCustody.match(file,inspection,portableWitness,pending);
                     if(verified.isPresent()){
                         var checkpoint=verified.get().checkpoint();
-                        resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
-                        validateStoredRows();
-                        return new StartupInspection(null,pending?checkpoint:null);
+                        if(checkpoint!=null&&checkpoint.interruptedRepair()!=null&&checkpoint.interruptedRepair().debitObserved()){
+                            // A matching remainder cannot prove final authorization. Keep the immutable hold.
+                            hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
+                        }else{
+                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
+                            validateStoredRows();
+                            return new StartupInspection(null,pending?checkpoint:null);
+                        }
                     }
                 }
                 var cells=onHeld!=null&&Files.size(file)<=NativeReservationSnapshot.MAX_DATABASE_BYTES
@@ -225,6 +230,7 @@ public final class SqliteRepository {
     }
 
     private boolean rollbackInterruptedCustody(NativePortableCustody.Checkpoint recovery)throws Exception{
+        if(recovery.interruptedRepair()!=null&&recovery.interruptedRepair().debitObserved())return false;
         return transaction(()->{
             try {
                 if(NativePortableCustody.read(connection,true).filter(recovery::equals).isEmpty())return false;

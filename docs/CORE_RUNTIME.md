@@ -196,7 +196,9 @@ an unacknowledged delivery, a moved portable item, or uncertain evidence holds
 the store for review. The compact runtime can
 [roll back one interrupted pickup](RECONCILIATION.md#native-compact-pickup-interrupted-before-effects)
 when the original drop and empty destination are still independently verified.
-Other interrupted operations stay held.
+It can also release an unarmed repair reservation after verifying the source
+checkpoint and compact custody. A [matching saved repair remainder](RECONCILIATION.md#native-compact-repair-recovery-matrix)
+is diagnostic only. The runtime keeps that repair on hold for review.
 Apply catalog changes before starting a flow. Catalog reload is unavailable in
 compact mode, and the existing cascade holds incompatible persisted state.
 
