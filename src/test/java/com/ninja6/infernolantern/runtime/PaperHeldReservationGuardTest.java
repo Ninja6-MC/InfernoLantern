@@ -1,19 +1,28 @@
 package com.ninja6.infernolantern.runtime;
 
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.structure.PaperFluidGuard;
 
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.data.Directional;
 import org.bukkit.entity.Player;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockDispenseEvent;
+import org.bukkit.event.block.BlockFormEvent;
+import org.bukkit.event.block.BlockFromToEvent;
 import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.FluidLevelChangeEvent;
+import org.bukkit.event.block.SpongeAbsorbEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.util.Vector;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
@@ -78,24 +87,102 @@ class PaperHeldReservationGuardTest {
 
     @Test void bucketChecksActualTargetInsteadOfClickedBlock() {
         var guard = new PaperHeldReservationGuard();
+        var fluids = new PaperFluidGuard(guard::reserved);
         try {
             guard.publish(Set.of(reserved));
             var empty = new PlayerBucketEmptyEvent(player, block(reserved), block(neighbor),
                     BlockFace.WEST, Material.WATER_BUCKET, null, EquipmentSlot.HAND);
-            guard.empty(empty);
+            fluids.empty(empty);
             assertTrue(empty.isCancelled());
             var fill = new PlayerBucketFillEvent(player, block(reserved), block(neighbor),
                     BlockFace.WEST, Material.BUCKET, null, EquipmentSlot.HAND);
-            guard.fill(fill);
+            fluids.fill(fill);
             assertTrue(fill.isCancelled());
 
             var other = new PlayerBucketEmptyEvent(player, block(neighbor), block(reserved),
                     BlockFace.EAST, Material.WATER_BUCKET, null, EquipmentSlot.HAND);
-            guard.empty(other);
+            fluids.empty(other);
             assertFalse(other.isCancelled());
         } finally {
             guard.close();
         }
+    }
+
+    @Test void fluidEventsUseTheCurrentProjectionAndAllowReleasedClearance() {
+        var guard = new PaperHeldReservationGuard();
+        var fluids = new PaperFluidGuard(guard::reserved);
+        try {
+            var otherWorld = new Cell(new UUID(0, 43), reserved.x(), reserved.y(), reserved.z());
+            guard.publish(Set.of(reserved));
+            assertFluidEvents(fluids, reserved, true);
+            assertFluidEvents(fluids, neighbor, false);
+            assertFluidEvents(fluids, otherWorld, false);
+
+            guard.publish(Set.of(neighbor));
+            assertFluidEvents(fluids, reserved, false);
+            assertFluidEvents(fluids, neighbor, true);
+            var released = new PlayerBucketEmptyEvent(player, block(reserved), block(neighbor),
+                    BlockFace.WEST, Material.WATER_BUCKET, null, EquipmentSlot.OFF_HAND);
+            fluids.empty(released);
+            assertFalse(released.isCancelled());
+        } finally {
+            guard.close();
+        }
+        assertFluidEvents(fluids, neighbor, false);
+    }
+
+    @Test void dispenserBucketsCheckTheFacingCellWhileOrdinaryItemsAreUnaffected() {
+        var guard = new PaperHeldReservationGuard();
+        var fluids = new PaperFluidGuard(guard::reserved);
+        var dispenser = proxy(Block.class, name -> switch (name) {
+            case "getType" -> Material.DISPENSER;
+            case "getBlockData" -> proxy(Directional.class, method -> {
+                if (method.equals("getFacing")) return BlockFace.WEST;
+                throw new AssertionError(method);
+            });
+            default -> coordinates(neighbor, name);
+        });
+        try {
+            guard.publish(Set.of(reserved));
+            for (Material type : List.of(Material.BUCKET, Material.WATER_BUCKET, Material.COD_BUCKET)) {
+                var event = new BlockDispenseEvent(dispenser, new DispensedStack(type), new Vector());
+                fluids.dispense(event);
+                assertTrue(event.isCancelled());
+            }
+            var ordinary = new BlockDispenseEvent(dispenser, new DispensedStack(Material.PAPER), new Vector());
+            fluids.dispense(ordinary);
+            assertFalse(ordinary.isCancelled());
+            guard.publish(Set.of(neighbor));
+            var released = new BlockDispenseEvent(dispenser, new DispensedStack(Material.WATER_BUCKET), new Vector());
+            fluids.dispense(released);
+            assertFalse(released.isCancelled());
+        } finally {
+            guard.close();
+        }
+    }
+
+    private static final class DispensedStack extends ItemStack {
+        private final Material type;
+
+        DispensedStack(Material type) { this.type = type; }
+        @Override public Material getType() { return type; }
+        @Override public ItemStack clone() { return new DispensedStack(type); }
+    }
+
+    private void assertFluidEvents(PaperFluidGuard fluids, Cell target, boolean cancelled) {
+        var exterior = new Cell(world, 6, 70, 4);
+        var flow = new BlockFromToEvent(block(exterior), block(target));
+        fluids.flow(flow);
+        assertEquals(cancelled, flow.isCancelled());
+        var level = new FluidLevelChangeEvent(block(target), null);
+        fluids.level(level);
+        assertEquals(cancelled, level.isCancelled());
+        var form = new BlockFormEvent(block(target), state(target));
+        fluids.form(form);
+        assertEquals(cancelled, form.isCancelled());
+        var absorb = new SpongeAbsorbEvent(block(exterior), List.of(state(exterior), state(target)));
+        fluids.absorb(absorb);
+        assertEquals(cancelled, absorb.isCancelled());
     }
 
     private static Block block(Cell cell) {

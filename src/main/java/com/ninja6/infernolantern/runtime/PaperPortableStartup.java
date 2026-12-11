@@ -12,7 +12,6 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Ground;
-import com.ninja6.infernolantern.repository.RepositoryRecords.Phase;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
@@ -76,10 +75,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
     private record Active(CheckedChunk current, List<CheckedChunk> pinned, ResourceBytes stack, boolean recovering,
                           State placedState) {}
-    record Footprint(long version, State placed, Ground drop, boolean dropOnly) {
-        Footprint(long version, State placed, Ground drop) {
-            this(version, placed, drop, false);
-        }
+    record Footprint(long version, State placed, Ground drop) {
         private Anchor anchor() { return PaperPortableStartup.anchor(placed); }
     }
 
@@ -228,8 +224,6 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             var intent = operation.intent();
             if (intent.after().tower().position() != null) {
                 footprints.add(new Footprint(intent.expectedRowVersion(), intent.after(), null));
-            } else if (operation.phase() == Phase.ROLLED_BACK) {
-                footprints.add(new Footprint(intent.expectedRowVersion(), operation.before(), intent.after().ground(), true));
             }
         }
         footprints.sort(Comparator.comparingLong(Footprint::version));
@@ -245,7 +239,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             guarded.add(new Cell(position.world(), position.x(), position.y(), position.z()));
             guarded.add(new Cell(position.world(), position.x(), Math.addExact(position.y(), 1), position.z()));
             for (var component : state.components()) {
-                if (component.kind() == ComponentKind.BLOCK)
+                if (placed != null ? component.kind() == ComponentKind.BLOCK : changedBlock(component))
                     guarded.add(new Cell(component.world(), component.x(), component.y(), component.z()));
             }
             custodyAnchor = anchor(state);
@@ -256,7 +250,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         if (retainHistory) {
             for (var footprint : footprints) {
                 for (var component : footprint.placed().components()) {
-                    if (component.kind() == ComponentKind.BLOCK)
+                    if (changedBlock(component))
                         guarded.add(new Cell(component.world(), component.x(), component.y(), component.z()));
                 }
             }
@@ -419,14 +413,13 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 if (!anchor.equals(new Anchor(retrieved.world(), retrieved.chunkX(), retrieved.chunkZ()))) return false;
                 removed.add(retrieved.entity());
             }
-            if (footprint.dropOnly()) continue;
             for (var component : footprint.placed().components()) {
                 if (!anchor.world().equals(component.world())
                         || component.x() >> 4 != anchor.chunkX() || component.z() >> 4 != anchor.chunkZ()) return false;
-                if (component.kind() == ComponentKind.BLOCK) {
+                if (changedBlock(component)) {
                     var cell = new Cell(component.world(), component.x(), component.y(), component.z());
                     terrain.put(cell, component.originalState());
-                } else {
+                } else if (component.kind() == ComponentKind.ENTITY) {
                     removed.add(component.entity());
                 }
             }
@@ -466,6 +459,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             if (!actual.equals(entry.getValue())) return false;
         }
         return true;
+    }
+
+    private static boolean changedBlock(Component component) {
+        return component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState());
     }
 
     private static boolean matchesDrop(Item item, Ground drop, ResourceBytes stack, GroundPolicy groundPolicy) {

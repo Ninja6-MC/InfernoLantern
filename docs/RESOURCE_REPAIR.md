@@ -6,9 +6,18 @@ are available to the production router. Native compact startup recognizes
 terminal witnessed repair receipts. Authorized Java players can right-click a
 compact base to open private health and repair quote controls. Select an actual
 storage stack and adjust the offered count to see the exact useful cost and
-health gain. The view leaves all resources in player storage and offers no
-payment action. A production deposit and confirmation route still needs
-continuous slot protection.
+health gain. With a configured slot lease provider, **Confirm repair** pays the displayed
+quote through the witnessed transaction. A provider refusal leaves the
+resources in player storage. Expanded repair and provider compatibility remain
+under #17.
+
+The plugin named by `native-catalog.compact-gameplay.protection-provider`
+must register exactly one `PaperRepairSlotProvider` service to enable compact
+payment. The provider must protect the exact player storage slot from all
+writers and revoke its permit before protection ends. Vanilla event
+cancellation does not cover direct inventory writes by other plugins. A
+provider that cannot establish exclusive access must refuse the lease. Without
+this service the menu provides quotes only.
 
 ## Configuration and Quote
 

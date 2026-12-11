@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -57,6 +58,28 @@ class PaperPortableStartupTest {
         for (var leftover : List.of(firstVisual, secondVisual, firstDrop, secondDrop)) {
             assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:cave_air", entity(leftover))));
         }
+    }
+
+    @Test
+    void releasedUnchangedClearanceCanBeEditedWhileRestoredBlocksAndVisualsRemainChecked() {
+        UUID world = UUID.randomUUID();
+        UUID tower = UUID.randomUUID();
+        UUID visual = UUID.randomUUID();
+        var compact = placed(world, tower, visual, "minecraft:air");
+        var before = compact.tower();
+        var expanded = new Tower(tower, "test", 50, 100, Form.EXPANDED, before.generation(), 2, UUID.randomUUID(),
+                before.position(), false, false, 0, 0);
+        var unchanged = new Component("clearance", ComponentKind.BLOCK, world, 4, 71, 5,
+                "minecraft:air", "minecraft:air", null, null);
+        var footprint = new State(expanded, null, List.of(compact.components().getFirst(), unchanged,
+                compact.components().getLast()));
+        var footprints = List.of(new PaperPortableStartup.Footprint(4, footprint, null));
+
+        assertTrue(PaperPortableStartup.restored(footprints,
+                chunk(world, y -> y == 70 ? "minecraft:air" : "minecraft:stone")));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:stone")));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:air", entity(visual))));
+        assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:air", entity(UUID.randomUUID(), tower))));
     }
 
     @Test
@@ -202,31 +225,43 @@ class PaperPortableStartupTest {
     }
 
     private static Chunk chunk(UUID world, String state, Entity... entities) {
-        var blockData = proxy(BlockData.class, method -> switch (method) {
-            case "getAsString" -> state;
-            default -> throw new AssertionError(method);
-        });
-        var block = proxy(Block.class, method -> switch (method) {
-            case "getBlockData" -> blockData;
-            default -> throw new AssertionError(method);
-        });
+        return chunk(world, y -> state, entities);
+    }
+
+    private static Chunk chunk(UUID world, IntFunction<String> state, Entity... entities) {
         var bukkitWorld = proxy(World.class, method -> switch (method) {
             case "getUID" -> world;
             default -> throw new AssertionError(method);
         });
-        return proxy(Chunk.class, method -> switch (method) {
-            case "isLoaded" -> true;
-            case "getX", "getZ" -> 0;
-            case "getBlock" -> block;
-            case "getEntities" -> entities;
-            case "getWorld" -> bukkitWorld;
+        return Chunk.class.cast(Proxy.newProxyInstance(Chunk.class.getClassLoader(), new Class<?>[]{Chunk.class},
+                (instance, method, args) -> switch (method.getName()) {
+                    case "isLoaded" -> true;
+                    case "getX", "getZ" -> 0;
+                    case "getBlock" -> block(state.apply((int) args[1]));
+                    case "getEntities" -> entities;
+                    case "getWorld" -> bukkitWorld;
+                    default -> throw new AssertionError(method.getName());
+                }));
+    }
+
+    private static Block block(String state) {
+        var blockData = proxy(BlockData.class, method -> switch (method) {
+            case "getAsString" -> state;
+            default -> throw new AssertionError(method);
+        });
+        return proxy(Block.class, method -> switch (method) {
+            case "getBlockData" -> blockData;
             default -> throw new AssertionError(method);
         });
     }
 
     private static Entity entity(UUID id) {
+        return entity(id, null);
+    }
+
+    private static Entity entity(UUID id, UUID tower) {
         var data = proxy(PersistentDataContainer.class, method -> switch (method) {
-            case "get" -> null;
+            case "get" -> tower == null ? null : tower.toString();
             default -> throw new AssertionError(method);
         });
         return proxy(Entity.class, method -> switch (method) {

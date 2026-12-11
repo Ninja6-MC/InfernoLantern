@@ -35,7 +35,7 @@ public final class NativePortableCustody {
     private static final List<String> COMPACT_CYCLE = List.of("structure-place", "structure-break", "item-pickup");
     private static final int MAX_COMPENSATED_PLACEMENTS = 16;
     private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
-    private static final int MAX_EXPANDED_HISTORY = 16;
+    private static final int MAX_EXPANSION_ATTEMPTS = 8;
     private static final String EXPAND = "structure-expand";
     private static final Set<String> EXPANDED_TRANSITIONS = Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER);
     private static final int MAX_REPAIR_HISTORY = 16;
@@ -146,7 +146,7 @@ public final class NativePortableCustody {
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
         return recipe != null && RecoveryEnvelope.supports(shape, recipe)
                 && (!loss || admitsGroundLoss(connection, intent, before, recipe))
-                && (!expandedTurn || hasExpandedRoom(connection, intent.kind()))
+                && (!EXPAND.equals(intent.kind()) || hasExpansionRoom(connection))
                 && hasPhysicalRoom(connection, step);
     }
 
@@ -187,18 +187,16 @@ public final class NativePortableCustody {
         return "structure-break".equals(kind) || STRUCTURE_EXIT_RECOVER.equals(kind);
     }
 
-    private static boolean hasExpandedRoom(Connection connection, String kind) throws SQLException {
-        // Reserve an exit and one compensated exit attempt before starting an expansion.
+    private static boolean hasExpansionRoom(Connection connection) throws SQLException {
+        // Every completed expansion can retain one completed exit. Compensated exits
+        // consume neither this budget nor the budget for physical custody changes.
         try (var query = connection.prepareStatement("""
-                SELECT count(*)
-                FROM (SELECT 1 FROM operations WHERE kind IN (?, ?, ?) LIMIT ?)
+                SELECT count(*) FROM (SELECT 1 FROM operations WHERE kind=? LIMIT ?)
                 """)) {
             query.setString(1, EXPAND);
-            query.setString(2, STRUCTURE_EXIT_COMPACT);
-            query.setString(3, STRUCTURE_EXIT_RECOVER);
-            query.setInt(4, MAX_EXPANDED_HISTORY);
+            query.setInt(2, MAX_EXPANSION_ATTEMPTS);
             try (var rows = query.executeQuery()) {
-                return rows.next() && rows.getInt(1) <= MAX_EXPANDED_HISTORY - (EXPAND.equals(kind) ? 3 : 1);
+                return rows.next() && rows.getInt(1) < MAX_EXPANSION_ATTEMPTS;
             }
         }
     }
@@ -208,15 +206,17 @@ public final class NativePortableCustody {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
-                      WHERE kind NOT IN (?,?,?) AND NOT (phase='ROLLED_BACK' AND (kind=? OR (kind=? AND evidence=?))) LIMIT ?)
+                      WHERE kind NOT IN (?,?,?)
+                        AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?) OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, RepairPayment.KIND);
             query.setString(2, EXPAND);
             query.setString(3, STRUCTURE_EXIT_COMPACT);
             query.setString(4, CampaignDelivery.KIND);
-            query.setString(5, ITEM_PICKUP);
-            query.setString(6, PICKUP_ROLLBACK);
-            query.setInt(7, MAX_PHYSICAL_HISTORY);
+            query.setString(5, STRUCTURE_EXIT_RECOVER);
+            query.setString(6, ITEM_PICKUP);
+            query.setString(7, PICKUP_ROLLBACK);
+            query.setInt(8, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -500,7 +500,7 @@ public final class NativePortableCustody {
                 }
                 case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, "structure-break" -> {
                     require(placed != null && broken == null);
-                    var visual = verifyStructureChange(op, placed);
+                    var visual = verifyStructureChange(op, placed.current(), placed.helmet());
                     require(addEntityIds(seenEntities, op.intent().after()));
                     if (op.phase() == Phase.COMPLETE) {
                         if (visual == null) {
@@ -559,11 +559,12 @@ public final class NativePortableCustody {
     }
 
     /** Compare the recorded capture against the exact manifest and previously vouched visual. */
-    private static ResourceBytes verifyStructureChange(Operation op, Placed previous) throws IOException {
+    private static ResourceBytes verifyStructureChange(Operation op, Operation previous, ResourceBytes previousHelmet)
+            throws IOException {
         var after = op.intent().after();
         var before = op.before();
         var base = before.tower().position();
-        var original = previous.current().intent().after();
+        var original = previous.intent().after();
         require(base != null && original.components().equals(before.components()));
         var context = RecoveryEnvelope.decode(op.intent().effects()).orElseThrow(IOException::new);
         boolean complete = op.phase() == Phase.COMPLETE;
@@ -605,7 +606,7 @@ public final class NativePortableCustody {
                 captured.put(cell, component.expectedState());
         });
         var oldVisual = visual(before, base);
-        String oldHelmet = Base64.getEncoder().encodeToString(previous.helmet().copy());
+        String oldHelmet = Base64.getEncoder().encodeToString(previousHelmet.copy());
         var now = blocks(after);
         Component newVisual = null;
         if (after.ground() == null) {
@@ -640,10 +641,26 @@ public final class NativePortableCustody {
             require(encoded.isEmpty());
             return null;
         }
+        return decodeHelmet(encoded);
+    }
+
+    private static ResourceBytes decodeHelmet(String encoded) throws IOException {
         require(!encoded.isEmpty());
         byte[] helmet = Base64.getDecoder().decode(encoded);
         require(Base64.getEncoder().encodeToString(helmet).equals(encoded));
         return new ResourceBytes(helmet);
+    }
+
+    private static ResourceBytes expandedHelmet(Operation expansion) throws IOException {
+        var context = shape(expansion);
+        var captured = context.original().content();
+        String marker = ";visualTemplates=[";
+        int start = captured.indexOf(marker);
+        require(start >= 0);
+        start += marker.length();
+        int end = captured.indexOf("];beforeVisuals=[", start);
+        require(end > start);
+        return decodeHelmet(captured.substring(start, end));
     }
 
     private static final Pattern STRUCTURE_POLICY = Pattern.compile(
@@ -774,6 +791,9 @@ public final class NativePortableCustody {
         InterruptedRepair interruptedRepair = null;
         long cancellations = 0;
         int repairs = 0;
+        int expansionAttempts = 0;
+        Operation activeExpansion = null;
+        ResourceBytes activeHelmet = null;
         State state = dormant;
         long expectedVersion = 0;
         try (var query = connection.prepareStatement("SELECT id,tower_id,kind,phase,expected_version,expected_generation,"
@@ -807,16 +827,37 @@ public final class NativePortableCustody {
                     }
                     String actualKind = text(rows, "kind");
                     if (EXPANDED_TRANSITIONS.contains(actualKind)) {
-                        require(expandedHistory.size() < MAX_EXPANDED_HISTORY);
-                        var op = readOperation(connection, rows, timedStructureExit(actualKind) ? 3 : 2, expectedVersion);
+                        boolean expanding = EXPAND.equals(actualKind);
+                        var op = readOperation(connection, rows, expanding ? 2 : 3, expectedVersion);
+                        boolean complete = op.phase() == Phase.COMPLETE;
                         require(state.equals(op.before()) && op.rowVersion() == receiptVersion
-                                && (op.phase() == Phase.COMPLETE && receiptVersion == 2
+                                && (complete && receiptVersion == 2
                                     || op.phase() == Phase.ROLLED_BACK && (receiptVersion == 2 || receiptVersion == 3)));
-                        expandedHistory.add(op);
-                        if (op.phase() == Phase.COMPLETE) {
-                            state = op.intent().after();
-                            if (STRUCTURE_EXIT_RECOVER.equals(actualKind)) operations.add(op);
+                        if (expanding) {
+                            require(activeExpansion == null && ++expansionAttempts <= MAX_EXPANSION_ATTEMPTS);
+                            expandedHistory.add(op);
+                            if (complete) {
+                                activeExpansion = op;
+                                activeHelmet = expandedHelmet(op);
+                            }
+                        } else {
+                            require(activeExpansion != null);
+                            if (complete) {
+                                expandedHistory.add(op);
+                                if (STRUCTURE_EXIT_RECOVER.equals(actualKind)) {
+                                    require(index + rollbacks.size() < MAX_PHYSICAL_HISTORY);
+                                    operations.add(op);
+                                }
+                                activeExpansion = null;
+                                activeHelmet = null;
+                            } else {
+                                // The same published expansion remains authoritative. Validate
+                                // each compensation without retaining a new footprint per attempt.
+                                // The anchor scan rejects any surviving tower-tagged stage.
+                                verifyStructureChange(op, activeExpansion, activeHelmet);
+                            }
                         }
+                        if (complete) state = op.intent().after();
                         expectedVersion = Math.addExact(expectedVersion, 2);
                         continue;
                     }

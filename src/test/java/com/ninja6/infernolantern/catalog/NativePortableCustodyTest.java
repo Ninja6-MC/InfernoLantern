@@ -127,6 +127,51 @@ class NativePortableCustodyTest {
         }
     }
 
+    @Test void repeatedCompensatedExitsKeepTheTowerEligibleToRecoverAfterRestart() throws Exception {
+        var file = directory.resolve("lanterns.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        UUID towerId;
+        Operation expanded;
+        try {
+            towerId = awardForRepair(repo, 1).tower();
+            var position = new Position(WORLD, 4, 70, 4, "NORTH");
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, true);
+            expanded = completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", false));
+            for (int i = 0; i < 20; i++) {
+                var intent = expandedIntent(repo, towerId, i % 2 == 0 ? "ADMIN_RECOVER" : "COMPACT", false);
+                var admitted = get(repo.beginStructureIntent(intent, 1));
+                var reconciling = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
+                        Phase.RECONCILING, "Verified unchanged structure"));
+                get(repo.resolveRollback(intent.id(), reconciling.rowVersion(), COMPENSATED));
+            }
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, checkpoint::complete);
+        Operation exit;
+        try {
+            var saved = get(checkpoint);
+            assertEquals(List.of(expanded), saved.expandedHistory());
+            assertEquals(expanded.intent().after(), saved.tower().state());
+            exit = completeNativeStructure(reopened, expandedIntent(reopened, towerId, "ADMIN_RECOVER", false));
+        } finally {
+            get(reopened.closeAsync());
+        }
+
+        var recovered = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var grounded = open(file, recovered::complete);
+        try {
+            var saved = get(recovered);
+            assertEquals(List.of(expanded, exit), saved.expandedHistory());
+            assertEquals(exit, saved.dropped().breaking());
+        } finally {
+            get(grounded.closeAsync());
+        }
+    }
+
     @Test void mismatchedExpandedVisualLineageHoldsBeforePaperInspection() throws Exception {
         var file = directory.resolve("lanterns.db");
         var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));

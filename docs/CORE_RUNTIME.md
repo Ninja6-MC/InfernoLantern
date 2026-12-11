@@ -166,6 +166,10 @@ from portable to compact to ground and back to portable. The retrieved item
 can be placed again, including after a clean restart.
 
 Right-click a placed base with an unmarked hand item to open its controls.
+New awards start at zero HP. Select an accepted stack, set the offered
+quantity and use **Confirm repair** to pay the quoted cost. Compact payment
+requires configured repair rates and the protection plugin's
+[exclusive slot lease service](RESOURCE_REPAIR.md#resource-repair-and-confirmation).
 The **Expand lantern** button requires the configured HP threshold, expired
 cooldown or approved session override, current permissions and available
 clearance. The declared variant geometry defines the full clearance in the
@@ -201,8 +205,10 @@ journals a loss and consumes the drop. Heat handling checks the current
 drop even if it moved into another loaded chunk in the same world. The
 award remains delivered. A later restart with that recorded loss stays on
 hold for review.
-Old footprints must have their recorded terrain. Where cycles reuse a cell,
-the newest record sets the expected block state. A pending award can reopen
+Startup checks restored blocks that older transitions physically wrote and
+rejects obsolete tagged entities. Once released, clearance that the tower
+never changed may be edited. Where cycles reuse a cell, the newest applicable
+record sets the expected block state. A pending award can reopen
 for retry if delivery never began or every
 attempt was cancelled before writing to inventory. A compensated placement
 records the exact slot where the lantern was restored. Startup checks that
@@ -233,7 +239,7 @@ compact mode, and the existing cascade holds incompatible persisted state.
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
 | Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
 | Switches, lighting, combat, blasts and pistons | Requires loaded component, protection-provider and owner registration. |
-| Repair, health view and campaign awards | One Java campaign award and a compact health and repair quote are supported. Player-facing payment remains pending. |
+| Repair, health view and campaign awards | One Java campaign award and compact repair are supported. Payment requires an exclusive slot lease. Expanded repair remains pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
 

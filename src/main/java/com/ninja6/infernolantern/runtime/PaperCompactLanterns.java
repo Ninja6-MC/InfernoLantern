@@ -8,6 +8,9 @@ import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperGroundItems;
+import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
+import com.ninja6.infernolantern.repair.RepairService;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
@@ -17,6 +20,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
+import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
@@ -54,9 +58,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /** Owner-thread routing for journaled Java lantern structures. */
@@ -94,6 +101,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final Map<Cell, Placed> reserved = new HashMap<>();
     private final Set<Cell> changing = new HashSet<>();
     private final Set<UUID> moving = new HashSet<>();
+    private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved);
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
     private boolean closed;
@@ -102,7 +110,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 CatalogService catalog, OverrideSessions sessions, PaperGroundItems ground,
                                 BiPredicate<Player, String> javaReady,
                                 Function<String, PaperAwardInventory.Appearance> appearance,
-                                PaperNativeAccess.PhysicalAccess protection) {
+                                PaperNativeAccess.PhysicalAccess protection, BooleanSupplier paymentAvailable,
+                                PaperRepairSlotProvider slots, Executor io) {
         this.plugin = Objects.requireNonNull(plugin);
         this.repository = Objects.requireNonNull(repository);
         this.catalog = Objects.requireNonNull(catalog);
@@ -114,7 +123,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         this.access = new PaperNativeAccess(sessions, catalog, plugin.getLogger());
         this.structures = new StructureLifecycle(repository, scheduler);
         this.repairView = new PaperCompactRepairView(plugin, repository, catalog, sessions, ground.identity(),
-                this::canInspectRepair, this::canTransition, this::transition);
+                this::canInspectRepair, this::canTransition, this::transition, this::authorizeRepair,
+                new RepairService(repository, catalog, scheduler, System::currentTimeMillis), paymentAvailable, slots, io);
     }
 
     /** Register before the general marked-item interaction guard. */
@@ -131,6 +141,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         }
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(this, plugin);
+        manager.registerEvents(fluids, plugin);
         manager.registerEvents(pistons, plugin);
         manager.registerEvents(repairView, plugin);
         started = true;
@@ -194,9 +205,21 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var tower = row.state().tower();
         if (tower.form() != Form.COMPACT || !observed(base, row)) return false;
         return access.repair(actor, settings, row, tower.deploymentRevision(), System.currentTimeMillis(),
-                (player, action, state, position, restoring) -> repairBaseAvailable(player, base, row)
-                        && protection.allowed(player, action, state, position, restoring)
-                        && repairBaseAvailable(player, base, row)).allowed();
+                repairProtection(base, row)).allowed();
+    }
+
+    private Optional<RepairService.Access> authorizeRepair(OverrideSessions.Session actor,
+            CatalogService.Snapshot settings, TowerSnapshot row, Cell base, CommitPermit menu) {
+        if (row.state().tower().form() != Form.COMPACT) return Optional.empty();
+        // A compact structure runs neither combat nor defence. The exact row and
+        // revision must remain current until this menu's authority is revoked.
+        return access.repairAccess(actor, settings, row, System.currentTimeMillis(), repairProtection(base, row), () -> menu);
+    }
+
+    private PaperNativeAccess.PhysicalAccess repairProtection(Cell base, TowerSnapshot row) {
+        return (player, action, state, position, restoring) -> repairBaseAvailable(player, base, row)
+                && protection.allowed(player, action, state, position, restoring)
+                && repairBaseAvailable(player, base, row);
     }
 
     private boolean repairBaseAvailable(Player player, Cell base, TowerSnapshot row) {
@@ -549,6 +572,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         repairView.close();
         structures.close();
         HandlerList.unregisterAll(this);
+        HandlerList.unregisterAll(fluids);
         HandlerList.unregisterAll(pistons);
     }
 
