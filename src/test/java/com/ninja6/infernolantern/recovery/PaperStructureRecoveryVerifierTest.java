@@ -104,6 +104,7 @@ class PaperStructureRecoveryVerifierTest {
     private Vector velocity = new Vector();
     private double stageY = 82.5;
     private int ticksLived = 29;
+    private int savedTicksLived = 29;
     private int chunkAccesses;
     private int entityReads;
     private int witnessCalls;
@@ -286,7 +287,7 @@ class PaperStructureRecoveryVerifierTest {
         stageStack = identity.create(new PaperRecoveryPortTest.Stack(),
                 new ItemToken(1, "fixture", towerId, 2), GroundPolicy.DEFAULT);
         var witnessOfDifferentGeneration = new PaperStructureRecoveryVerifier((ignored, row) ->
-                new Expected(priorOperation, expectedHelmet, new ResourceBytes(stageStack.serializeAsBytes()),
+                new Expected(priorOperation, expectedHelmet, new ResourceBytes(stageStack.serializeAsBytes()), savedTicksLived,
                         new CoverageProof(coverage, provenance)), (ignored, row) -> true);
         var wrongGeneration = witnessOfDifferentGeneration.observe(operation, row(operation));
         assertEquals("MIXED", wrongGeneration.physical().name());
@@ -330,6 +331,20 @@ class PaperStructureRecoveryVerifierTest {
     }
 
     @Test
+    void initialReadingMustMatchOrAdvanceTheIndependentlySavedStageAge() {
+        applyWorldEffects();
+        var operation = recovery(Phase.EFFECTS_APPLIED);
+        ticksLived = 0;
+        assertMixed(operation);
+        ticksLived = 28;
+        assertMixed(operation);
+        ticksLived = 29;
+        assertTrue(observe(operation).candidate());
+        ticksLived = 30;
+        assertTrue(observe(operation).candidate());
+    }
+
+    @Test
     void recheckAcceptsAdvancingTicksAndRejectsChangedProofAuthorityOrSnapshot() {
         applyWorldEffects();
         var operation = recovery(Phase.EFFECTS_APPLIED);
@@ -340,6 +355,9 @@ class PaperStructureRecoveryVerifierTest {
 
         ticksLived += 2;
         assertTrue(verifier.recheck(observation, operation, snapshot));
+        savedTicksLived++;
+        assertFalse(verifier.recheck(observation, operation, snapshot));
+        savedTicksLived--;
         ticksLived = 28;
         assertFalse(verifier.recheck(observation, operation, snapshot));
         ticksLived = 31;
@@ -386,7 +404,8 @@ class PaperStructureRecoveryVerifierTest {
     private PaperStructureRecoveryVerifier verifier() {
         return new PaperStructureRecoveryVerifier((operation, snapshot) -> {
             witnessCalls++;
-            return new Expected(priorOperation, expectedHelmet, expectedStage, new CoverageProof(coverage, provenance));
+            return new Expected(priorOperation, expectedHelmet, expectedStage, savedTicksLived,
+                    new CoverageProof(coverage, provenance));
         }, (operation, snapshot) -> {
             authorizationCalls++;
             return authorized;

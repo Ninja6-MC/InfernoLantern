@@ -128,8 +128,10 @@ owner chunk and compares the exact frozen row, recorded blocks, prior visual
 and named staged item. It checks the original visual's operation and helmet,
 the complete item stack and its operation tag, the pickup and physics flags,
 and competing representations in that chunk. The expected visual and stack
-must come from independently established evidence. The verifier never loads
-a chunk or changes a block, item, entity or receipt.
+must come from independently established evidence, as must the staged item's
+saved entity tick count. The initial reading and later recheck reject an age
+below their respective baselines. The verifier never loads a chunk or changes
+a block, item, entity or receipt.
 
 On Paper 26.3 build 249, the staged drop reopened with its mob pickup flag
 enabled even though staging disabled it. The verifier holds this loaded

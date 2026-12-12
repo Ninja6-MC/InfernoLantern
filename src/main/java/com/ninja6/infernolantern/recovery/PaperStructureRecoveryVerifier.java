@@ -45,18 +45,20 @@ public final class PaperStructureRecoveryVerifier {
     /**
      * The witness supplies independently established custody coverage for this exact frozen
      * operation and representation. It must establish the matched save set, complete search
-     * scope, prior visual lineage and expected item bytes independently of the live entities.
+     * scope, prior visual lineage, expected item bytes and saved entity ticks independently of
+     * the live entities. Staged items use Paper's unlimited-lifetime sentinel. The saved tick
+     * count is the separate persisted entity lifetime and may only advance after loading.
      * The provenance must change when any independently covered evidence changes.
      */
-    public record Expected(UUID visualOperation, ResourceBytes visualHelmet, ResourceBytes groundStack,
+    public record Expected(UUID visualOperation, ResourceBytes visualHelmet, ResourceBytes groundStack, int savedTicksLived,
                            PaperRecoveryPort.CoverageProof coverage) {
         public Expected {
             Objects.requireNonNull(visualOperation);
             Objects.requireNonNull(visualHelmet);
             Objects.requireNonNull(groundStack);
             Objects.requireNonNull(coverage);
-            if (visualHelmet.size() == 0 || groundStack.size() == 0) {
-                throw new IllegalArgumentException("Exact visual and ground stack bytes are required");
+            if (visualHelmet.size() == 0 || groundStack.size() == 0 || savedTicksLived < 0) {
+                throw new IllegalArgumentException("Exact visual, ground stack and saved entity ticks are required");
             }
         }
     }
@@ -362,7 +364,9 @@ public final class PaperStructureRecoveryVerifier {
                 return observation(op, tower, Physical.MIXED);
             }
         }
-        if (stage == null || !matchesStage(stage, op, ground, manifest.base(), expected.groundStack())) {
+        int ticksLived = stage == null ? -1 : stage.getTicksLived();
+        if (ticksLived < expected.savedTicksLived()
+                || !matchesStage(stage, op, ground, manifest.base(), expected.groundStack())) {
             return observation(op, tower, Physical.MIXED);
         }
         var component = manifest.visual();
@@ -372,14 +376,14 @@ public final class PaperStructureRecoveryVerifier {
         boolean quiesced = after && matchesQuiesced(visual, component, towerId, prior.deploymentRevision(),
                 expected.visualOperation());
         Physical physical = published ? Physical.BEFORE_WITH_STAGE : quiesced ? Physical.AFTER_WITH_STAGE : Physical.MIXED;
-        return new Observation(this, op, tower, expected, physical, allowed, stage.getTicksLived());
+        return new Observation(this, op, tower, expected, physical, allowed, ticksLived);
     }
 
     private boolean matchesStage(Item stage, Operation op, Ground ground, Position base, ResourceBytes stack) {
         if (!stage.isValid() || !stage.isPersistent() || !ground.world().equals(stage.getWorld().getUID())
                 || !at(stage.getLocation(), base.world(), base.x() + .5, base.y() + 1.5, base.z() + .5)
                 || stage.canPlayerPickup() || stage.canMobPickup() || !stage.isInvulnerable()
-                || !stage.isUnlimitedLifetime() || stage.hasGravity() || stage.getTicksLived() < 0
+                || !stage.isUnlimitedLifetime() || stage.hasGravity()
                 || stage.getOwner() != null || stage.getThrower() != null || !stage.getVelocity().isZero()) return false;
         var tags = stage.getPersistentDataContainer();
         var item = stage.getItemStack();
