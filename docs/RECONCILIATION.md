@@ -130,13 +130,13 @@ the complete item stack and its operation tag, the pickup and physics flags,
 and competing representations in that chunk. The expected visual and stack
 must come from independently established evidence, as must the staged item's
 saved entity tick count. The initial reading and later recheck reject an age
-below their respective baselines. The verifier never loads a chunk or changes
-a block, item, entity or receipt.
+below their respective baselines. Its public observation and recheck methods
+read loaded state without changing any blocks, entities or receipts.
 
-On Paper 26.3 build 249, the staged drop reopened with its mob pickup flag
-enabled even though staging disabled it. The verifier holds this loaded
-state. A coordinator must quarantine the exact named entity on the owner
-thread before checking it for recovery.
+On Paper 26.3 build 249, Paper re-enabled mob pickup on the staged drop after
+loading it. The public verifier holds this state. The coordinator can
+quarantine the exact otherwise eligible entity on the owner thread and then
+recheck it.
 
 An intact expanded tower and its unavailable stage are evidence of the
 before representation. Rolling back SQLite alone would leave that stage in
@@ -146,11 +146,22 @@ complete save coverage and current authorization. A recheck requires the same
 trusted evidence and owner observation. A terminal receipt, unknown chunk,
 mixed representation or changed proof cannot qualify.
 
-This verifier provides the observation and recheck for a recovery coordinator.
-The runtime continues to hold these operations until such a coordinator can
-establish the complete scope and safely finalize and publish the existing
-drop. Inspecting the recorded chunk alone cannot exclude other custody in
-unexamined inventories, containers or worlds.
+`PaperStructureRecoveryCoordinator` uses this observation for an explicit
+recovery attempt on an already-owned repository. It requires a trusted
+evidence provider and a revocable authorization lease covering the current
+catalog, explicit override, protection and custody. It holds an exact stage
+against mob pickup, rechecks the observation, and commits the exact
+`EFFECTS_APPLIED` operation under that lease. It then rechecks the settled
+row, lease and physical evidence before publishing the named drop. A failed
+publication keeps a recovery review only when the committed row still owns
+the representation. A terminal retry never acquires publication authority.
+
+Ordinary startup holds interrupted native exits. There is no startup
+registration for this coordinator. A startup integration needs a scoped
+writer handoff for the held store, independently matched complete evidence
+and current authorization while gameplay remains unavailable. Inspecting
+the recorded chunk alone cannot exclude other custody in unexamined
+inventories, containers or worlds.
 
 ## Offline backup verification
 

@@ -1,5 +1,7 @@
 package com.ninja6.infernolantern.recovery;
 
+import com.ninja6.infernolantern.catalog.CatalogCodec;
+import com.ninja6.infernolantern.catalog.CatalogConfig;
 import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
@@ -7,6 +9,7 @@ import com.ninja6.infernolantern.recovery.PaperRecoveryPort.CoverageProof;
 import com.ninja6.infernolantern.recovery.PaperStructureRecoveryVerifier.Expected;
 import com.ninja6.infernolantern.recovery.PaperStructureRecoveryVerifier.Observation;
 import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
@@ -21,6 +24,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Tower;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
+import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.bukkit.Bukkit;
@@ -41,15 +45,21 @@ import org.bukkit.util.Vector;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static com.ninja6.infernolantern.recovery.PaperRecoveryPortTest.proxy;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.STRUCTURE_EXIT_RECOVER;
@@ -85,6 +95,11 @@ class PaperStructureRecoveryVerifierTest {
     private final ResourceBytes expectedHelmet = new ResourceBytes(helmet.serializeAsBytes());
     private final ResourceBytes expectedStage = new ResourceBytes(originalStack.serializeAsBytes());
 
+    @TempDir Path directory;
+    private SqliteRepository repository;
+    private final ReconciliationServiceTest.Owner owner = new ReconciliationServiceTest.Owner();
+    private Runnable onVisualRemoval = () -> {};
+    private int pickupDelay;
     private World world;
     private Chunk chunk;
     private Field serverField;
@@ -166,8 +181,9 @@ class PaperStructureRecoveryVerifierTest {
     }
 
     @AfterEach
-    void restorePaper() throws IllegalAccessException {
+    void restorePaper() throws Exception {
         if (serverField != null) serverField.set(null, priorServer);
+        if (repository != null) result(repository.closeAsync());
     }
 
     @Test
@@ -386,6 +402,145 @@ class PaperStructureRecoveryVerifierTest {
         assertEquals(0, chunkAccesses);
     }
 
+    @Test
+    void coordinatorPublishesOnlyTheFreshExactReceiptAndTerminalRetryLeavesItUntouched() throws Exception {
+        long revision = appliedRepository();
+        applyWorldEffects();
+        mobPickup = true;
+        try (var coordinator = coordinator(revision, new CommitPermit(), () -> 100)) {
+            assertEquals(PaperStructureRecoveryCoordinator.Outcome.PUBLISHED,
+                    drain(coordinator.recover(operationId)));
+            assertEquals(1, entities.size());
+            assertEquals(stageId, entities.getFirst().getUniqueId());
+            assertFalse(stageTags.containsKey(STAGED));
+            assertEquals(operationId.toString(), stageTags.get(PaperItemIdentity.OPERATION));
+            assertTrue(pickup);
+            assertFalse(mobPickup);
+            assertTrue(gravity);
+            assertFalse(invulnerable);
+            assertFalse(unlimited);
+            assertEquals(20, pickupDelay);
+            assertEquals(29, ticksLived);
+
+            var completed = result(repository.operation(operationId)).orElseThrow();
+            assertEquals(Phase.COMPLETE, completed.phase());
+            assertEquals(60_100, completed.intent().after().tower().expandAfter());
+            assertEquals(stageId, completed.intent().after().ground().entity());
+            int priorWitnessCalls = witnessCalls;
+            assertEquals(PaperStructureRecoveryCoordinator.Outcome.TERMINAL,
+                    drain(coordinator.recover(operationId)));
+            assertEquals(priorWitnessCalls, witnessCalls);
+            assertEquals(1, entities.size());
+            assertTrue(result(repository.pendingOperations(null, 10)).isEmpty());
+        }
+    }
+
+    @Test
+    void revokedCommitPermitLeavesPendingExitAndTheIdentifiedStageFenced() throws Exception {
+        long revision = appliedRepository();
+        applyWorldEffects();
+        mobPickup = true;
+        var permit = new CommitPermit();
+        try (var coordinator = coordinator(revision, permit, () -> {
+            permit.revoke();
+            return 100;
+        })) {
+            assertEquals(PaperStructureRecoveryCoordinator.Outcome.HELD,
+                    drain(coordinator.recover(operationId)));
+            assertEquals(Phase.EFFECTS_APPLIED, result(repository.operation(operationId)).orElseThrow().phase());
+            assertEquals(2, entities.size());
+            assertTrue(stageTags.containsKey(STAGED));
+            assertFalse(mobPickup);
+            assertFalse(pickup);
+        }
+    }
+
+    @Test
+    void changedProofDuringVisualRemovalKeepsTheStageAndRecordsThePublicationHold() throws Exception {
+        long revision = appliedRepository();
+        applyWorldEffects();
+        onVisualRemoval = () -> provenance = "replacement independent save set";
+        try (var coordinator = coordinator(revision, new CommitPermit(), () -> 100)) {
+            assertEquals(PaperStructureRecoveryCoordinator.Outcome.HELD,
+                    drain(coordinator.recover(operationId)));
+            assertEquals(1, entities.size());
+            assertEquals(stageId, entities.getFirst().getUniqueId());
+            assertTrue(stageTags.containsKey(STAGED));
+            assertFalse(pickup);
+            assertFalse(gravity);
+            assertTrue(invulnerable);
+            assertTrue(unlimited);
+            assertEquals(Phase.COMPLETE, result(repository.operation(operationId)).orElseThrow().phase());
+            var pending = result(repository.pendingOperations(null, 10));
+            assertEquals(1, pending.size());
+            assertEquals("structure-activation-review", pending.getFirst().intent().kind());
+            assertEquals(Phase.RECONCILING, pending.getFirst().phase());
+        }
+    }
+
+    @Test
+    void incompleteCoverageNeverQuarantinesAnOtherwiseIdenticalLoadedStage() throws Exception {
+        long revision = appliedRepository();
+        applyWorldEffects();
+        coverage = Coverage.INCOMPLETE;
+        mobPickup = true;
+        try (var coordinator = coordinator(revision, new CommitPermit(), () -> 100)) {
+            assertEquals(PaperStructureRecoveryCoordinator.Outcome.HELD,
+                    drain(coordinator.recover(operationId)));
+            assertTrue(mobPickup);
+            assertEquals(2, entities.size());
+            assertEquals(Phase.EFFECTS_APPLIED, result(repository.operation(operationId)).orElseThrow().phase());
+        }
+    }
+
+    private long appliedRepository() throws Exception {
+        repository = result(SqliteRepository.open(directory.resolve("coordinator.db"), 8));
+        var variant = Map.of("light-level", 15, "maximum-hp", 100, "expansion-cooldown-ms", 60_000,
+                "player-switches", Map.of("light", false, "defence", false),
+                "geometry", Map.of("compact-model", "fixture:compact", "expanded-model", "fixture:expanded",
+                        "width", 1, "height", 3, "depth", 1, "light-x", 0, "light-y", 1, "light-z", 0));
+        var config = CatalogConfig.parse(Map.of("schema", 1, "variants", Map.of("fixture", variant)));
+        var catalog = result(repository.publishCatalog(result(repository.catalog()), CatalogCodec.candidate(config),
+                Map.of("fixture", CatalogCodec.definition(config.variants().get("fixture"))), Set.of()));
+        var exit = recovery(Phase.EFFECTS_APPLIED, 2);
+        result(repository.createTower(new Tower(towerId, "fixture", 80, 100, Form.PORTABLE, 1, 1,
+                null, null, false, false, 0, 0)));
+        result(repository.beginCatalogIntent(new Intent(priorOperation, towerId, 0, 1, 1, "fixture-placement", exit.before(),
+                new Document(1, "Expanded tower fixture")), catalog.revision()));
+        result(repository.advanceOperation(priorOperation, 0, Phase.INTENT, Phase.EFFECTS_APPLIED,
+                "Expanded tower fixture"));
+        result(repository.completeOperation(priorOperation, 1, "Expanded tower fixture"));
+        result(repository.beginStructureIntent(exit.intent(), catalog.revision()));
+        result(repository.advanceOperation(operationId, 0, Phase.INTENT, exit.phase(), exit.evidence()));
+        return catalog.revision();
+    }
+
+    private PaperStructureRecoveryCoordinator coordinator(long revision, CommitPermit permit, LongSupplier clock) {
+        var lease = new PaperStructureRecoveryCoordinator.Authorization(revision, GroundPolicy.DEFAULT, permit);
+        return new PaperStructureRecoveryCoordinator(repository, owner, (operation, snapshot) -> {
+            owner.assertOwner();
+            witnessCalls++;
+            return new Expected(priorOperation, expectedHelmet, expectedStage, savedTicksLived,
+                    new CoverageProof(coverage, provenance));
+        }, (operation, snapshot) -> {
+            owner.assertOwner();
+            return authorized ? lease : null;
+        }, clock);
+    }
+
+    private <T> T drain(CompletableFuture<T> future) throws Exception {
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!future.isDone() && System.nanoTime() < limit) {
+            owner.run();
+            if (!future.isDone()) Thread.sleep(1);
+        }
+        return result(future);
+    }
+
+    private static <T> T result(CompletableFuture<T> future) throws Exception {
+        return future.get(10, TimeUnit.SECONDS);
+    }
+
     private void applyWorldEffects() {
         blocks.put(cell(81), AIR);
         equipped = null;
@@ -416,7 +571,9 @@ class PaperStructureRecoveryVerifierTest {
         return new TowerSnapshot(operation.before(), 9, operationId);
     }
 
-    private Operation recovery(Phase phase) {
+    private Operation recovery(Phase phase) { return recovery(phase, 8); }
+
+    private Operation recovery(Phase phase, long version) {
         var prior = new Tower(towerId, "fixture", 80, 100, Form.EXPANDED, 2, 2, controller, base,
                 false, false, 0, 0);
         var recovered = new Tower(towerId, "fixture", 80, 100, Form.GROUND, 3, 3, null, null,
@@ -428,14 +585,14 @@ class PaperStructureRecoveryVerifierTest {
         var after = new State(recovered, new Ground(stageId, worldId, 0, 0, operationId, "active"), List.of());
         var captured = new LinkedHashMap<Cell, String>();
         captured.put(cell(81), IRON);
-        String caller = "Request[operation=" + operationId + ", tower=" + towerId + ", rowVersion=8"
+        String caller = "Request[operation=" + operationId + ", tower=" + towerId + ", rowVersion=" + version
                 + ", generation=2, revision=2, actor=" + controller + ", session=" + UUID.randomUUID()
                 + ", action=ADMIN_RECOVER, base=" + base + ", policy=" + new Policy(1, 50, 60_000, 90, true)
                 + "]\nSource=none;captured=" + captured + ";blocks=[];visualTemplates=[];beforeVisuals=["
                 + standId + ":" + Base64.getEncoder().encodeToString(expectedHelmet.copy())
                 + "];stagedVisuals=[];stagedGround=" + stageId;
         var effects = RecoveryEnvelope.timedStructure(STRUCTURE_EXIT_RECOVER, anchor, new Document(1, caller), 60_000);
-        var intent = new Intent(operationId, towerId, 8, 2, 2, STRUCTURE_EXIT_RECOVER, after, effects);
+        var intent = new Intent(operationId, towerId, version, 2, 2, STRUCTURE_EXIT_RECOVER, after, effects);
         long phaseRevision = switch (phase) {
             case INTENT -> 0;
             case EFFECTS_APPLIED -> 1;
@@ -482,6 +639,12 @@ class PaperStructureRecoveryVerifierTest {
             case "isMarker", "isInvisible", "isInvulnerable", "isPersistent", "isValid" -> true;
             case "hasGravity" -> false;
             case "getEquipment" -> equipment;
+            case "remove" -> {
+                owner.assertOwner();
+                entities.removeIf(entity -> entity.getUniqueId().equals(id));
+                onVisualRemoval.run();
+                yield null;
+            }
             case "getPersistentDataContainer" -> data(tags);
             default -> throw unexpected(method.getName());
         });
@@ -502,16 +665,35 @@ class PaperStructureRecoveryVerifierTest {
             case "isUnlimitedLifetime" -> unlimited;
             case "hasGravity" -> gravity;
             case "getTicksLived" -> ticksLived;
+            case "setCanPlayerPickup", "setCanMobPickup", "setInvulnerable", "setGravity", "setUnlimitedLifetime",
+                    "setPickupDelay" -> {
+                owner.assertOwner();
+                switch (method.getName()) {
+                    case "setCanPlayerPickup" -> pickup = (boolean) args[0];
+                    case "setCanMobPickup" -> mobPickup = (boolean) args[0];
+                    case "setInvulnerable" -> invulnerable = (boolean) args[0];
+                    case "setGravity" -> gravity = (boolean) args[0];
+                    case "setUnlimitedLifetime" -> unlimited = (boolean) args[0];
+                    case "setPickupDelay" -> pickupDelay = (int) args[0];
+                    default -> throw unexpected(method.getName());
+                }
+                yield null;
+            }
             case "getItemStack" -> stageStack;
             case "getPersistentDataContainer" -> data(stageTags);
             default -> throw unexpected(method.getName());
         });
     }
 
-    private static PersistentDataContainer data(Map<NamespacedKey, Object> tags) {
+    private PersistentDataContainer data(Map<NamespacedKey, Object> tags) {
         return proxy(PersistentDataContainer.class, (method, args) -> switch (method.getName()) {
             case "get" -> tags.get(args[0]);
             case "has" -> tags.containsKey(args[0]);
+            case "remove" -> {
+                owner.assertOwner();
+                tags.remove(args[0]);
+                yield null;
+            }
             default -> throw unexpected(method.getName());
         });
     }

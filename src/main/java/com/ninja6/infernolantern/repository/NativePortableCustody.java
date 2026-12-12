@@ -40,7 +40,7 @@ public final class NativePortableCustody {
     private static final Set<String> EXPANDED_TRANSITIONS = Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER);
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
-    private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
+    static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
     static final String ITEM_PICKUP = "item-pickup";
     static final String PICKUP_INTENT = "Native pickup recorded before effect admission";
     static final String PICKUP_ARMED = "Native pickup effects admitted";
