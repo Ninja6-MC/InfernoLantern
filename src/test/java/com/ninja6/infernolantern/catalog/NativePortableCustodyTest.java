@@ -187,6 +187,82 @@ class NativePortableCustodyTest {
         assertPreservedHold(file, saved -> fail("The mismatched visual must not reach the witness"));
     }
 
+    @ParameterizedTest
+    @EnumSource(value = Phase.class, names = {"INTENT", "EFFECTS_APPLIED"})
+    void interruptedExpandedRecoveryKeepsEveryReservationAndTheOriginalJournal(Phase cut) throws Exception {
+        var file = directory.resolve("interrupted-recovery.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        Operation exit;
+        try {
+            var towerId = expandAwardForRecovery(repo);
+            var intent = expandedIntent(repo, towerId, "ADMIN_RECOVER", false);
+            exit = get(repo.beginStructureIntent(intent, 1));
+            if (cut == Phase.EFFECTS_APPLIED) {
+                exit = get(repo.advanceOperation(intent.id(), exit.rowVersion(), Phase.INTENT, cut,
+                        "Owner verified named structure effects; world/player saves remain independent"));
+            }
+            assertEquals(cut, exit.phase());
+            assertEquals(intent.id(), get(repo.tower(towerId)).orElseThrow().activeOperation());
+            assertEquals(Form.EXPANDED, get(repo.tower(towerId)).orElseThrow().state().tower().form());
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var expectedCells = Set.of(new Cell(WORLD, 4, 70, 4), new Cell(WORLD, 4, 71, 4),
+                new Cell(WORLD, 4, 72, 4));
+        byte[] bytes = Files.readAllBytes(file);
+        for (int restart = 0; restart < 2; restart++) {
+            var projection = new AtomicReference<SqliteRepository.HeldReservations>();
+            var failure = assertThrows(ExecutionException.class, () -> get(SqliteRepository.openNativePortable(
+                    file, 8, projection::set, saved -> fail("An interrupted structure exit has no startup replay"))));
+            assertEquals(NativeStartupHold.Reason.PENDING_OPERATIONS,
+                    assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
+            var held = projection.get();
+            assertNotNull(held);
+            try {
+                assertEquals(expectedCells, held.cells());
+                assertArrayEquals(bytes, Files.readAllBytes(file));
+            } finally {
+                get(held.closeAsync());
+            }
+        }
+    }
+
+    @Test void completedExpandedRecoveryHoldsIfTheExactGroundPublicationCannotBeProved() throws Exception {
+        var file = directory.resolve("unpublished-expanded-recovery.db");
+        var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        Operation exit;
+        try {
+            var towerId = expandAwardForRecovery(repo);
+            exit = completeNativeStructure(repo, expandedIntent(repo, towerId, "ADMIN_RECOVER", false));
+            var row = get(repo.tower(towerId)).orElseThrow();
+            assertEquals(Form.GROUND, row.state().tower().form());
+            assertEquals(exit.intent().after().ground(), row.state().ground());
+            assertEquals(60_100, row.state().tower().expandAfter());
+        } finally {
+            get(repo.closeAsync());
+        }
+        for (int restart = 0; restart < 2; restart++) {
+            var checked = new AtomicBoolean();
+            assertPreservedHold(file, saved -> {
+                assertEquals(exit, saved.dropped().breaking());
+                assertEquals(exit.intent().after().ground(), saved.tower().state().ground());
+                checked.set(true);
+                return false;
+            });
+            assertTrue(checked.get());
+        }
+    }
+
+    private static UUID expandAwardForRecovery(SqliteRepository repo) throws Exception {
+        var towerId = awardForRepair(repo, 1).tower();
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+        finishRepair(repo, towerId, false, true);
+        completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", false));
+        return towerId;
+    }
+
     private static Intent expandedIntent(SqliteRepository repo, UUID towerId, String action, boolean corruptVisual)
             throws Exception {
         return expandedIntent(repo, towerId, action, corruptVisual, 1);

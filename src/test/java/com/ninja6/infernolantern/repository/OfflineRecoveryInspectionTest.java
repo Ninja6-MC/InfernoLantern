@@ -31,6 +31,7 @@ class OfflineRecoveryInspectionTest {
     private final UUID session = UUID.randomUUID();
     private final UUID world = UUID.randomUUID();
     private final UUID entity = UUID.randomUUID();
+    private final UUID priorVisual = UUID.randomUUID();
     private final UUID tower = UUID.randomUUID();
     private final UUID operation = UUID.randomUUID();
 
@@ -78,6 +79,63 @@ class OfflineRecoveryInspectionTest {
         assertTrue(report.output().contains("Journal phase: " + phase));
         assertTrue(report.output().contains("not inspected for terminal receipt"));
         assertNoPrivateValues(report);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Phase.class, names = {"INTENT", "EFFECTS_APPLIED"})
+    void pendingExpandedRecoveryShowsOnlyOptInLocatorsWithoutChangingTheCapture(Phase phase) throws Exception {
+        var capture = expandedRecovery(phase, adminRecipe(), entity);
+        var database = capture.resolve("lanterns.db");
+        var owner = capture.resolve("lanterns.db.owner");
+        byte[] originalDatabase = Files.readAllBytes(database);
+        byte[] originalOwner = Files.readAllBytes(owner);
+
+        var report = inspect(capture);
+        assertEquals(0, report.status());
+        assertTrue(report.output().contains("Journal phase: " + phase));
+        assertTrue(report.output().contains("Frozen tower row: matches pending journal"));
+        assertTrue(report.output().contains("Expanded admin recovery recipe: supported"));
+        assertTrue(report.output().contains("Minecraft saves: unexamined"));
+        assertFalse(report.output().contains("Owned block:"));
+        assertNoPrivateValues(report);
+
+        report = inspect(capture, "--locators");
+        assertEquals(0, report.status());
+        assertTrue(report.output().contains("World UUID: " + world));
+        assertTrue(report.output().contains("Chunk X: -7"));
+        assertTrue(report.output().contains("Chunk Z: 11"));
+        assertTrue(report.output().contains("Owned block: -109 70 177"));
+        assertFalse(report.output().contains("Owned block: -109 71 177"));
+        assertTrue(report.output().contains("Prior visual entity UUID: " + priorVisual));
+        assertTrue(report.output().contains("Ground entity UUID: " + entity));
+        for (var id : List.of(actor, session, tower, operation)) assertFalse(report.output().contains(id.toString()));
+        assertFalse(report.output().contains("private journal evidence"));
+        assertFalse(report.output().contains("opaque preparation"));
+        assertTrue(report.output().contains("Minecraft saves: unexamined"));
+        assertArrayEquals(originalDatabase, Files.readAllBytes(database));
+        assertArrayEquals(originalOwner, Files.readAllBytes(owner));
+        try (var paths = Files.list(capture)) {
+            assertEquals(List.of("lanterns.db", "lanterns.db.owner"),
+                    paths.map(p -> p.getFileName().toString()).sorted().toList());
+        }
+    }
+
+    @Test void terminalExpandedRecoveryDoesNotProvideLocators() throws Exception {
+        var report = inspect(expandedRecovery(Phase.COMPLETE, adminRecipe(), entity), "--locators");
+        assertEquals(0, report.status());
+        assertTrue(report.output().contains("Journal phase: COMPLETE"));
+        assertTrue(report.output().contains("not inspected for terminal receipt"));
+        assertNoPrivateValues(report);
+    }
+
+    @Test void forgedExpandedRecoveryRecipeAndCollidingStageDoNotProvideLocators() throws Exception {
+        var forged = inspect(expandedRecovery(Phase.INTENT, recipe(), entity), "--locators");
+        var collision = inspect(expandedRecovery(Phase.INTENT, adminRecipe(), priorVisual), "--locators");
+        for (var report : List.of(forged, collision)) {
+            assertEquals(0, report.status());
+            assertTrue(report.output().contains("Expanded admin recovery recipe: unsupported or unavailable"));
+            assertNoPrivateValues(report);
+        }
     }
 
     @Test void journalMismatchAndLegacyRecipeDoNotProvideLocators() throws Exception {
@@ -166,10 +224,8 @@ class OfflineRecoveryInspectionTest {
     }
 
     private Path fixture(Phase phase, Document effects) throws Exception {
-        var capture = Files.createDirectory(root.resolve("native capture #%"));
+        var capture = emptyStore();
         var database = capture.resolve("lanterns.db");
-        var repository = SqliteRepository.openCatalogOnly(database, 8).get(10, TimeUnit.SECONDS);
-        repository.closeAsync().get(10, TimeUnit.SECONDS);
         var before = new State(tower(Form.PORTABLE, 1), null, List.of());
         var after = new State(tower(Form.GROUND, 2),
                 new Ground(entity, world, -7, 11, operation, "active"), List.of());
@@ -192,6 +248,68 @@ class OfflineRecoveryInspectionTest {
         return capture;
     }
 
+    private Path expandedRecovery(Phase phase, Document effects, UUID drop) throws Exception {
+        var capture = emptyStore();
+        var beforeTower = new Tower(tower, "fixture", 80, 100, Form.EXPANDED, 2, 5, actor,
+                new Position(world, -109, 70, 177, "north"), false, true, 300, 400);
+        var before = new State(beforeTower, null, List.of(
+                new Component("block", ComponentKind.BLOCK, world, -109, 70, 177,
+                        "minecraft:air", "minecraft:iron_block", null, null),
+                new Component("clearance", ComponentKind.BLOCK, world, -109, 71, 177,
+                        "minecraft:air", "minecraft:air", null, null),
+                new Component("visual", ComponentKind.ENTITY, world, -109, 70, 177,
+                        null, null, priorVisual, "minecraft:armor_stand")));
+        var afterTower = new Tower(tower, "fixture", 80, 100, Form.GROUND, 3, 6, null,
+                null, false, true, 300, 400);
+        var after = new State(afterTower, new Ground(drop, world, -7, 11, operation, "active"), List.of());
+        try (var connection = PrivateSqlite.open(capture.resolve("lanterns.db"));
+             var sql = connection.createStatement();
+             var row = connection.prepareStatement("INSERT INTO towers VALUES(?,"
+                     + "'fixture',80,100,'EXPANDED',2,5,?,?,-109,70,177,'north',0,1,300,400,7,?)");
+             var manifest = connection.prepareStatement("INSERT INTO manifest_components VALUES(?,5,?,?,?,?,?,?,?,?,?,?,1)");
+             var journal = connection.prepareStatement("INSERT INTO operations VALUES("
+                     + "?,?,6,2,5,?,?,?,?,?,?,?,'private journal evidence')")) {
+            sql.execute("INSERT INTO variants VALUES('fixture',0,'ACTIVE',1,'private definition',0)");
+            row.setString(1, tower.toString());
+            row.setString(2, actor.toString());
+            row.setString(3, world.toString());
+            row.setString(4, phase == Phase.COMPLETE ? null : operation.toString());
+            row.executeUpdate();
+            for (var component : before.components()) {
+                manifest.setString(1, tower.toString());
+                manifest.setString(2, component.id());
+                manifest.setString(3, component.kind().name());
+                manifest.setString(4, world.toString());
+                manifest.setInt(5, component.x());
+                manifest.setInt(6, component.y());
+                manifest.setInt(7, component.z());
+                manifest.setString(8, component.originalState());
+                manifest.setString(9, component.expectedState());
+                manifest.setString(10, component.entity() == null ? null : component.entity().toString());
+                manifest.setString(11, component.entityType());
+                manifest.executeUpdate();
+            }
+            journal.setString(1, operation.toString());
+            journal.setString(2, tower.toString());
+            journal.setString(3, STRUCTURE_EXIT_RECOVER);
+            journal.setBytes(4, SnapshotCodec.encode(before));
+            journal.setBytes(5, SnapshotCodec.encode(after));
+            journal.setInt(6, effects.version());
+            journal.setString(7, effects.content());
+            journal.setString(8, phase.name());
+            journal.setInt(9, phase == Phase.INTENT ? 0 : phase == Phase.EFFECTS_APPLIED ? 1 : 2);
+            journal.executeUpdate();
+        }
+        return capture;
+    }
+
+    private Path emptyStore() throws Exception {
+        var capture = Files.createTempDirectory(root, "native capture #%");
+        var repository = SqliteRepository.openCatalogOnly(capture.resolve("lanterns.db"), 8).get(10, TimeUnit.SECONDS);
+        repository.closeAsync().get(10, TimeUnit.SECONDS);
+        return capture;
+    }
+
     private void insertTower(PreparedStatement row, Phase phase) throws Exception {
         row.setString(1, tower.toString());
         row.setString(2, phase == Phase.COMPLETE || phase == Phase.ROLLED_BACK ? null : operation.toString());
@@ -209,9 +327,14 @@ class OfflineRecoveryInspectionTest {
         return RecoveryEnvelope.item("item-drop", new Anchor(world, -7, 11), original);
     }
 
+    private Document adminRecipe() {
+        return RecoveryEnvelope.timedStructure(STRUCTURE_EXIT_RECOVER, new Anchor(world, -7, 11),
+                new Document(1, "opaque preparation"), 1000);
+    }
+
     private void assertNoPrivateValues(Report report) {
         var all = report.output() + report.errors();
-        for (var id : List.of(actor, world, entity, tower, operation, session)) {
+        for (var id : List.of(actor, world, entity, priorVisual, tower, operation, session)) {
             assertFalse(all.contains(id.toString()));
         }
         assertFalse(all.contains(root.toString()));

@@ -146,7 +146,7 @@ sourceSets.test {
 }
 tasks.register<JavaExec>("offlineRecoveryInspection") {
     group = "verification"
-    description = "Inspects one item-drop journal in a copied offline native database."
+    description = "Inspects one recovery operation in a copied offline native database."
     classpath = offlineRecovery.runtimeClasspath
     mainClass.set("com.ninja6.infernolantern.repository.OfflineRecoveryInspection")
     javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
