@@ -163,7 +163,7 @@ public final class PaperStructureRecoveryVerifier {
         live.visual().remove();
         // Removing the old entity may notify listeners. Check all remaining evidence again.
         var afterRemoval = capture(operation, tower, View.VISUAL_REMOVED);
-        if (!eligible(afterRemoval, policy) || !same(previous, afterRemoval.observation())) return false;
+        if (!eligible(afterRemoval, policy) || !same(live.observation(), afterRemoval.observation())) return false;
         var item = afterRemoval.stage();
         permit.requireValid();
         try {

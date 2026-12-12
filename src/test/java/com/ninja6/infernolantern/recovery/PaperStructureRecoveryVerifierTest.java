@@ -479,6 +479,30 @@ class PaperStructureRecoveryVerifierTest {
     }
 
     @Test
+    void ageRegressionDuringVisualRemovalHoldsEvenAboveTheOriginalSample() throws Exception {
+        long revision = appliedRepository();
+        applyWorldEffects();
+        onVisualRemoval = () -> ticksLived = 40;
+        try (var coordinator = coordinator(revision, new CommitPermit(), () -> {
+            ticksLived = 100;
+            return 100;
+        })) {
+            assertEquals(PaperStructureRecoveryCoordinator.Outcome.HELD,
+                    drain(coordinator.recover(operationId)));
+            assertEquals(40, ticksLived);
+            assertEquals(1, entities.size());
+            assertEquals(stageId, entities.getFirst().getUniqueId());
+            assertTrue(stageTags.containsKey(STAGED));
+            assertFalse(pickup);
+            assertTrue(unlimited);
+            assertEquals(Phase.COMPLETE, result(repository.operation(operationId)).orElseThrow().phase());
+            var pending = result(repository.pendingOperations(null, 10));
+            assertEquals(1, pending.size());
+            assertEquals("structure-activation-review", pending.getFirst().intent().kind());
+        }
+    }
+
+    @Test
     void incompleteCoverageNeverQuarantinesAnOtherwiseIdenticalLoadedStage() throws Exception {
         long revision = appliedRepository();
         applyWorldEffects();
