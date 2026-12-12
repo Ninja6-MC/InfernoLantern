@@ -83,6 +83,43 @@ The SQLite sidecar hold takes precedence over every receipt. On a store eligible
 
 For a pending payment, stop the server and preserve the original database, sidecars, player files and world together. Review the [repair journal and checkpoint requirements](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) on an isolated copy. An empty slot is only the expected remainder when the payment exhausted the source stack. Even an exact match cannot prove that these files belong to the same save set. Never edit escrow rows, reissue resources or grant HP based on this status.
 
+## Native expanded recovery across restart
+
+Expanded recovery stages one tagged ground item, removes the owned structure,
+commits the exit and publishes the item. These steps cross Paper entity,
+chunk and SQLite saves. Use the saved operation and exact entity identity
+when comparing copies.
+
+| Journal state | Startup behavior |
+| --- | --- |
+| `INTENT` | Admit no recovery action. Keep the full recorded reservation and preserve the original tower and any staged drop for review. |
+| `EFFECTS_APPLIED` or `RECONCILING` | Keep the reservation and do not publish a staged item or restore the tower. Each observed save needs its own provenance. |
+| `COMPLETE` with unproved publication | Keep gameplay on hold. The receipt can record GROUND and the exit cooldown before the old visual is removed or the item becomes available. |
+| `COMPLETE` with matching published drop and custody | Resume the existing entity and its saved lifetime. Normal pickup or expiry can advance the same tower. |
+
+The sidecar hold takes precedence over journal inspection. A terminal database
+row does not prove that Paper persisted publication. Preserve both the
+database and the world and player saves before investigating a hold.
+
+On disposable Paper 26.3 build 249, an isolated copy of a published expanded
+recovery drop reopened with the same tagged entity at a saved age close to
+expiry. It expired once and recorded one loss. The original award, HP and exit
+cooldown were preserved. The next restart held the loss receipt for review.
+
+Separate abrupt stops before callback delivery captured two pending phases.
+At `INTENT`, the original base and equipped visual were present with one
+unavailable staged drop. At `EFFECTS_APPLIED`, the base had been restored and
+the old visual was still present with its equipment removed. The same kind
+of unavailable drop was already staged. Raw and separately checkpointed
+copies stayed held and kept the exact entities and their respective saved
+player and database bytes.
+
+A stop after the terminal commit but before publication recorded GROUND and
+the exit deadline. Paper still saved the quiesced visual and the unavailable
+drop. A terminal receipt therefore provides no fresh authority to publish
+the item. In this terminal case the current row records no reserved
+structure cells.
+
 ## Offline backup verification
 
 A settled database can pass startup checks with an older player save. Use the
@@ -151,11 +188,15 @@ The inspector checks the native header, pinned schema, and SQLite integrity
 through the private read-only driver. It uses the existing owner marker for
 a read lock, accepts databases up to 256 MiB, and creates no files in the
 capture. It reports a missing operation, the selected operation's phase, and
-whether a pending operation still owns the exact frozen tower row. A supported
-item-drop recipe adds recorded source and target locators only when
-`--locators` is appended inside the quoted arguments. Keep that output local.
-It includes the player UUID and inventory slot, the world UUID and chunk
-coordinates, and the ground entity UUID.
+whether a pending operation still owns the exact frozen tower row. Append
+`--locators` inside the quoted arguments to display recorded identifiers for
+a supported pending recipe. Keep that output local.
+
+- Item drop locators include the player UUID and inventory slot, the world
+  UUID and chunk coordinates, and the ground entity UUID.
+- Expanded administrator recovery locators include the recorded chunk, changed
+  block positions, prior visual UUID and staged drop UUID. These identify where
+  to look in the saved world.
 
 The locators describe the journal's expected scope. Minecraft saves and other
 custody remain unexamined. The command performs no recovery, and its output
@@ -215,4 +256,4 @@ copies. Its capture and custody scope are specific to the synthetic case.
 
 Local verification uses real temporary SQLite databases, fault-injection triggers that share the private driver, a controllable owner scheduler and strict API doubles executing the Paper port. It covers each pending phase, independent-save order models, incomplete/unmatched/missing states, exact operation/version checks, multiple coordinators, fresh finalization, SQL failure/reopen, source change, unload, close, terminal no-replay, post-completion review, newer-row preservation, reservation retention/release, strict envelopes, actual producer emission and existing stage age/marker behavior. These tests are not a Paper process, save scanner or live compatibility result.
 
-Before #11/G1 acceptance, integrate an independently reviewed source/save coverage provider and readiness coordinator; prove every automatic case with matched independent database/world/entity/player/container save sets; test before/after intent, source removal/staging, verification, phase commit, completion and activation interruptions; verify exact existing tagged-drop discovery and native remaining lifetime; and prove full structure/visual/service observation. Unknown legacy and actual audited cases need a separately reviewed evidence-based administrative plan. Keep #9/#10 integration and native placement claims pending. Do not publish private identifiers, coordinates, host paths, raw databases, full logs or unsanitized save dumps in the evidence.
+Before #11/G1 acceptance, integrate an independently reviewed source/save coverage provider and readiness coordinator. Prove each automatic case with matched independent database, world, entity, player and container save sets. Extend the interruption and observation coverage across the supported structure, inventory and service operations. Unknown legacy and actual audited cases need a separately reviewed evidence-based administrative plan. Do not publish private identifiers, coordinates, host paths, raw databases, full logs or unsanitized save dumps in the evidence.

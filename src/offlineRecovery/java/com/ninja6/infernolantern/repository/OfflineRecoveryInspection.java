@@ -10,9 +10,11 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.UUID;
 
+import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardOpenOption.READ;
 
@@ -115,6 +117,9 @@ public final class OfflineRecoveryInspection {
 
             String journal = phase + "\nFrozen tower row: matches pending journal";
             var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
+            if (STRUCTURE_EXIT_RECOVER.equals(intent.kind())) {
+                return journal + "\n" + adminRecovery(operation, recipe, locators);
+            }
             if (recipe == null || !"item-drop".equals(recipe.kind())
                     || !RecoveryEnvelope.supports(operation, recipe)) {
                 return journal + "\nItem-drop recipe: unsupported or unavailable";
@@ -128,6 +133,54 @@ public final class OfflineRecoveryInspection {
                     + "\nWorld UUID: " + anchor.world() + "\nChunk X: " + anchor.chunkX()
                     + "\nChunk Z: " + anchor.chunkZ() + "\nGround entity UUID: " + intent.after().ground().entity();
         }
+    }
+
+    private static String adminRecovery(Operation operation, RecoveryEnvelope.Context recipe, boolean locators) {
+        String unsupported = "Expanded admin recovery recipe: unsupported or unavailable";
+        var intent = operation.intent();
+        var before = operation.before();
+        var drop = intent.after().ground();
+        if (recipe == null || recipe.profile() != RecoveryEnvelope.Profile.STRUCTURE
+                || recipe.exitCooldownMillis() == null || recipe.original().version() != 1
+                || !RecoveryEnvelope.supports(operation, recipe)
+                || intent.expectedGeneration() != before.tower().generation()
+                || intent.expectedDeploymentRevision() != before.tower().deploymentRevision()
+                || !"active".equals(drop.status())) return unsupported;
+
+        var anchor = recipe.anchor();
+        var position = before.tower().position();
+        var cells = new HashSet<Cell>();
+        Component visual = null;
+        boolean writesBlock = false;
+        for (var component : before.components()) {
+            if (!anchor.world().equals(component.world()) || component.x() >> 4 != anchor.chunkX()
+                    || component.z() >> 4 != anchor.chunkZ()) return unsupported;
+            if (component.kind() == ComponentKind.BLOCK) {
+                if (!cells.add(new Cell(component.world(), component.x(), component.y(), component.z()))) return unsupported;
+                writesBlock |= !component.originalState().equals(component.expectedState());
+            } else {
+                if (visual != null || !"minecraft:armor_stand".equals(component.entityType())
+                        || component.entity().equals(drop.entity())
+                        || component.x() != position.x() || component.y() != position.y()
+                        || component.z() != position.z()) return unsupported;
+                visual = component;
+            }
+        }
+        if (!writesBlock || visual == null
+                || !cells.contains(new Cell(position.world(), position.x(), position.y(), position.z()))) return unsupported;
+
+        String report = "Expanded admin recovery recipe: supported";
+        if (!locators) return report;
+        var result = new StringBuilder(report).append("\nWorld UUID: ").append(anchor.world())
+                .append("\nChunk X: ").append(anchor.chunkX()).append("\nChunk Z: ").append(anchor.chunkZ());
+        for (var component : before.components()) {
+            if (component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState())) {
+                result.append("\nOwned block: ").append(component.x()).append(' ')
+                        .append(component.y()).append(' ').append(component.z());
+            }
+        }
+        return result.append("\nPrior visual entity UUID: ").append(visual.entity())
+                .append("\nGround entity UUID: ").append(drop.entity()).toString();
     }
 
     private static final class Refused extends IOException {
