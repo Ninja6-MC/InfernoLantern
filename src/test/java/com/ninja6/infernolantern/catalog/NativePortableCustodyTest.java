@@ -189,6 +189,11 @@ class NativePortableCustodyTest {
 
     private static Intent expandedIntent(SqliteRepository repo, UUID towerId, String action, boolean corruptVisual)
             throws Exception {
+        return expandedIntent(repo, towerId, action, corruptVisual, 1);
+    }
+
+    private static Intent expandedIntent(SqliteRepository repo, UUID towerId, String action, boolean corruptVisual,
+                                         int threshold) throws Exception {
         var before = get(repo.tower(towerId)).orElseThrow();
         var current = before.state().tower();
         var base = current.position();
@@ -221,7 +226,7 @@ class NativePortableCustodyTest {
         var anchor = anchor(base);
         var ground = drop ? new Ground(UUID.randomUUID(), anchor.world(), anchor.chunkX(), anchor.chunkZ(), operation, "active") : null;
         var helmet = Base64.getEncoder().encodeToString(HELMET.copy());
-        var policy = new Policy(1, 1, 60_000, 90, drop);
+        var policy = new Policy(1, threshold, 60_000, 90, drop);
         String priorHelmet = corruptVisual ? "AA==" : helmet;
         var original = new Document(1, "Request[operation=" + operation + ", tower=" + towerId + ", rowVersion="
                 + before.rowVersion() + ", generation=" + current.generation() + ", revision=" + current.deploymentRevision()
@@ -506,23 +511,57 @@ class NativePortableCustodyTest {
         assertFalse(acknowledgement.isDone());
     }
 
-    @Test void repairHistoryBudgetPreservesTheReservedBreakAndPickup() throws Exception {
-        var file = directory.resolve("repair-limit.db");
+    @Test void repairPastSixteenReceiptsReachesThresholdAndPreservesPhysicalCustody() throws Exception {
+        var file = directory.resolve("repair-history.db");
         var repo = open(file, checkpoint -> fail("Empty store"));
-        var position = new Position(WORLD, 4, 70, 4, "north");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        UUID towerId;
         try {
-            var delivery = awardForRepair(repo);
-            completeNativeStructure(repo, nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0));
-            for (int i = 0; i < 16; i++) finishRepair(repo, delivery.tower(), false, false);
-            var failure = assertThrows(ExecutionException.class,
-                    () -> beginRepair(repo, delivery.tower()));
-            assertInstanceOf(com.ninja6.infernolantern.repository.RepositoryException.Conflict.class, failure.getCause());
-            completeNativeStructure(repo, nativeBreakIntent(repo, delivery.tower()));
-            pickUp(repo, delivery.tower(), position, GROUND, 4);
+            towerId = awardForRepair(repo).tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            for (int i = 0; i < 16; i++)
+                assertEquals(PaymentPhase.COMMITTED, finishRepair(repo, towerId, false, false).payment());
+            assertEquals(PaymentPhase.REFUNDED, finishRepair(repo, towerId, true, true).payment());
         } finally {
             get(repo.closeAsync());
         }
-        get(open(file, saved -> saved.retrieved() && saved.tower().state().tower().hp() == 48).closeAsync());
+
+        var beforeThreshold = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var compact = open(file, beforeThreshold::complete);
+        try {
+            assertEquals(48, get(beforeThreshold).tower().state().tower().hp());
+            assertEquals(PaymentPhase.COMMITTED, finishRepair(compact, towerId, false, false).payment());
+            completeNativeStructure(compact, expandedIntent(compact, towerId, "EXPAND", false, 50));
+        } finally {
+            get(compact.closeAsync());
+        }
+
+        var deployed = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var expanded = open(file, deployed::complete);
+        try {
+            var saved = get(deployed);
+            assertEquals(51, saved.tower().state().tower().hp());
+            assertEquals(Form.EXPANDED, saved.tower().state().tower().form());
+            completeNativeStructure(expanded, expandedIntent(expanded, towerId, "COMPACT", false, 50));
+            completeNativeStructure(expanded, nativeBreakIntent(expanded, towerId));
+            pickUp(expanded, towerId, position, GROUND, 4);
+        } finally {
+            get(expanded.closeAsync());
+        }
+
+        var retrieved = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var portable = open(file, retrieved::complete);
+        try {
+            var saved = get(retrieved);
+            assertTrue(saved.retrieved());
+            assertEquals(towerId, saved.tower().state().tower().id());
+            assertEquals(51, saved.tower().state().tower().hp());
+            assertEquals(4, saved.tower().state().tower().generation());
+            assertEquals(4, saved.slot());
+            assertEquals(GROUND, saved.item());
+        } finally {
+            get(portable.closeAsync());
+        }
     }
 
     private static final class RepairSlot implements RepairService.Inventory {

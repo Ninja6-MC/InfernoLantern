@@ -129,9 +129,10 @@ and terminal outcome. Startup replays the award, placements, breaks and
 pickups in order. It requires a matching escrow for every repair and
 preserves all fields except HP in a committed repair. A witnessed restoration
 leaves the original state. Generic repair receipts, mismatches, missing or
-extra escrow rows and ambiguous repairs retain the startup hold. A dedicated
-budget of 16 native repair receipts includes restorations and leaves the
-original room for physical custody transitions intact.
+extra escrow rows and ambiguous repairs retain the startup hold. Startup
+checks repair receipts in order within the native database inspection size
+limit. Repair receipts do not consume the journal capacity reserved for
+physical custody transitions.
 
 The receipt describes a payment already verified at settlement. A later
 catalog publication or lawful inventory movement does not require reading the

@@ -38,7 +38,6 @@ public final class NativePortableCustody {
     private static final int MAX_EXPANSION_ATTEMPTS = 8;
     private static final String EXPAND = "structure-expand";
     private static final Set<String> EXPANDED_TRANSITIONS = Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER);
-    private static final int MAX_REPAIR_HISTORY = 16;
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     private static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
@@ -151,22 +150,20 @@ public final class NativePortableCustody {
     }
 
     /** Called only inside witnessed repair admission, before the matching escrow is inserted. */
-    static boolean admitsRepair(Connection connection, Intent intent, State before, Escrow escrow) throws SQLException {
+    static boolean admitsRepair(Intent intent, State before, Escrow escrow) {
         return RepairPayment.KIND.equals(intent.kind()) && before.tower().form() == Form.COMPACT
                 && before.tower().generation() > 0
                 && (before.tower().generation() - 1) % COMPACT_CYCLE.size() == 1
                 && RepairPayment.changesOnlyHp(before, intent.after())
                 && intent.effects().version() == RepairPayment.FENCED_VERSION
-                && RepairPayment.witnessedBefore(intent.effects(), escrow) != null
-                && countRepairEscrows(connection) < MAX_REPAIR_HISTORY;
+                && RepairPayment.witnessedBefore(intent.effects(), escrow) != null;
     }
 
-    private static int countRepairEscrows(Connection connection) throws SQLException {
-        try (var query = connection.prepareStatement("SELECT COUNT(*) FROM (SELECT 1 FROM repair_escrows LIMIT ?)")) {
-            query.setInt(1, MAX_REPAIR_HISTORY + 1);
-            try (var rows = query.executeQuery()) {
-                return rows.next() ? rows.getInt(1) : MAX_REPAIR_HISTORY + 1;
-            }
+    private static long countRepairEscrows(Connection connection) throws SQLException, IOException {
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT COUNT(*) FROM repair_escrows")) {
+            require(rows.next());
+            return rows.getLong(1);
         }
     }
 
@@ -239,8 +236,7 @@ public final class NativePortableCustody {
     }
 
     static Optional<Checkpoint> read(Connection connection, boolean pendingRecovery) throws Exception {
-        int repairEscrows = countRepairEscrows(connection);
-        require(repairEscrows <= MAX_REPAIR_HISTORY);
+        long repairEscrows = countRepairEscrows(connection);
         try (var query = connection.createStatement()) {
             try (var rows = query.executeQuery("SELECT 1 FROM catalog_award_holds LIMIT 1")) {
                 require(!rows.next());
@@ -781,7 +777,7 @@ public final class NativePortableCustody {
                            List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair, List<Operation> expandedHistory) {}
 
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant,
-                                       boolean pendingRecovery, int repairEscrows) throws Exception {
+                                       boolean pendingRecovery, long repairEscrows) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
         var expandedHistory = new ArrayList<Operation>();
@@ -790,7 +786,7 @@ public final class NativePortableCustody {
         InterruptedPickup interrupted = null;
         InterruptedRepair interruptedRepair = null;
         long cancellations = 0;
-        int repairs = 0;
+        long repairs = 0;
         int expansionAttempts = 0;
         Operation activeExpansion = null;
         ResourceBytes activeHelmet = null;
