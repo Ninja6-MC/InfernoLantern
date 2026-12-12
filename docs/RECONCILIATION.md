@@ -120,6 +120,36 @@ drop. A terminal receipt therefore provides no fresh authority to publish
 the item. In this terminal case the current row records no reserved
 structure cells.
 
+### Owner-thread structure verification
+
+`PaperStructureRecoveryVerifier` checks the typed pending expanded
+administrator recovery used by the native Java runtime. It reads the loaded
+owner chunk and compares the exact frozen row, recorded blocks, prior visual
+and named staged item. It checks the original visual's operation and helmet,
+the complete item stack and its operation tag, the pickup and physics flags,
+and competing representations in that chunk. The expected visual and stack
+must come from independently established evidence. The verifier never loads
+a chunk or changes a block, item, entity or receipt.
+
+On Paper 26.3 build 249, the staged drop reopened with its mob pickup flag
+enabled even though staging disabled it. The verifier holds this loaded
+state. A coordinator must quarantine the exact named entity on the owner
+thread before checking it for recovery.
+
+An intact expanded tower and its unavailable stage are evidence of the
+before representation. Rolling back SQLite alone would leave that stage in
+the world. An applied exit with restored terrain, the quiesced visual and the
+exact staged drop can be a candidate only at `EFFECTS_APPLIED`, with matched
+complete save coverage and current authorization. A recheck requires the same
+trusted evidence and owner observation. A terminal receipt, unknown chunk,
+mixed representation or changed proof cannot qualify.
+
+This verifier provides the observation and recheck for a recovery coordinator.
+The runtime continues to hold these operations until such a coordinator can
+establish the complete scope and safely finalize and publish the existing
+drop. Inspecting the recorded chunk alone cannot exclude other custody in
+unexamined inventories, containers or worlds.
+
 ## Offline backup verification
 
 A settled database can pass startup checks with an older player save. Use the
