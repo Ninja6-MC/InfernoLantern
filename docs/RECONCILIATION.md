@@ -2,7 +2,7 @@
 
 Task #11 is **partial**. `ReconciliationService` implements explicit, asynchronous recovery calls. `RecoveryEnvelope` records a strict observation recipe, `PaperRecoveryPort` supplies a one-attempt item observation boundary, and `MatchedItemSaves` compares that observation with independently inspected save evidence. The general reconciliation service is still unwired. The opt-in compact Java runtime can roll back narrowly verified pre-effect pickups and unarmed repairs during startup.
 
-Tasks #9/#10 and G1 remain open. Service tests and API doubles do not accept native placement, independent world/player-save recovery or the already audited test environment. Preserve that environment and its scenario evidence; do not install this development candidate there to try to clear quarantine.
+The G1 interruption and save-order matrix remains open. Native Java structure evidence covers settled transitions. Independent world and player saves still require their own recovery evidence. Preserve that environment and its scenario evidence; do not install this development candidate there to try to clear quarantine.
 
 ## Recipe is not observation or save proof
 

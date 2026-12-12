@@ -3,10 +3,14 @@ package com.ninja6.infernolantern.runtime;
 import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.access.PaperNativeAccess;
 import com.ninja6.infernolantern.award.PaperAwardInventory;
+import com.ninja6.infernolantern.catalog.CatalogConfig.Geometry;
 import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperGroundItems;
+import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
+import com.ninja6.infernolantern.repair.RepairService;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
@@ -16,6 +20,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
+import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
@@ -39,26 +44,33 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
-/** Owner-thread routing for one-cell compact structures in the Java gameplay slice. */
+/** Owner-thread routing for journaled Java lantern structures. */
 public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private static final String BASE_BLOCK = "minecraft:iron_block";
+
+    private record Placed(UUID tower, Form form, long revision, Set<Cell> footprint) {}
 
     private record Placement(int slot, ItemToken token, byte[] source, Cell support, String supportState) {
         boolean matches(Player player) {
@@ -85,9 +97,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final BiPredicate<Player, String> javaReady;
     private final Function<String, PaperAwardInventory.Appearance> appearance;
     private final PaperNativeAccess.PhysicalAccess protection;
-    private final Map<Cell, UUID> placed = new HashMap<>();
+    private final Map<Cell, Placed> placed = new HashMap<>();
+    private final Map<Cell, Placed> reserved = new HashMap<>();
     private final Set<Cell> changing = new HashSet<>();
     private final Set<UUID> moving = new HashSet<>();
+    private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved);
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
     private boolean closed;
@@ -96,7 +110,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 CatalogService catalog, OverrideSessions sessions, PaperGroundItems ground,
                                 BiPredicate<Player, String> javaReady,
                                 Function<String, PaperAwardInventory.Appearance> appearance,
-                                PaperNativeAccess.PhysicalAccess protection) {
+                                PaperNativeAccess.PhysicalAccess protection, BooleanSupplier paymentAvailable,
+                                PaperRepairSlotProvider slots, Executor io) {
         this.plugin = Objects.requireNonNull(plugin);
         this.repository = Objects.requireNonNull(repository);
         this.catalog = Objects.requireNonNull(catalog);
@@ -108,7 +123,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         this.access = new PaperNativeAccess(sessions, catalog, plugin.getLogger());
         this.structures = new StructureLifecycle(repository, scheduler);
         this.repairView = new PaperCompactRepairView(plugin, repository, catalog, sessions, ground.identity(),
-                this::canInspectRepair);
+                this::canInspectRepair, this::canTransition, this::transition, this::authorizeRepair,
+                new RepairService(repository, catalog, scheduler, System::currentTimeMillis), paymentAvailable, slots, io);
     }
 
     /** Register before the general marked-item interaction guard. */
@@ -117,11 +133,15 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (closed || started) throw new IllegalStateException("Compact routes are already started or closed");
         if (resumed != null) {
             var tower = resumed.tower();
-            if (tower.form() != Form.COMPACT) throw new IllegalArgumentException("Expected a compact structure");
-            placed.put(cell(tower.position()), tower.id());
+            if (tower.form() != Form.COMPACT && tower.form() != Form.EXPANDED) {
+                throw new IllegalArgumentException("Expected a placed structure");
+            }
+            publish(cell(tower.position()), new Placed(tower.id(), tower.form(), tower.deploymentRevision(),
+                    blockCells(resumed)));
         }
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(this, plugin);
+        manager.registerEvents(fluids, plugin);
         manager.registerEvents(pistons, plugin);
         manager.registerEvents(repairView, plugin);
         started = true;
@@ -130,9 +150,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     /** Include both published structures and cells whose effects may still be changing. */
     public boolean reserved(Cell cell) {
         requireOwner();
-        Cell below = new Cell(cell.world(), cell.x(), cell.y() - 1, cell.z());
-        return placed.containsKey(cell) || changing.contains(cell)
-                || placed.containsKey(below) || changing.contains(below);
+        return reserved.containsKey(cell) || changing.contains(cell);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -174,31 +192,69 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (closed || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK || clicked == null
                 || event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY) return;
         Cell base = cell(clicked);
-        UUID tower = placed.get(base);
-        if (tower == null) return;
+        Placed structure = placed.get(base);
+        if (structure == null) return;
         event.setCancelled(true);
-        if (event.getHand() == EquipmentSlot.HAND && !changing.contains(base)) repairView.open(event.getPlayer(), tower, base);
+        if (event.getHand() == EquipmentSlot.HAND && !changing.contains(base)) {
+            repairView.open(event.getPlayer(), structure.tower(), base);
+        }
     }
 
     private boolean canInspectRepair(OverrideSessions.Session actor, CatalogService.Snapshot settings,
                                      TowerSnapshot row, Cell base) {
         var tower = row.state().tower();
-        if (tower.form() != Form.COMPACT || !base.equals(cell(tower.position())) || !tower.id().equals(placed.get(base))
-                || !row.mutationReady() || row.state().components().stream().noneMatch(component ->
-                        component.kind() == ComponentKind.BLOCK && component.world().equals(base.world()) && component.x() == base.x()
-                                && component.y() == base.y() && component.z() == base.z()
-                                && BASE_BLOCK.equals(component.expectedState()))) return false;
+        if (tower.form() != Form.COMPACT || !observed(base, row)) return false;
         return access.repair(actor, settings, row, tower.deploymentRevision(), System.currentTimeMillis(),
-                (player, action, state, position, restoring) -> repairBaseAvailable(player, base, row)
-                        && protection.allowed(player, action, state, position, restoring)
-                        && repairBaseAvailable(player, base, row)).allowed();
+                repairProtection(base, row)).allowed();
+    }
+
+    private Optional<RepairService.Access> authorizeRepair(OverrideSessions.Session actor,
+            CatalogService.Snapshot settings, TowerSnapshot row, Cell base, CommitPermit menu) {
+        if (row.state().tower().form() != Form.COMPACT) return Optional.empty();
+        // A compact structure runs neither combat nor defence. The exact row and
+        // revision must remain current until this menu's authority is revoked.
+        return access.repairAccess(actor, settings, row, System.currentTimeMillis(), repairProtection(base, row), () -> menu);
+    }
+
+    private PaperNativeAccess.PhysicalAccess repairProtection(Cell base, TowerSnapshot row) {
+        return (player, action, state, position, restoring) -> repairBaseAvailable(player, base, row)
+                && protection.allowed(player, action, state, position, restoring)
+                && repairBaseAvailable(player, base, row);
     }
 
     private boolean repairBaseAvailable(Player player, Cell base, TowerSnapshot row) {
         var tower = row.state().tower();
-        return !closed && !changing.contains(base) && tower.id().equals(placed.get(base)) && reachable(player, tower.position())
+        return !closed && !changing.contains(base) && observed(base, row) && reachable(player, tower.position())
                 && javaReady.test(player, tower.variantId())
                 && BASE_BLOCK.equals(player.getWorld().getBlockAt(base.x(), base.y(), base.z()).getBlockData().getAsString());
+    }
+
+    private boolean canTransition(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                                  TowerSnapshot row, Cell base) {
+        if (!observed(base, row) || changing.contains(base)) return false;
+        var tower = row.state().tower();
+        Action action = tower.form() == Form.COMPACT ? Action.EXPAND : Action.COMPACT;
+        return access.structure(actor, settings, UUID.randomUUID(), row, action, tower.position(),
+                System.currentTimeMillis(), (player, kind, state, target, restoring) ->
+                        repairBaseAvailable(player, base, row)
+                                && protection.allowed(player, kind, state, target, restoring)
+                                && repairBaseAvailable(player, base, row)).isPresent();
+    }
+
+    private boolean transition(Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                               TowerSnapshot row, Cell base) {
+        if (!observed(base, row) || !catalog.isPublished(settings)) return false;
+        var tower = row.state().tower();
+        Action action = tower.form() == Form.COMPACT ? Action.EXPAND : Action.COMPACT;
+        return submit(base, null, player, actor, tower.id(), action, null, row, settings);
+    }
+
+    private boolean observed(Cell base, TowerSnapshot row) {
+        var structure = placed.get(base);
+        var tower = row.state().tower();
+        return structure != null && row.mutationReady() && tower.position() != null && base.equals(cell(tower.position()))
+                && structure.tower().equals(tower.id()) && structure.form() == tower.form()
+                && structure.revision() == tower.deploymentRevision();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -206,80 +262,93 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         Cell cell = cell(event.getBlock());
         if (closed || !reserved(cell)) return;
         event.setCancelled(true);
-        UUID tower = placed.get(cell);
-        if (tower == null || changing.contains(cell)) return;
+        Placed structure = placed.get(cell);
+        if (structure == null || changing.contains(cell)) return;
         Player player = event.getPlayer();
         var actor = sessions.capture(player);
         if (actor == null) return;
-        submit(cell, null, player, actor, tower, Action.BREAK, null);
+        Action action = structure.form() == Form.COMPACT ? Action.BREAK : Action.ADMIN_RECOVER;
+        submit(cell, null, player, actor, structure.tower(), action, null);
     }
 
     private void submit(Cell cell, Position requested, Player player, OverrideSessions.Session actor, UUID tower,
                         Action action, Placement source) {
-        if (!moving.add(tower)) return;
-        changing.add(cell);
+        submit(cell, requested, player, actor, tower, action, source, null, null);
+    }
+
+    private boolean submit(Cell cell, Position requested, Player player, OverrideSessions.Session actor, UUID tower,
+                           Action action, Placement source, TowerSnapshot expected, CatalogService.Snapshot settings) {
+        var previous = placed.get(cell);
+        var initial = Set.of(cell, above(cell));
+        if (initial.stream().anyMatch(target -> conflict(target, previous)) || !moving.add(tower)) return false;
+        changing.addAll(initial);
         repository.tower(tower).whenComplete((found, failure) -> owner(() -> {
-            if (failure != null || found.isEmpty()) {
-                releaseRejected(cell, tower, player);
+            if (failure != null || found.isEmpty()
+                    || expected != null && (!found.get().equals(expected) || !catalog.isPublished(settings))) {
+                releaseRejected(initial, tower, player);
                 return;
             }
-            try {
-                begin(cell, requested, player, actor, action, source, found.get());
-            } catch (RuntimeException unavailable) {
-                releaseRejected(cell, tower, player);
-            }
+            begin(cell, requested, player, actor, action, source, found.get(), previous, initial);
         }));
+        return true;
     }
 
     private void begin(Cell cell, Position requested, Player player, OverrideSessions.Session actor, Action action,
-                       Placement source, TowerSnapshot before) {
+                       Placement source, TowerSnapshot before, Placed previous, Set<Cell> initial) {
         var tower = before.state().tower();
         boolean placing = action == Action.PLACE;
         var settings = catalog.current();
         if (!actor.id().equals(sessions.currentSession(player)) || settings.isEmpty()
                 || (placing && (tower.form() != Form.PORTABLE || !source.matches(player)
                         || !source.token().equals(ItemLifecycle.token(tower))))
-                || (!placing && (tower.form() != Form.COMPACT || !cell.equals(cell(tower.position()))))) {
-            releaseRejected(cell, tower.id(), player);
+                || (!placing && (previous != placed.get(cell) || !observed(cell, before)))) {
+            releaseRejected(initial, tower.id(), player);
             return;
         }
         String variant = tower.variantId();
-        var template = appearance.apply(variant);
         var entry = settings.get().entries().get(variant);
-        if (template == null || entry == null) {
-            releaseRejected(cell, tower.id(), player);
-            return;
-        }
-        ItemStack model = template.item().clone();
-        var meta = model.getItemMeta();
-        var compactModel = org.bukkit.NamespacedKey.fromString(entry.definition().geometry().compactModel());
-        if (meta == null || compactModel == null) {
-            releaseRejected(cell, tower.id(), player);
-            return;
-        }
-        meta.setItemModel(compactModel);
-        model.setItemMeta(meta);
         Position base = placing ? requested : tower.position();
-        var grant = access.structure(actor, settings.get(), UUID.randomUUID(), before, action, base,
-                System.currentTimeMillis(),
-                (candidate, kind, state, target, restoring) -> reachable(candidate, target)
-                        && protection.allowed(candidate, kind, state, target, restoring)
-                        && (restoring || protection.allowed(candidate, kind, state,
-                                new Position(target.world(), target.x(), target.y() + 1, target.z(), target.orientation()), false))
-                        && reachable(candidate, target) && !closed
-                        && (restoring || clearDropSpace(candidate, target)
-                                && javaReady.test(candidate, variant) && sourceAvailable(candidate, source)));
-        if (grant.isEmpty()) {
-            releaseRejected(cell, tower.id(), player);
+        var next = new HashSet<Cell>();
+        var footprint = new HashSet<Cell>(initial);
+        PaperStructureEffects effects;
+        PaperNativeAccess.StructureAccess permit;
+        try {
+            var template = appearance.apply(variant);
+            if (template == null || entry == null) {
+                releaseRejected(initial, tower.id(), player);
+                return;
+            }
+            var layout = layout(base, entry.definition().geometry(), template.item(), action == Action.EXPAND);
+            boolean dropping = action == Action.BREAK || action == Action.ADMIN_RECOVER;
+            if (!dropping) {
+                for (var voxel : layout.voxels()) {
+                    next.add(new Cell(base.world(), Math.addExact(base.x(), voxel.x()),
+                            Math.addExact(base.y(), voxel.y()), Math.addExact(base.z(), voxel.z())));
+                }
+            }
+            if (previous != null) footprint.addAll(previous.footprint());
+            footprint.addAll(next);
+            if (conflict(footprint, initial, previous)) {
+                releaseRejected(initial, tower.id(), player);
+                return;
+            }
+            permit = access.structure(actor, settings.get(), UUID.randomUUID(), before, action, base,
+                    System.currentTimeMillis(), (candidate, kind, state, target, restoring) ->
+                            physical(candidate, kind, state, target, restoring, footprint, variant, source,
+                                    placing || dropping, next)).orElse(null);
+            if (permit == null || conflict(footprint, initial, previous)) {
+                releaseRejected(initial, tower.id(), player);
+                return;
+            }
+            int slot = placing ? source.slot() : player.getInventory().getHeldItemSlot();
+            effects = new PaperStructureEffects(player, permit::currentSession, permit, layout, slot,
+                    template.item(), template.ground(), ground, false);
+        } catch (RuntimeException unavailable) {
+            releaseRejected(initial, tower.id(), player);
             return;
         }
 
-        var permit = grant.get();
-        var layout = new PaperStructureEffects.Layout(List.of(new PaperStructureEffects.Voxel(0, 0, 0, BASE_BLOCK)),
-                List.of(new PaperStructureEffects.Visual(0, 0, 0, new ResourceBytes(model.serializeAsBytes()))));
-        int slot = placing ? source.slot() : player.getInventory().getHeldItemSlot();
-        var effects = new PaperStructureEffects(player, permit::currentSession, permit, layout, slot,
-                template.item(), template.ground(), ground, false);
+        changing.addAll(footprint);
         structures.execute(permit.request(), effects).whenComplete((result, failure) -> owner(() -> {
             if (failure != null || result.outcome() == StructureLifecycle.Outcome.QUARANTINED) {
                 // A physical effect or reservation may remain. Keep direct edits blocked.
@@ -287,14 +356,96 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 return;
             }
             if (result.outcome() != StructureLifecycle.Outcome.COMMITTED) {
-                releaseRejected(cell, tower.id(), player);
+                releaseRejected(footprint, tower.id(), player);
                 return;
             }
-            if (placing) placed.put(cell, tower.id());
-            else placed.remove(cell);
-            changing.remove(cell);
+            if (next.isEmpty()) publish(cell, null);
+            else publish(cell, new Placed(tower.id(), action == Action.EXPAND ? Form.EXPANDED : Form.COMPACT,
+                    Math.incrementExact(tower.deploymentRevision()), Set.copyOf(next)));
+            changing.removeAll(footprint);
             moving.remove(tower.id());
         }));
+    }
+
+    private boolean conflict(Cell cell, Placed previous) {
+        return changing.contains(cell) || reserved.containsKey(cell) && reserved.get(cell) != previous;
+    }
+
+    private boolean conflict(Set<Cell> footprint, Set<Cell> initial, Placed previous) {
+        return footprint.stream().anyMatch(target -> !initial.contains(target) && conflict(target, previous));
+    }
+
+    private void publish(Cell base, Placed structure) {
+        var old = placed.remove(base);
+        if (old != null) {
+            for (Cell cell : old.footprint()) reserved.remove(cell, old);
+            reserved.remove(above(base), old);
+        }
+        if (structure == null) return;
+        placed.put(base, structure);
+        for (Cell cell : structure.footprint()) reserved.put(cell, structure);
+        reserved.put(above(base), structure);
+    }
+
+    private boolean physical(Player player, PaperNativeAccess.Action action, State before, Position base,
+                             boolean restoring, Set<Cell> footprint, String variant, Placement source,
+                             boolean needsClearDropSpace, Set<Cell> next) {
+        if (closed || !reachable(player, base)) return false;
+        for (Cell cell : footprint) {
+            var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
+            if ((cell.x() >> 4) != (base.x() >> 4) || (cell.z() >> 4) != (base.z() >> 4)
+                    || !available(player.getWorld(), target)
+                    || !protection.allowed(player, action, before, target, restoring)) return false;
+        }
+        if (!restoring && action == PaperNativeAccess.Action.EXPAND
+                && !expandableClearance(player.getWorld(), cell(base), next)) return false;
+        return !closed && reachable(player, base) && (restoring
+                || (!needsClearDropSpace || clearDropSpace(player, base))
+                        && javaReady.test(player, variant) && sourceAvailable(player, source));
+    }
+
+    private static boolean expandableClearance(World world, Cell base, Set<Cell> footprint) {
+        for (Cell cell : footprint) {
+            if (cell.equals(base)) continue;
+            if (!world.getUID().equals(cell.world()) || !world.isChunkLoaded(cell.x() >> 4, cell.z() >> 4)) return false;
+            var block = world.getBlockAt(cell.x(), cell.y(), cell.z());
+            if (!block.isEmpty() && !"minecraft:water[level=0]".equals(block.getBlockData().getAsString())) return false;
+        }
+        return true;
+    }
+
+    private static PaperStructureEffects.Layout layout(Position base, Geometry geometry, ItemStack item,
+                                                       boolean expanded) {
+        var model = item.clone();
+        var meta = model.getItemMeta();
+        var key = org.bukkit.NamespacedKey.fromString(expanded ? geometry.expandedModel() : geometry.compactModel());
+        if (meta == null || key == null) throw new IllegalArgumentException("Invalid lantern model");
+        meta.setItemModel(key);
+        model.setItemMeta(meta);
+        var voxels = expanded ? expandedVoxels(base.orientation(), geometry)
+                : List.of(new PaperStructureEffects.Voxel(0, 0, 0, BASE_BLOCK));
+        return new PaperStructureEffects.Layout(voxels,
+                List.of(new PaperStructureEffects.Visual(0, 0, 0, new ResourceBytes(model.serializeAsBytes()))));
+    }
+
+    static List<PaperStructureEffects.Voxel> expandedVoxels(String orientation, Geometry geometry) {
+        var facing = BlockFace.valueOf(orientation.toUpperCase(java.util.Locale.ROOT));
+        var result = new ArrayList<PaperStructureEffects.Voxel>();
+        for (int x = 0; x < geometry.width(); x++) {
+            for (int y = 0; y < geometry.height(); y++) {
+                for (int z = 0; z < geometry.depth(); z++) {
+                    String replacement = x == 0 && y == 0 && z == 0 ? BASE_BLOCK : null;
+                    result.add(switch (facing) {
+                        case NORTH -> new PaperStructureEffects.Voxel(x, y, z, replacement);
+                        case EAST -> new PaperStructureEffects.Voxel(-z, y, x, replacement);
+                        case SOUTH -> new PaperStructureEffects.Voxel(-x, y, -z, replacement);
+                        case WEST -> new PaperStructureEffects.Voxel(z, y, -x, replacement);
+                        default -> throw new IllegalArgumentException("Invalid lantern orientation");
+                    });
+                }
+            }
+        }
+        return result;
     }
 
     private static boolean sourceAvailable(Player player, Placement source) {
@@ -306,16 +457,22 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (!player.isConnected() || !player.isOnline()) return false;
         if (player.getGameMode() != GameMode.SURVIVAL && player.getGameMode() != GameMode.CREATIVE) return false;
         World world = player.getWorld();
-        if (!world.getUID().equals(target.world()) || target.y() < world.getMinHeight()
-                || target.y() >= world.getMaxHeight() || !world.isChunkLoaded(target.x() >> 4, target.z() >> 4)) return false;
+        if (!available(world, target)) return false;
         var center = new org.bukkit.Location(world, target.x() + 0.5, target.y() + 0.5, target.z() + 0.5);
         var range = player.getAttribute(Attribute.BLOCK_INTERACTION_RANGE);
-        if (!world.getWorldBorder().isInside(center) || range == null) return false;
+        if (range == null) return false;
         var eye = player.getEyeLocation();
         double dx = Math.max(0, Math.abs(eye.getX() - center.getX()) - 0.5);
         double dy = Math.max(0, Math.abs(eye.getY() - center.getY()) - 0.5);
         double dz = Math.max(0, Math.abs(eye.getZ() - center.getZ()) - 0.5);
         return dx * dx + dy * dy + dz * dz <= range.getValue() * range.getValue();
+    }
+
+    private static boolean available(World world, Position target) {
+        return world.getUID().equals(target.world()) && target.y() >= world.getMinHeight()
+                && target.y() < world.getMaxHeight() && world.isChunkLoaded(target.x() >> 4, target.z() >> 4)
+                && world.getWorldBorder().isInside(new org.bukkit.Location(world,
+                        target.x() + 0.5, target.y() + 0.5, target.z() + 0.5));
     }
 
     private static boolean clearDropSpace(Player player, Position target) {
@@ -331,8 +488,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         });
     }
 
-    private void releaseRejected(Cell cell, UUID tower, Player player) {
-        changing.remove(cell);
+    private void releaseRejected(Set<Cell> cells, UUID tower, Player player) {
+        changing.removeAll(cells);
         moving.remove(tower);
         reject(player);
     }
@@ -373,6 +530,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void protectVisual(PlayerArmorStandManipulateEvent event) {
+        if (PaperStructureEffects.markedVisual(event.getRightClicked())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void protectExplosion(EntityExplodeEvent event) {
         event.blockList().removeIf(block -> reserved(cell(block)));
     }
@@ -390,12 +552,27 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         return new Cell(position.world(), position.x(), position.y(), position.z());
     }
 
+    private static Cell above(Cell cell) {
+        return new Cell(cell.world(), cell.x(), Math.incrementExact(cell.y()), cell.z());
+    }
+
+    private static Set<Cell> blockCells(State state) {
+        var cells = new HashSet<Cell>();
+        for (var component : state.components()) {
+            if (component.kind() == ComponentKind.BLOCK) {
+                cells.add(new Cell(component.world(), component.x(), component.y(), component.z()));
+            }
+        }
+        return Set.copyOf(cells);
+    }
+
     @Override public void close() {
         requireOwner();
         closed = true;
         repairView.close();
         structures.close();
         HandlerList.unregisterAll(this);
+        HandlerList.unregisterAll(fluids);
         HandlerList.unregisterAll(pistons);
     }
 

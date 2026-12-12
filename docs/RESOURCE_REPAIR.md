@@ -6,9 +6,18 @@ are available to the production router. Native compact startup recognizes
 terminal witnessed repair receipts. Authorized Java players can right-click a
 compact base to open private health and repair quote controls. Select an actual
 storage stack and adjust the offered count to see the exact useful cost and
-health gain. The view leaves all resources in player storage and offers no
-payment action. A production deposit and confirmation route still needs
-continuous slot protection.
+health gain. With a configured slot lease provider, **Confirm repair** pays the displayed
+quote through the witnessed transaction. A provider refusal leaves the
+resources in player storage. Expanded repair and provider compatibility remain
+under #17.
+
+The plugin named by `native-catalog.compact-gameplay.protection-provider`
+must register exactly one `PaperRepairSlotProvider` service to enable compact
+payment. The provider must protect the exact player storage slot from all
+writers and revoke its permit before protection ends. Vanilla event
+cancellation does not cover direct inventory writes by other plugins. A
+provider that cannot establish exclusive access must refuse the lease. Without
+this service the menu provides quotes only.
 
 ## Configuration and Quote
 
@@ -120,9 +129,10 @@ and terminal outcome. Startup replays the award, placements, breaks and
 pickups in order. It requires a matching escrow for every repair and
 preserves all fields except HP in a committed repair. A witnessed restoration
 leaves the original state. Generic repair receipts, mismatches, missing or
-extra escrow rows and ambiguous repairs retain the startup hold. A dedicated
-budget of 16 native repair receipts includes restorations and leaves the
-original room for physical custody transitions intact.
+extra escrow rows and ambiguous repairs retain the startup hold. Startup
+checks repair receipts in order within the native database inspection size
+limit. Repair receipts do not consume the journal capacity reserved for
+physical custody transitions.
 
 The receipt describes a payment already verified at settlement. A later
 catalog publication or lawful inventory movement does not require reading the

@@ -4,8 +4,12 @@ import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
+import com.ninja6.infernolantern.repair.PaperRepairInventory;
+import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
 import com.ninja6.infernolantern.repair.RepairService;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
@@ -35,9 +39,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 
-/** Private read-only controls for a single observed compact base and catalog revision. */
+/** Private controls tied to the observed tower and catalog revision. */
 final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int SIZE = 27;
     private static final int HEALTH = 4;
@@ -47,12 +54,29 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int MORE = 15;
     private static final int PREVIOUS = 19;
     private static final int PAYMENT = 22;
+    private static final int TRANSITION = 24;
     private static final int NEXT = 25;
     private static final int RATES_PER_PAGE = 8;
 
     @FunctionalInterface
     interface Access {
         boolean allowed(OverrideSessions.Session actor, CatalogService.Snapshot settings, TowerSnapshot row, Cell base);
+    }
+
+    @FunctionalInterface
+    interface Transition {
+        boolean submit(Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                       TowerSnapshot row, Cell base);
+    }
+
+    @FunctionalInterface
+    interface PaymentAccess {
+        Optional<RepairService.Access> authorize(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                                                TowerSnapshot row, Cell base, CommitPermit menu);
+    }
+
+    record Controls(boolean repair, boolean transition) {
+        boolean available() { return repair || transition; }
     }
 
     private record Selection(int slot, String resource, int count, ResourceBytes bytes) {}
@@ -64,20 +88,26 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         private final CatalogService.Snapshot settings;
         private final TowerSnapshot row;
         private final Cell base;
+        private final Controls controls;
         private InventoryView view;
         private Selection selected;
         private int offered;
         private int ratesPage;
         private boolean checking;
+        private final CommitPermit paymentPermit = new CommitPermit();
+        private PaperRepairInventory pendingInventory;
+        private RepairService.Preview preview;
 
         private Menu(JavaPlugin plugin, Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
-                     TowerSnapshot row, Cell base) {
+                     TowerSnapshot row, Cell base, Controls controls) {
             this.player = player;
             this.actor = actor;
             this.settings = settings;
             this.row = row;
             this.base = base;
-            inventory = plugin.getServer().createInventory(this, SIZE, line("Lantern repair"));
+            this.controls = controls;
+            String title = row.state().tower().form() == Form.COMPACT ? "Lantern repair" : "Lantern controls";
+            inventory = plugin.getServer().createInventory(this, SIZE, line(title));
         }
 
         @Override public Inventory getInventory() { return inventory; }
@@ -89,18 +119,35 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private final OverrideSessions sessions;
     private final PaperItemIdentity identity;
     private final Access access;
+    private final Access canTransition;
+    private final Transition transition;
+    private final PaymentAccess paymentAccess;
+    private final RepairService repairs;
+    private final BooleanSupplier paymentAvailable;
+    private final PaperRepairSlotProvider slots;
+    private final Executor io;
     private final Map<UUID, Object> opening = new HashMap<>();
     private final Map<UUID, Menu> menus = new HashMap<>();
     private boolean closed;
 
     PaperCompactRepairView(JavaPlugin plugin, SqliteRepository repository, CatalogService catalog,
-                           OverrideSessions sessions, PaperItemIdentity identity, Access access) {
+                           OverrideSessions sessions, PaperItemIdentity identity, Access access,
+                           Access canTransition, Transition transition, PaymentAccess paymentAccess,
+                           RepairService repairs, BooleanSupplier paymentAvailable,
+                           PaperRepairSlotProvider slots, Executor io) {
         this.plugin = plugin;
         this.repository = repository;
         this.catalog = catalog;
         this.sessions = sessions;
         this.identity = identity;
         this.access = access;
+        this.canTransition = canTransition;
+        this.transition = transition;
+        this.paymentAccess = paymentAccess;
+        this.repairs = repairs;
+        this.paymentAvailable = paymentAvailable;
+        this.slots = slots;
+        this.io = io;
     }
 
     void open(Player player, UUID tower, Cell base) {
@@ -115,13 +162,19 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             if (!opening.remove(actor.actor(), attempt) || player.getOpenInventory() != view
                     || !actor.id().equals(sessions.currentSession(player)) || !player.getItemOnCursor().isEmpty()) return;
             var row = failure == null ? found.orElse(null) : null;
-            if (row == null || !access.allowed(actor, settings, row, base)) {
+            if (row == null) {
+                unavailable(player);
+                return;
+            }
+            var controls = new Controls(access.allowed(actor, settings, row, base),
+                    canTransition.allowed(actor, settings, row, base));
+            if (!controls.available()) {
                 unavailable(player);
                 return;
             }
             if (player.getOpenInventory() != view || !actor.id().equals(sessions.currentSession(player))
                     || !player.getItemOnCursor().isEmpty()) return;
-            var menu = new Menu(plugin, player, actor, settings, row, base);
+            var menu = new Menu(plugin, player, actor, settings, row, base, controls);
             render(menu);
             menus.put(actor.actor(), menu);
             menu.view = player.openInventory(menu.inventory);
@@ -137,6 +190,22 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         if (denied || event.getView() != menu.view || event.getClick() != ClickType.LEFT || event.getWhoClicked() != menu.player
                 || !current(menu) || menu.checking) return;
         int raw = event.getRawSlot();
+        if (raw == TRANSITION && menu.controls.transition()) {
+            menu.checking = true;
+            owner(() -> {
+                if (!current(menu)) return;
+                dismiss(menu);
+                if (!transition.submit(menu.player, menu.actor, menu.settings, menu.row, menu.base)) unavailable(menu.player);
+            });
+            return;
+        }
+        if (!menu.controls.repair()) return;
+        if (raw == PAYMENT && event.getCurrentItem() != null && event.getCurrentItem().getType() == Material.EMERALD
+                && paymentAvailable.getAsBoolean() && quote(menu) != null) {
+            menu.checking = true;
+            owner(() -> beginPayment(menu));
+            return;
+        }
         boolean storage = raw >= SIZE && event.getClickedInventory() instanceof PlayerInventory;
         if (!storage && (raw != LESS && raw != MORE && raw != PREVIOUS && raw != NEXT
                 || event.getCurrentItem() == null || event.getCurrentItem().isEmpty())) return;
@@ -177,6 +246,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     @EventHandler
     public void closed(InventoryCloseEvent event) {
         if (event.getView().getTopInventory().getHolder(false) instanceof Menu menu) {
+            revoke(menu);
             menus.remove(event.getPlayer().getUniqueId(), menu);
         }
     }
@@ -185,7 +255,70 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     public void quit(PlayerQuitEvent event) {
         UUID player = event.getPlayer().getUniqueId();
         opening.remove(player);
-        menus.remove(player);
+        var menu = menus.remove(player);
+        if (menu != null) revoke(menu);
+    }
+
+    private void beginPayment(Menu menu) {
+        if (!current(menu)) return;
+        Selection source = menu.selected;
+        RepairService.Details displayed = quote(menu);
+        if (source == null || displayed == null || !source.equals(selection(menu.player, source.slot()))) {
+            finishPayment(menu, RepairService.Outcome.REJECTED);
+            return;
+        }
+        PaperRepairInventory.SlotLease lease = null;
+        PaperRepairInventory inventory = null;
+        try {
+            var authorized = paymentAccess.authorize(menu.actor, menu.settings, menu.row, menu.base, menu.paymentPermit);
+            if (authorized.isEmpty() || !current(menu)) {
+                finishPayment(menu, RepairService.Outcome.REJECTED);
+                return;
+            }
+            lease = slots.acquire(menu.player, menu.actor.id(), source.slot());
+            if (lease == null || !current(menu) || !source.equals(selection(menu.player, source.slot()))) {
+                if (lease != null) lease.release();
+                finishPayment(menu, RepairService.Outcome.REJECTED);
+                return;
+            }
+            inventory = new PaperRepairInventory(menu.player, menu.actor.id(), source.slot(), menu.offered,
+                    lease, () -> sessions.currentSession(menu.player), identity,
+                    task -> plugin.getServer().getScheduler().runTask(plugin, task), io);
+            menu.pendingInventory = inventory;
+            menu.inventory.setItem(PAYMENT, display(Material.CLOCK, "Checking payment", List.of()));
+            repairs.preview(menu.settings, menu.row, inventory, authorized.get()).whenComplete((preview, failure) -> {
+                RepairService.Preview checked = failure == null ? preview.orElse(null) : null;
+                if (!dispatch(() -> confirmPayment(menu, checked, displayed)) && checked != null) checked.cancel();
+            });
+        } catch (RuntimeException unavailable) {
+            if (inventory != null) inventory.release();
+            else if (lease != null) lease.release();
+            finishPayment(menu, RepairService.Outcome.REJECTED);
+        }
+    }
+
+    private void confirmPayment(Menu menu, RepairService.Preview preview, RepairService.Details displayed) {
+        if (!current(menu) || preview == null || !preview.details().equals(displayed)) {
+            if (preview != null) preview.cancel();
+            finishPayment(menu, RepairService.Outcome.REJECTED);
+            return;
+        }
+        menu.preview = preview;
+        menu.pendingInventory = null;
+        preview.confirm().whenComplete((outcome, failure) -> dispatch(() ->
+                finishPayment(menu, failure == null ? outcome : RepairService.Outcome.QUARANTINED)));
+    }
+
+    private void finishPayment(Menu menu, RepairService.Outcome outcome) {
+        if (!current(menu)) return;
+        dismiss(menu);
+        String message = switch (outcome) {
+            case COMMITTED -> "Lantern repaired.";
+            case QUARANTINED -> "Repair needs review. Do not retry this payment.";
+            case RESTORED -> "Repair cancelled and resources restored.";
+            case REJECTED -> "Repair was not applied.";
+        };
+        menu.player.sendActionBar(line(message));
     }
 
     private Selection selection(Player player, int slot) {
@@ -208,18 +341,35 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     }
 
     private void dismiss(Menu menu) {
+        revoke(menu);
         if (menu.player.getOpenInventory().getTopInventory().getHolder(false) == menu) menu.player.closeInventory();
         menus.remove(menu.actor.actor(), menu);
     }
 
+    private static void revoke(Menu menu) {
+        menu.paymentPermit.revoke();
+        if (menu.preview != null) menu.preview.cancel();
+        else if (menu.pendingInventory != null) menu.pendingInventory.release();
+    }
+
     private static void unavailable(Player player) {
-        player.sendActionBar(line("This lantern's repair controls are unavailable."));
+        player.sendActionBar(line("This lantern's controls are unavailable."));
     }
 
     private void owner(Runnable action) {
         if (plugin.isEnabled()) plugin.getServer().getScheduler().runTask(plugin, () -> {
             if (!closed) action.run();
         });
+    }
+
+    private boolean dispatch(Runnable action) {
+        if (!plugin.isEnabled()) return false;
+        try {
+            plugin.getServer().getScheduler().runTask(plugin, action);
+            return true;
+        } catch (org.bukkit.plugin.IllegalPluginAccessException unavailable) {
+            return false;
+        }
     }
 
     private static Definition definition(Menu menu) {
@@ -230,15 +380,25 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         return definition.repair() == null ? Map.of() : definition.repair().resources();
     }
 
-    private static void render(Menu menu) {
+    private static RepairService.Details quote(Menu menu) {
+        return menu.selected == null ? null : RepairService.quote(definition(menu), menu.row.state().tower(),
+                menu.selected.resource(), menu.offered).orElse(null);
+    }
+
+    private void render(Menu menu) {
         Inventory inventory = menu.inventory;
         var tower = menu.row.state().tower();
         var definition = definition(menu);
+        boolean compact = tower.form() == Form.COMPACT;
         var remaining = StructureLifecycle.expansionHealthShortfall(tower, definition.expansionPercent());
         inventory.setItem(HEALTH, display(Material.IRON_BLOCK, "Lantern health", List.of(
                 "Health: " + number(tower.hp()) + " / " + number(tower.maximumHp()) + " HP",
                 "Expansion threshold: " + number(definition.expansionPercent()) + "%",
                 "Health needed to expand: " + number(remaining) + " HP")));
+        if (menu.controls.transition()) {
+            inventory.setItem(TRANSITION, display(Material.PISTON, compact ? "Expand lantern" : "Compact lantern", List.of()));
+        }
+        if (!menu.controls.repair()) return;
 
         var rates = rates(definition);
         var accepted = new ArrayList<String>();
@@ -254,8 +414,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
 
         boolean adjustable = tower.hp() < tower.maximumHp() && menu.selected != null
                 && rates.containsKey(menu.selected.resource());
-        var details = !adjustable ? null
-                : RepairService.quote(definition, tower, menu.selected.resource(), menu.offered).orElse(null);
+        var details = adjustable ? quote(menu) : null;
         var quote = new ArrayList<String>();
         if (details != null) {
             quote.add("Offered: " + menu.offered + " of " + menu.selected.count());
@@ -278,8 +437,14 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                 ? display(Material.RED_DYE, "Offer one fewer item", List.of()) : null);
         inventory.setItem(MORE, adjustable && menu.offered < menu.selected.count()
                 ? display(Material.LIME_DYE, "Offer one more item", List.of()) : null);
-        inventory.setItem(PAYMENT, display(Material.BARRIER, "Payment unavailable",
-                List.of("Your resources stay in your inventory.")));
+        if (!paymentAvailable.getAsBoolean()) {
+            inventory.setItem(PAYMENT, display(Material.BARRIER, "Payment unavailable",
+                    List.of("Your resources stay in your inventory.")));
+        } else {
+            inventory.setItem(PAYMENT, details == null ? null : display(Material.EMERALD, "Confirm repair",
+                    List.of("Pay " + details.items() + " " + details.resource(),
+                            "Health after repair: " + number(details.resultingHp()) + " HP")));
+        }
     }
 
     private static ItemStack display(Material material, String name, List<String> lore) {

@@ -205,7 +205,8 @@ public final class SqliteRepository {
                             // A matching remainder cannot prove final authorization. Keep the immutable hold.
                             hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
                         }else{
-                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null);
+                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null
+                                    ||!checkpoint.expandedHistory().isEmpty());
                             validateStoredRows();
                             return new StartupInspection(null,pending?checkpoint:null);
                         }
@@ -652,7 +653,7 @@ public final class SqliteRepository {
         TowerSnapshot tower=ownedTower(intent.towerId(),intent.expectedRowVersion(),null);Tower before=tower.state().tower(),after=intent.after().tower();
         if(portableWitness!=null&&!CampaignDelivery.KIND.equals(intent.kind())){
             boolean admitted=repairEscrow==null?NativePortableCustody.admits(connection,intent,tower.state())
-                    :NativePortableCustody.admitsRepair(connection,intent,tower.state(),repairEscrow);
+                    :NativePortableCustody.admitsRepair(intent,tower.state(),repairEscrow);
             require(admitted,"Operation is outside the native portable custody flow");
         }
         boolean managed=catalogManaged(before.variantId());

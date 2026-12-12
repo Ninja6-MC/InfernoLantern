@@ -132,7 +132,12 @@ public final class PaperStructureEffects implements WorldEffects {
             &&tower.toString().equals(e.getPersistentDataContainer().get(TOWER,PersistentDataType.STRING))
             &&Long.valueOf(revision).equals(e.getPersistentDataContainer().get(REVISION,PersistentDataType.LONG));}
 
-    /** Matches the published visual recorded by a completed compact placement. */
+    /** Native visual equipment is managed by structure effects. */
+    public static boolean markedVisual(ArmorStand stand) {
+        return stand.getPersistentDataContainer().has(TOWER, PersistentDataType.STRING);
+    }
+
+    /** Matches the published visual recorded by a completed transition. */
     public static boolean matchesPublishedVisual(Entity entity, Component component, Tower tower, UUID operation,
                                                  ResourceBytes helmet) {
         if (!(entity instanceof ArmorStand stand) || !component.entity().equals(stand.getUniqueId())
@@ -284,8 +289,8 @@ public final class PaperStructureEffects implements WorldEffects {
         if(dropping){
             Cell base=cell(0,0,0);available(base);
             Location dropLocation = new Location(world(), base.x() + 0.5, base.y() + 0.5, base.z() + 0.5);
-            if (r.action() == Action.BREAK) {
-                // A staged item inside the still-solid compact base is pushed away by Paper even without gravity.
+            if (r.action() == Action.BREAK || r.action() == Action.ADMIN_RECOVER) {
+                // Paper pushes a staged item out of a still-solid base even without gravity.
                 Cell headroom = cell(0, 1, 0);
                 available(headroom);
                 if (!air(Bukkit.createBlockData(state(headroom)).getMaterial())) return null;

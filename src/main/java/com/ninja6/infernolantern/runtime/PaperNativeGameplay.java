@@ -15,6 +15,8 @@ import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.pack.PackPlan;
+import com.ninja6.infernolantern.repair.PaperRepairInventory;
+import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
@@ -27,6 +29,7 @@ import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
@@ -70,11 +73,12 @@ public final class PaperNativeGameplay implements AutoCloseable {
         items = new ItemLifecycle(repository, scheduler);
         ground = new PaperGroundItems(plugin, repository, items, scheduler, variant -> groundPolicy, false);
         compact = new PaperCompactLanterns(plugin, repository, scheduler, catalog, sessions, ground,
-                this::javaReady, this::appearance, (player, action, before, target, restoring) -> {
-                    var provider = protection(protectionProvider);
+                this::javaReady, variant -> appearance(definition(variant, false)), (player, action, before, target, restoring) -> {
+                    var provider = service(PaperNativeAccess.PhysicalAccess.class, protectionProvider);
                     return provider != null && provider.getProvider().allowed(player, action, before, target, restoring)
-                            && provider.equals(protection(protectionProvider));
-                });
+                            && provider.equals(service(PaperNativeAccess.PhysicalAccess.class, protectionProvider));
+                }, () -> service(PaperRepairSlotProvider.class, protectionProvider) != null,
+                (player, session, slot) -> acquirePayment(protectionProvider, player, session, slot), io);
     }
 
     public CompletableFuture<Boolean> start(State resumed, PaperPortableStartup startup) {
@@ -111,21 +115,28 @@ public final class PaperNativeGameplay implements AutoCloseable {
     }
 
     private Definition activeDefinition(String variant) {
+        return definition(variant, true);
+    }
+
+    private Definition definition(String variant, boolean activeOnly) {
         var snapshot = catalog.current().orElse(null);
         if (snapshot == null || !catalog.isPublished(snapshot)) return null;
         var entry = snapshot.entries().get(variant);
-        return entry != null && entry.status() == VariantStatus.ACTIVE ? entry.definition() : null;
+        return entry != null && (!activeOnly || entry.status() == VariantStatus.ACTIVE) ? entry.definition() : null;
     }
 
     private boolean javaReady(Player player, String variant) {
-        var definition = activeDefinition(variant);
+        var definition = definition(variant, false);
         var delivery = packs.get();
         return ready() && definition != null && delivery != null
                 && delivery.readiness(player, PackPlan.Models.of(definition)) != null;
     }
 
     private PaperAwardInventory.Appearance appearance(String variant) {
-        var definition = activeDefinition(variant);
+        return appearance(activeDefinition(variant));
+    }
+
+    private PaperAwardInventory.Appearance appearance(Definition definition) {
         if (definition == null) return null;
         ItemStack item = new ItemStack(Material.PAPER);
         var meta = item.getItemMeta();
@@ -135,9 +146,21 @@ public final class PaperNativeGameplay implements AutoCloseable {
         return new PaperAwardInventory.Appearance(item, groundPolicy);
     }
 
-    private RegisteredServiceProvider<PaperNativeAccess.PhysicalAccess> protection(String pluginName) {
-        RegisteredServiceProvider<PaperNativeAccess.PhysicalAccess> match = null;
-        for (var provider : plugin.getServer().getServicesManager().getRegistrations(PaperNativeAccess.PhysicalAccess.class)) {
+    private PaperRepairInventory.SlotLease acquirePayment(String pluginName, Player player, UUID session, int slot) {
+        var service = service(PaperRepairSlotProvider.class, pluginName);
+        if (service == null) return null;
+        var lease = service.getProvider().acquire(player, session, slot);
+        if (lease == null) return null;
+        if (!service.equals(service(PaperRepairSlotProvider.class, pluginName))) {
+            lease.release();
+            return null;
+        }
+        return lease;
+    }
+
+    private <T> RegisteredServiceProvider<T> service(Class<T> contract, String pluginName) {
+        RegisteredServiceProvider<T> match = null;
+        for (var provider : plugin.getServer().getServicesManager().getRegistrations(contract)) {
             if (!provider.getPlugin().getName().equals(pluginName) || !provider.getPlugin().isEnabled()) continue;
             if (match != null) return null;
             match = provider;

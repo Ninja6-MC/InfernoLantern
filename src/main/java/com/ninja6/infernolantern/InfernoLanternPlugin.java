@@ -18,6 +18,7 @@ import com.ninja6.infernolantern.runtime.PaperPortableStartup;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryException.CommitRevoked;
 import com.ninja6.infernolantern.scheduling.PaperWorldScheduler;
+import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
@@ -91,6 +92,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         var heldGuard = new PaperHeldReservationGuard();
         nativeHeldGuard = heldGuard;
         getServer().getPluginManager().registerEvents(heldGuard, this);
+        getServer().getPluginManager().registerEvents(new PaperFluidGuard(heldGuard::reserved), this);
         getServer().getPluginManager().registerEvents(new PaperPistonGuard(heldGuard::reserved), this);
         if (compactSettings != null) {
             custodyStartup = new PaperPortableStartup(this, heldGuard, compactSettings.groundPolicy());

@@ -15,8 +15,6 @@ import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
-import org.bukkit.event.player.PlayerBucketEmptyEvent;
-import org.bukkit.event.player.PlayerBucketFillEvent;
 
 import java.util.Set;
 
@@ -57,16 +55,6 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
                     && multiple.getReplacedBlockStates().stream().anyMatch(this::reserved))) {
             event.setCancelled(true);
         }
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void empty(PlayerBucketEmptyEvent event) {
-        if (reserved(event.getBlock())) event.setCancelled(true);
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void fill(PlayerBucketFillEvent event) {
-        if (reserved(event.getBlock())) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

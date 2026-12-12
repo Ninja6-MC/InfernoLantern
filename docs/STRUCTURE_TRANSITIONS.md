@@ -1,12 +1,18 @@
-# Journaled Structure Transition Foundation
+# Journaled Structure Transitions
 
-Task #10 is **partial**. `StructureLifecycle` implements the transaction service and `PaperStructureEffects` supplies reusable owner-thread effects. The [native Java compact mode](CORE_RUNTIME.md#native-java-compact-flow) uses them for repeated compact placement and ordinary break. Expansion, compaction, and administrative recovery still require native integration. Configuration/catalog, access/session override and HP/repair modules own their respective policies. Task #9 and G1 acceptance remain open.
+`StructureLifecycle` implements the transaction service and
+`PaperStructureEffects` supplies the owner-thread effects. The
+[native Java gameplay mode](CORE_RUNTIME.md#native-java-compact-flow) uses
+them for compact placement and break, menu-driven expansion and compaction,
+and expanded ground recovery with explicit session override. Configuration,
+access, health and repair retain their own policies. Task #11 owns
+interrupted-operation reconciliation and the remaining G1 evidence.
 
 Keep the quarantined test environment separate from the compact mode. Task #11 owns the recovery matrix and separately reviewed reconciliation implementation.
 
 ## Active schema migration boundary
 
-**Schema 3 is active whenever `SqliteRepository.open` opens a store**, including the existing item prototype harness opening an existing store while creation gates are disabled. Unwired structure handlers do not mean database behavior is unchanged. Migration 3 creates `structure_cells`, whose unique world/x/y/z key excludes overlapping tower footprints. Every declared clearance voxel is represented, including unchanged air/source-water cells; visual anchors must lie inside that full volume.
+**Schema 3 is active whenever `SqliteRepository.open` opens a store**, including the existing item prototype harness opening an existing store while creation gates are disabled. Migration 3 creates `structure_cells`, whose unique world/x/y/z key excludes overlapping tower footprints. Every declared clearance voxel is represented, including unchanged air/source-water cells; visual anchors must lie inside that full volume.
 
 Versions 1/2 retain their immutable migration checksums. Portable/ground/lost-only older stores can migrate when no pending operation introduces a structure. Older placed manifests did not prove their complete clearance geometry. A version-2 store with COMPACT/EXPANDED towers or a pending after-state containing components therefore fails migration transactionally, preserving the old schema and data rather than inventing a footprint. A separately reviewed evidence-based migration is needed for such data. Missing or mismatched version-3 reservations also fail startup; the repository does not rebuild authority from uncertain physical state.
 
@@ -47,7 +53,7 @@ Completed/rolled-back representations replace the pending union with their final
 
 ## Paper effect adapter contract
 
-`PaperStructureEffects` is one-shot and owner-thread-only. A caller must provide a current Player/session supplier, mandatory `Access` callback, complete already-oriented rectangular `Layout`, exact source slot, validated recovery-item appearance/policy and the existing active `PaperGroundItems` adapter. `Access` must validate native permission, variant eligibility, current effective configuration, capability/world/dimension restrictions, reach, supported protection providers and explicitly enabled administrative override. There is no permissive built-in production access policy or native listener registration in this change.
+`PaperStructureEffects` is one-shot and owner-thread-only. A caller must provide a current Player/session supplier, mandatory `Access` callback, complete already-oriented rectangular `Layout`, exact source slot, validated recovery-item appearance/policy and the existing active `PaperGroundItems` adapter. `Access` must validate native permission, variant eligibility, current effective configuration, capability/world/dimension restrictions, reach, supported protection providers and explicitly enabled administrative override. Native gameplay requires a configured protection service and current access checks.
 
 Each `Layout` contains every voxel in its bounding volume, including cells whose replacement is null (unchanged clearance). Missing interior cells, duplicate voxels, visuals outside that volume and oversized manifests reject. COMPACT is one base voxel. The technical bound is the existing 4096-component snapshot limit, not a gameplay count cap. All before/after cells and visuals must be within the same already-loaded chunk and world/border/height bounds. Unsupported cross-chunk/cross-region geometry rejects without force loading; Folia support is not claimed.
 
@@ -57,13 +63,16 @@ Prospective model visuals are empty, invisible, marker ArmorStands with gravity 
 
 For BREAK/ADMIN_RECOVER, one real future-generation Item is staged with pickup disabled, invulnerability, gravity disabled, an operation tag and `item_staged`. Compact BREAK uses the clear cell above the base so Paper does not push the item out of the still-solid block. Its actual UUID is persisted before components are removed. Activation requires the exact completed ground row and unchanged stage. It removes the staging marker without calling `setTicksLived`, then asks `PaperGroundItems.inspectCommittedDrop` to perform its normal authoritative validation/tracking. A lost or changed stage remains unavailable for #11.
 
-Block compensation writes only where the exact state written by this operation remains; later external edits stay untouched. Visual ownership includes exact tower and deployment revision, with operation/position/unavailable properties checked for new stages. Native event cancellation, revision-bound UI/hit routing, piston/explosion guards, lifecycle/service stop hooks and publication of a read-only placed-structure view remain integration requirements. Calling the effect port directly is not a supported native player interface.
+Block compensation writes only where the exact state written by this operation remains; later external edits stay untouched. Visual ownership includes exact tower and deployment revision, with operation/position/unavailable properties checked for new stages. The native listener guards the current and changing footprint and binds menu
+actions to the current revision. Production damage and service routing remain
+with their combat and capability modules. Direct effect-port calls are available
+to integration fixtures.
 
 ## Verification and pending integration worksheet
 
 The foundation tests execute real temporary SQLite databases with a controllable owning scheduler, plus strict Bukkit API doubles that execute the actual Paper adapter. Coverage includes unchanged clearance reservation, overlaps across repository writers, pending reopen, commit-only release, missing-reservation rejection, transactional legacy migration refusal, full lifecycle state/controller/HP/timer rules, stale same-actor revisions, retirement, repeated operation identity across service instances, source/policy/session/unload changes, compensated partial effects, external-edit preservation, SQL completion failure and post-completion activation quarantine.
 
-All rows below are **PENDING INTEGRATION/LIVE**. The service is reusable for subsequent modules, but no executable structure test kit or newly enabled command is advertised by this change.
+The remaining acceptance work spans the following recovery and compatibility gates.
 
 | Row | Required evidence before acceptance |
 | :--- | :--- |
@@ -76,4 +85,4 @@ All rows below are **PENDING INTEGRATION/LIVE**. The service is reusable for sub
 | 7 | Inject interruption before intent, after named effects, during rollback, after completion and before stage activation; retain journal/union exclusion and exact physical evidence. Independent player/chunk save orders and any evidence-based recovery remain #11. |
 | 8 | Verify real fluid restoration, external same/different-state edits, supported protection-provider behavior, piston/explosion guards and measured multi-tower load. Do not promote API doubles or local SQL probes into native compatibility claims. |
 
-Task #10 remains open until integrated behavior and its actual acceptance criteria pass. Task #9/G1 pending evidence is carried forward explicitly; this foundation neither closes those gates nor authorizes tests against the frozen live environment.
+Run acceptance and recovery fixtures in disposable worlds with matched saves. Broader provider and client claims require separate evidence.
