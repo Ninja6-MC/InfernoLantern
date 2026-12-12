@@ -9,6 +9,7 @@ import com.ninja6.infernolantern.structure.BlastImpact;
 
 import java.nio.file.*;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.sql.*;
 import java.util.*;
@@ -21,6 +22,11 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 /** Async storage only. A committed database intent is not a committed Minecraft effect. */
 public final class SqliteRepository {
     private static final Set<Path> NATIVE_OWNERS=ConcurrentHashMap.newKeySet();
+    private static final String VERIFIED_NATIVE_EXIT_EFFECTS =
+            "Owner verified named structure effects; world/player saves remain independent";
+    private static final String STRUCTURE_ACTIVATION_REVIEW = "structure-activation-review";
+    private static final String RECOVERED_EXIT_PUBLICATION_UNCERTAIN =
+            "Recovered structure publication uncertain; preserve the exact staged representation";
     private final ArrayBlockingQueue<Job<?>> queue;
     private final Object admission = new Object();
     private final Semaphore observationSlots;
@@ -941,6 +947,74 @@ public final class SqliteRepository {
         text(evidence,MAX_PAYLOAD);
         return finish(id,expected,evidence,false,false,catalogRevision,true,permit,Objects.requireNonNull(clock));
     }
+
+    /** Commit one exact verified native expanded administrative exit. Only a fresh commit returns a receipt. */
+    public CompletableFuture<Operation> recoverStructureExit(Operation expected, TowerSnapshot held,
+            long catalogRevision, CommitPermit permit, LongSupplier clock) {
+        Objects.requireNonNull(expected);
+        Objects.requireNonNull(held);
+        Objects.requireNonNull(permit);
+        Objects.requireNonNull(clock);
+        if (catalogRevision < 0) throw new IllegalArgumentException("Catalog revision");
+        return submit(() -> transaction(() -> {
+            Intent intent = expected.intent();
+            require(STRUCTURE_EXIT_RECOVER.equals(intent.kind()) && expected.phase() == Phase.EFFECTS_APPLIED
+                    && expected.rowVersion() == 1 && VERIFIED_NATIVE_EXIT_EFFECTS.equals(expected.evidence()),
+                    "Expected a verified pending native expanded recovery");
+            require(expected.equals(loadOperation(intent.id())), "Native recovery journal changed");
+            TowerSnapshot current = ownedTower(intent.towerId(), next(intent.expectedRowVersion()), intent.id());
+            require(held.equals(current) && held.state().equals(expected.before()), "Native recovery tower changed");
+            require(catalogManaged(current.state().tower().variantId()), "Native recovery requires a managed variant");
+            if (loadCatalog().revision() != catalogRevision) throw new RepositoryException.CatalogSuperseded();
+            require(RecoveryEnvelope.supports(expected, exitRecipe(intent)), "Invalid native recovery recipe");
+            var wanted = new HashSet<Reservation>();
+            for (Cell cell : cells(List.of(expected.before(), intent.after()))) {
+                wanted.add(new Reservation(cell, intent.towerId(), intent.id()));
+            }
+            require(wanted.equals(new HashSet<>(loadCells(intent.towerId()))), "Native recovery reservations changed");
+            return finishOperation(intent.id(), expected.rowVersion(), NativePortableCustody.VERIFIED_STRUCTURE,
+                    false, false, catalogRevision, true, clock);
+        }, permit));
+    }
+
+    /** Persist a hold only if the exact completed exit still owns the current ground representation. */
+    public CompletableFuture<Operation> holdNativeExpandedRecovery(Operation completed) {
+        Objects.requireNonNull(completed);
+        return submit(() -> transaction(() -> {
+            Intent exit = completed.intent();
+            require(STRUCTURE_EXIT_RECOVER.equals(exit.kind()) && completed.phase() == Phase.COMPLETE
+                            && completed.rowVersion() == 2
+                            && NativePortableCustody.VERIFIED_STRUCTURE.equals(completed.evidence())
+                            && completed.equals(loadOperation(exit.id())),
+                    "Expected the exact completed native recovery");
+            State resolved = exit.after();
+            Tower tower = resolved.tower();
+            require(tower.form() == Form.GROUND && resolved.ground().deliveryOperation().equals(exit.id()),
+                    "Completed native recovery has no exact ground representation");
+            long completedVersion = Math.addExact(exit.expectedRowVersion(), 2);
+            UUID holdId = UUID.nameUUIDFromBytes((STRUCTURE_ACTIVATION_REVIEW + ":" + exit.id()).getBytes(StandardCharsets.UTF_8));
+            Intent hold = new Intent(holdId, tower.id(), completedVersion, tower.generation(),
+                    tower.deploymentRevision(), STRUCTURE_ACTIVATION_REVIEW, resolved,
+                    new Document(1, RECOVERED_EXIT_PUBLICATION_UNCERTAIN));
+            Operation existing = loadOperation(holdId);
+            if (existing != null) {
+                require(existing.intent().equals(hold) && existing.before().equals(resolved)
+                                && existing.phase() == Phase.RECONCILING && existing.rowVersion() == 1,
+                        "Native recovery hold changed");
+                TowerSnapshot frozen = ownedTower(tower.id(), next(completedVersion), holdId);
+                require(frozen.state().equals(resolved), "Native recovery ground representation changed");
+                return existing;
+            }
+            TowerSnapshot current = ownedTower(tower.id(), completedVersion, null);
+            require(current.state().equals(resolved), "Native recovery ground representation changed");
+            insertIntent(hold, false, -1, false);
+            require(update("UPDATE operations SET phase=?,row_version=1,evidence=? WHERE id=? AND phase=? AND row_version=0",
+                    Phase.RECONCILING.name(), RECOVERED_EXIT_PUBLICATION_UNCERTAIN, holdId, Phase.INTENT.name()) == 1,
+                    "Native recovery hold CAS lost");
+            return loadOperation(holdId);
+        }));
+    }
+
     private CompletableFuture<Operation> finish(UUID id,long expected,String evidence,boolean rollback,boolean allowReceipt,long catalogRevision){
         return finish(id,expected,evidence,rollback,allowReceipt,catalogRevision,false,null,null);
     }

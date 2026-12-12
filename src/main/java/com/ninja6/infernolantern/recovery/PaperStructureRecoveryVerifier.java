@@ -1,7 +1,9 @@
 package com.ninja6.infernolantern.recovery;
 
+import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
@@ -36,7 +38,7 @@ import java.util.regex.Pattern;
 import static com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.STRUCTURE_EXIT_RECOVER;
 
-/** Read-only verification of an exact pending native expanded administrator exit. */
+/** Read-only observations and fenced owner effects for an exact pending native administrator exit. */
 public final class PaperStructureRecoveryVerifier {
     public enum Physical {
         BEFORE_WITH_STAGE, AFTER_WITH_STAGE, MIXED, UNKNOWN, UNSUPPORTED, TERMINAL
@@ -117,7 +119,12 @@ public final class PaperStructureRecoveryVerifier {
             ", policy=Policy\\[revision=(0|[1-9][0-9]*), expansionPercent=([^,]+), "
                     + "cooldownMillis=(0|[1-9][0-9]*), now=(0|[1-9][0-9]*), explicitOverride=true\\]\\]");
 
+    private enum View { STAGED, RELOADED, VISUAL_REMOVED }
+
     private record Manifest(Position base, List<Component> blocks, Component visual) {}
+    private record Live(Observation observation, Item stage, ArmorStand visual) {
+        private Live(Observation observation) { this(observation, null, null); }
+    }
 
     private final Witness witness;
     private final BiPredicate<Operation, TowerSnapshot> authorized;
@@ -131,40 +138,106 @@ public final class PaperStructureRecoveryVerifier {
 
     public Observation observe(Operation operation, TowerSnapshot tower) {
         requireOwner();
+        return capture(operation, tower, View.STAGED).observation();
+    }
+
+    /** Quarantine only the exact otherwise eligible stage before capturing authority to commit. */
+    Observation quarantine(Operation operation, TowerSnapshot tower, GroundPolicy policy, CommitPermit permit) {
+        requireOwner();
+        var live = capture(operation, tower, View.RELOADED);
+        if (!eligible(live, policy)) return null;
+        permit.requireValid();
+        if (live.stage().canMobPickup()) live.stage().setCanMobPickup(false);
+        var checked = capture(operation, tower, View.STAGED);
+        return eligible(checked, policy) && same(live.observation(), checked.observation()) ? checked.observation() : null;
+    }
+
+    /** Publish the observed stage after a fresh durable commit, during the same fenced attempt. */
+    boolean publish(Observation previous, Operation operation, TowerSnapshot tower, GroundPolicy policy, CommitPermit permit) {
+        requireOwner();
+        if (!owns(previous, operation, tower)) return false;
+        var live = capture(operation, tower, View.STAGED);
+        if (!eligible(live, policy) || !same(previous, live.observation())) return false;
+
+        permit.requireValid();
+        live.visual().remove();
+        // Removing the old entity may notify listeners. Check all remaining evidence again.
+        var afterRemoval = capture(operation, tower, View.VISUAL_REMOVED);
+        if (!eligible(afterRemoval, policy) || !same(live.observation(), afterRemoval.observation())) return false;
+        var item = afterRemoval.stage();
+        permit.requireValid();
+        try {
+            // The staging marker and pickup fence survive until everything else is ready.
+            // Paper restores finite native age from ticksLived when unlimited lifetime is disabled.
+            item.setUnlimitedLifetime(!policy.despawns());
+            item.setGravity(true);
+            item.setInvulnerable(false);
+            permit.requireValid();
+            item.setCanPlayerPickup(true);
+            item.setPickupDelay(20);
+            item.getPersistentDataContainer().remove(STAGED);
+            return true;
+        } catch (RuntimeException failedPublication) {
+            item.getPersistentDataContainer().set(STAGED, PersistentDataType.BYTE, (byte) 1);
+            item.setCanPlayerPickup(false);
+            item.setCanMobPickup(false);
+            item.setInvulnerable(true);
+            item.setGravity(false);
+            item.setUnlimitedLifetime(true);
+            return false;
+        }
+    }
+
+    private static boolean eligible(Live live, GroundPolicy policy) {
+        return live.observation().candidate()
+                && PaperItemIdentity.matchesGroundPolicy(live.stage().getItemStack(), policy);
+    }
+
+    private Live capture(Operation operation, TowerSnapshot tower, View view) {
         Objects.requireNonNull(operation);
         Objects.requireNonNull(tower);
-        if (!operation.pending()) return observation(operation, tower, Physical.TERMINAL);
+        if (!operation.pending()) return unknown(operation, tower, Physical.TERMINAL);
         var context = RecoveryEnvelope.decode(operation.intent().effects()).orElse(null);
-        if (!compatible(operation, tower, context)) return observation(operation, tower, Physical.UNSUPPORTED);
+        if (!compatible(operation, tower, context)) return unknown(operation, tower, Physical.UNSUPPORTED);
 
         var manifest = manifest(operation.before().tower().position(), operation.before().components());
         var drop = operation.intent().after().ground();
         if (manifest == null || manifest.visual().entity().equals(drop.entity())) {
-            return observation(operation, tower, Physical.UNSUPPORTED);
+            return unknown(operation, tower, Physical.UNSUPPORTED);
         }
 
         try {
             var expected = witness.expected(operation, tower);
-            if (expected == null) return observation(operation, tower, Physical.UNKNOWN);
+            if (expected == null) return unknown(operation, tower, Physical.UNKNOWN);
             if (expected.visualOperation().equals(operation.intent().id())
                     || !journalMatches(operation, context, manifest, expected)) {
-                return observation(operation, tower, Physical.UNSUPPORTED);
+                return unknown(operation, tower, Physical.UNSUPPORTED);
             }
             boolean allowed = authorized.test(operation, tower);
-            return observeWorld(operation, tower, manifest, expected, allowed);
+            return observeWorld(operation, tower, manifest, expected, allowed, view);
         } catch (RuntimeException unavailable) {
-            return observation(operation, tower, Physical.UNKNOWN);
+            return unknown(operation, tower, Physical.UNKNOWN);
         }
     }
 
     /** Reobserve an existing candidate, including external coverage, authority and frozen rows. */
     public boolean recheck(Observation previous, Operation operation, TowerSnapshot tower) {
         requireOwner();
-        if (previous == null || previous.verifier != this || !previous.candidate()
-                || !previous.operation.equals(operation) || !previous.tower.equals(tower)) return false;
-        var current = observe(operation, tower);
+        return owns(previous, operation, tower) && same(previous, capture(operation, tower, View.STAGED).observation());
+    }
+
+    private boolean owns(Observation previous, Operation operation, TowerSnapshot tower) {
+        return previous != null && previous.verifier == this && previous.candidate()
+                && previous.operation.equals(operation) && previous.tower.equals(tower);
+    }
+
+    private static boolean same(Observation previous, Observation current) {
         return current.candidate() && previous.expected.equals(current.expected)
                 && current.ticksLived >= previous.ticksLived;
+    }
+
+    private Live unknown(Operation operation, TowerSnapshot tower, Physical physical) {
+        return new Live(observation(operation, tower, physical));
     }
 
     private Observation observation(Operation operation, TowerSnapshot tower, Physical physical) {
@@ -315,74 +388,76 @@ public final class PaperStructureRecoveryVerifier {
         }
     }
 
-    private Observation observeWorld(Operation op, TowerSnapshot tower, Manifest manifest, Expected expected,
-                                     boolean allowed) {
+    private Live observeWorld(Operation op, TowerSnapshot tower, Manifest manifest, Expected expected,
+                              boolean allowed, View view) {
         var base = manifest.base();
         var world = Bukkit.getWorld(base.world());
         int chunkX = base.x() >> 4, chunkZ = base.z() >> 4;
-        if (world == null || !world.isChunkLoaded(chunkX, chunkZ)) return observation(op, tower, Physical.UNKNOWN);
+        if (world == null || !world.isChunkLoaded(chunkX, chunkZ)) return unknown(op, tower, Physical.UNKNOWN);
         // On Paper's owner thread there are no calls to other plugins between the loaded check
         // and lookup. Never request the chunk from an unloaded world or await asynchronous loads.
         var chunk = world.getChunkAt(chunkX, chunkZ);
         if (!chunk.isLoaded() || !chunk.isEntitiesLoaded() || chunk.getX() != chunkX || chunk.getZ() != chunkZ
                 || !base.world().equals(chunk.getWorld().getUID())
                 || base.y() < world.getMinHeight() || base.y() + 1 >= world.getMaxHeight()) {
-            return observation(op, tower, Physical.UNKNOWN);
+            return unknown(op, tower, Physical.UNKNOWN);
         }
         String headroom = chunk.getBlock(base.x() & 15, base.y() + 1, base.z() & 15).getBlockData().getAsString();
-        if (!AIR.contains(headroom)) return observation(op, tower, Physical.MIXED);
+        if (!AIR.contains(headroom)) return unknown(op, tower, Physical.MIXED);
         boolean before = true, after = true;
         for (Component block : manifest.blocks()) {
             if (block.y() < world.getMinHeight() || block.y() >= world.getMaxHeight()) {
-                return observation(op, tower, Physical.UNKNOWN);
+                return unknown(op, tower, Physical.UNKNOWN);
             }
             String state = chunk.getBlock(block.x() & 15, block.y(), block.z() & 15).getBlockData().getAsString();
             before &= state.equals(block.expectedState());
             after &= state.equals(block.originalState());
         }
-        return verifyEntities(op, tower, manifest, chunk, expected, allowed, before, after);
+        return verifyEntities(op, tower, manifest, chunk, expected, allowed, before, after, view);
     }
 
-    private Observation verifyEntities(Operation op, TowerSnapshot tower, Manifest manifest, Chunk chunk,
-                                       Expected expected, boolean allowed, boolean before, boolean after) {
+    private Live verifyEntities(Operation op, TowerSnapshot tower, Manifest manifest, Chunk chunk,
+                                Expected expected, boolean allowed, boolean before, boolean after, View view) {
         var ground = op.intent().after().ground();
         Entity visual = null;
         Item stage = null;
         String towerId = op.intent().towerId().toString();
         for (Entity entity : chunk.getEntities()) {
             if (manifest.visual().entity().equals(entity.getUniqueId())) {
-                if (visual != null) return observation(op, tower, Physical.MIXED);
+                if (visual != null) return unknown(op, tower, Physical.MIXED);
                 visual = entity;
             } else if (ground.entity().equals(entity.getUniqueId())) {
-                if (stage != null || !(entity instanceof Item item)) return observation(op, tower, Physical.MIXED);
+                if (stage != null || !(entity instanceof Item item)) return unknown(op, tower, Physical.MIXED);
                 stage = item;
             } else if (towerId.equals(entity.getPersistentDataContainer().get(STRUCTURE_TOWER, PersistentDataType.STRING))
                     || entity instanceof Item item && (towerId.equals(
                             item.getItemStack().getPersistentDataContainer().get(ITEM_TOWER, PersistentDataType.STRING))
                     || ground.deliveryOperation().toString().equals(
                             item.getPersistentDataContainer().get(PaperItemIdentity.OPERATION, PersistentDataType.STRING)))) {
-                return observation(op, tower, Physical.MIXED);
+                return unknown(op, tower, Physical.MIXED);
             }
         }
         int ticksLived = stage == null ? -1 : stage.getTicksLived();
         if (ticksLived < expected.savedTicksLived()
-                || !matchesStage(stage, op, ground, manifest.base(), expected.groundStack())) {
-            return observation(op, tower, Physical.MIXED);
+                || !matchesStage(stage, op, ground, manifest.base(), expected.groundStack(), view == View.RELOADED)) {
+            return unknown(op, tower, Physical.MIXED);
         }
         var component = manifest.visual();
         var prior = op.before().tower();
         boolean published = before && PaperStructureEffects.matchesPublishedVisual(visual, component, prior,
                 expected.visualOperation(), expected.visualHelmet());
-        boolean quiesced = after && matchesQuiesced(visual, component, towerId, prior.deploymentRevision(),
-                expected.visualOperation());
+        boolean quiesced = after && (view == View.VISUAL_REMOVED ? visual == null
+                : matchesQuiesced(visual, component, towerId, prior.deploymentRevision(), expected.visualOperation()));
         Physical physical = published ? Physical.BEFORE_WITH_STAGE : quiesced ? Physical.AFTER_WITH_STAGE : Physical.MIXED;
-        return new Observation(this, op, tower, expected, physical, allowed, ticksLived);
+        return new Live(new Observation(this, op, tower, expected, physical, allowed, ticksLived), stage,
+                visual instanceof ArmorStand stand ? stand : null);
     }
 
-    private boolean matchesStage(Item stage, Operation op, Ground ground, Position base, ResourceBytes stack) {
+    private boolean matchesStage(Item stage, Operation op, Ground ground, Position base, ResourceBytes stack,
+                                 boolean allowMobPickup) {
         if (!stage.isValid() || !stage.isPersistent() || !ground.world().equals(stage.getWorld().getUID())
                 || !at(stage.getLocation(), base.world(), base.x() + .5, base.y() + 1.5, base.z() + .5)
-                || stage.canPlayerPickup() || stage.canMobPickup() || !stage.isInvulnerable()
+                || stage.canPlayerPickup() || (!allowMobPickup && stage.canMobPickup()) || !stage.isInvulnerable()
                 || !stage.isUnlimitedLifetime() || stage.hasGravity()
                 || stage.getOwner() != null || stage.getThrower() != null || !stage.getVelocity().isZero()) return false;
         var tags = stage.getPersistentDataContainer();
