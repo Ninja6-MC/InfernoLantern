@@ -48,6 +48,7 @@ public final class PaperStructureEffects implements WorldEffects {
     /** System source has distinct protection checks for applying and restoring the owned geometry. */
     @FunctionalInterface public interface DefeatAccess {
         boolean allowed(Request request,State before,boolean restoring);
+        default CommitPermit commitPermit() { return null; }
     }
     /** Blast cleanup and compensation need separately supplied physical authority. */
     public interface BlastAccess extends Access {
@@ -99,6 +100,7 @@ public final class PaperStructureEffects implements WorldEffects {
         this.access=new Access(){
             @Override public boolean allowed(Request request,State before){return authority.allowed(request,before,false);}
             @Override public boolean mayRestore(Request request,State before){return authority.allowed(request,before,true);}
+            @Override public CommitPermit commitPermit(){return authority.commitPermit();}
         };
         this.player=null;this.currentSession=null;this.sourceSlot=-1;this.appearance=null;this.groundPolicy=null;this.groundAdmission=null;
     }

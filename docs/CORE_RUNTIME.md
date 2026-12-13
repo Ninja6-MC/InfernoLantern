@@ -143,6 +143,8 @@ expansion, compaction and expanded recovery. The provider must also be able to
 authorize restoration of the cells changed by a transition. For automatic
 light changes, the same registration must implement `allowedAutonomous`
 for the exact `LIGHT` voxel and distinguish illumination from restoration.
+Native health uses separate `DAMAGE` and `DEFEAT` decisions across the
+affected footprint, including restoration authority for defeat compensation.
 An absent, disabled, duplicate or replaced registration authorizes no effect.
 
 ```yaml

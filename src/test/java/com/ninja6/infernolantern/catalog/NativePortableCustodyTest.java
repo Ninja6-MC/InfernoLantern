@@ -126,6 +126,94 @@ class NativePortableCustodyTest {
         }
     }
 
+    @Test void nativeDamageMaximumChangesAndDefeatSurviveSeparateRestarts() throws Exception {
+        var file = directory.resolve("health.db");
+        UUID towerId;
+        TowerSnapshot defeated;
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try (var catalog = new CatalogService(repo, new Owner(), definition -> {},
+                snapshot -> CompletableFuture.completedFuture(null))) {
+            towerId = expandAwardForRecovery(repo);
+            var expanded = get(repo.tower(towerId)).orElseThrow();
+            var injured = get(repo.damageTower(1, towerId, expanded.rowVersion(), 2, 2, 1, 700, permit()));
+            assertEquals(2, injured.state().tower().hp());
+            assertEquals(ACTOR, injured.state().tower().controller());
+            assertEquals(0, injured.state().tower().expandAfter());
+            assertEquals(700, injured.state().tower().repairAfter());
+
+            var settings = variant();
+            settings.put("expansion-hp-percent", 1);
+            settings.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 0));
+            settings.put("maximum-hp", 1);
+            get(catalog.reload(config(Map.of("test", settings))));
+            var clamped = get(repo.tower(towerId)).orElseThrow();
+            assertEquals(1, clamped.state().tower().hp());
+            assertEquals(1, clamped.state().tower().maximumHp());
+            settings.put("maximum-hp", 200);
+            var raisedCatalog = get(catalog.reload(config(Map.of("test", settings)))).snapshot();
+            var raised = get(repo.tower(towerId)).orElseThrow();
+            assertEquals(1, raised.state().tower().hp());
+            assertEquals(200, raised.state().tower().maximumHp());
+            assertEquals(injured.state().components(), raised.state().components());
+            assertEquals(700, raised.state().tower().repairAfter());
+
+            var light = LightReconciler.lightCell(raised, raisedCatalog.entries().get("test").definition().geometry());
+            var illuminate = lightIntent(raised, light, "minecraft:light[level=15,waterlogged=false]");
+            var admitted = get(repo.beginCatalogIntent(illuminate, raisedCatalog.revision()));
+            settings.put("maximum-hp", 300);
+            assertThrows(ExecutionException.class, () -> get(catalog.reload(config(Map.of("test", settings)))));
+            var applied = get(repo.advanceOperation(illuminate.id(), admitted.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Owner verified the fixture light"));
+            get(repo.completeCatalogOperation(illuminate.id(), applied.rowVersion(), raisedCatalog.revision(),
+                    LightReconciler.COMPLETE_EVIDENCE));
+            var lit = get(repo.tower(towerId)).orElseThrow();
+            var tower = lit.state().tower();
+            defeated = get(repo.damageTower(raisedCatalog.revision(), towerId, lit.rowVersion(), tower.generation(),
+                    tower.deploymentRevision(), 1, 800, permit()));
+            assertEquals(0, defeated.state().tower().hp());
+            assertEquals(Form.EXPANDED, defeated.state().tower().form());
+            assertEquals(ACTOR, defeated.state().tower().controller());
+            assertEquals(800, defeated.state().tower().repairAfter());
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var resumed = open(file, checkpoint::complete);
+        State compact;
+        try {
+            assertEquals(defeated, get(checkpoint).tower());
+            var exit = completeNativeStructure(resumed, expandedIntent(resumed, towerId, "DEFEAT", false));
+            compact = exit.intent().after();
+            assertEquals(Form.COMPACT, compact.tower().form());
+            assertEquals(0, compact.tower().hp());
+            assertNull(compact.tower().controller());
+            assertEquals(60_100, compact.tower().expandAfter());
+            assertEquals(800, compact.tower().repairAfter());
+            assertEquals(2, compact.components().size());
+            assertTrue(compact.tower().light());
+            assertTrue(compact.tower().defence());
+        } finally {
+            get(resumed.closeAsync());
+        }
+
+        var compactCheckpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var picked = open(file, compactCheckpoint::complete);
+        try {
+            assertEquals(compact, get(compactCheckpoint).tower().state());
+            var position = compact.tower().position();
+            completeNativeStructure(picked, nativeBreakIntent(picked, towerId));
+            pickUp(picked, towerId, position, GROUND, 4);
+            var portable = get(picked.tower(towerId)).orElseThrow().state().tower();
+            assertEquals(Form.PORTABLE, portable.form());
+            assertEquals(60_100, portable.expandAfter());
+            assertEquals(800, portable.repairAfter());
+            assertEquals(0, portable.hp());
+        } finally {
+            get(picked.closeAsync());
+        }
+    }
+
     private static Intent lightIntent(TowerSnapshot row, Component cell, String target) {
         var tower = row.state().tower();
         var replacement = new Component(cell.id(), cell.kind(), cell.world(), cell.x(), cell.y(), cell.z(),
@@ -350,14 +438,15 @@ class NativePortableCustodyTest {
         var before = get(repo.tower(towerId)).orElseThrow();
         var current = before.state().tower();
         var base = current.position();
-        var baseCell = new Cell(base.world(), base.x(), base.y(), base.z());
         var baseBlock = before.state().components().getFirst();
         var priorVisual = before.state().components().getLast();
         var operation = UUID.randomUUID();
         boolean expand = action.equals("EXPAND");
         boolean drop = action.equals("ADMIN_RECOVER");
         boolean timed = !expand;
-        String kind = expand ? "structure-expand" : drop ? STRUCTURE_EXIT_RECOVER : STRUCTURE_EXIT_COMPACT;
+        boolean defeat = action.equals("DEFEAT");
+        String kind = expand ? "structure-expand" : drop ? STRUCTURE_EXIT_RECOVER
+                : defeat ? STRUCTURE_DEFEAT : STRUCTURE_EXIT_COMPACT;
         var form = expand ? Form.EXPANDED : drop ? Form.GROUND : Form.COMPACT;
         var tower = new Tower(towerId, current.variantId(), current.hp(), current.maximumHp(),
                 form, current.generation() + (drop ? 1 : 0), current.deploymentRevision() + 1, expand ? ACTOR : null,
@@ -366,7 +455,9 @@ class NativePortableCustodyTest {
                 null, null, UUID.randomUUID(), "minecraft:armor_stand");
         var expected = new ArrayList<Component>();
         var captured = new LinkedHashMap<Cell, String>();
-        captured.put(baseCell, baseBlock.expectedState());
+        before.state().components().stream().filter(c -> c.kind() == ComponentKind.BLOCK
+                        && !c.originalState().equals(c.expectedState()))
+                .forEach(c -> captured.put(new Cell(c.world(), c.x(), c.y(), c.z()), c.expectedState()));
         if (!drop) expected.add(baseBlock);
         if (expand) {
             for (int offset = 1; offset <= 2; offset++) {
@@ -379,11 +470,11 @@ class NativePortableCustodyTest {
         var anchor = anchor(base);
         var ground = drop ? new Ground(UUID.randomUUID(), anchor.world(), anchor.chunkX(), anchor.chunkZ(), operation, "active") : null;
         var helmet = Base64.getEncoder().encodeToString(HELMET.copy());
-        var policy = new Policy(1, threshold, 60_000, 90, drop);
+        var policy = new Policy(get(repo.catalog()).revision(), threshold, 60_000, defeat ? 0 : 90, drop);
         String priorHelmet = corruptVisual ? "AA==" : helmet;
         var original = new Document(1, "Request[operation=" + operation + ", tower=" + towerId + ", rowVersion="
                 + before.rowVersion() + ", generation=" + current.generation() + ", revision=" + current.deploymentRevision()
-                + ", actor=" + ACTOR + ", session=" + SESSION + ", action=" + action + ", base=" + base + ", policy=" + policy
+                + ", actor=" + (defeat ? null : ACTOR) + ", session=" + (defeat ? null : SESSION) + ", action=" + action + ", base=" + base + ", policy=" + policy
                 + "]\nSource=none;captured=" + captured + ";blocks=" + expected + ";visualTemplates="
                 + (drop ? List.of() : List.of(helmet)) + ";beforeVisuals=[" + priorVisual.entity() + ":" + priorHelmet
                 + "];stagedVisuals=" + (drop ? List.of() : List.of(nextVisual.entity()))
@@ -1787,6 +1878,36 @@ class NativePortableCustodyTest {
         }
     }
 
+    @Test void nativeAwardRetriesAtTheNewMaximumWithoutLosingItsDormantIdentity() throws Exception {
+        var file = directory.resolve("dormant-cap.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        UUID tower;
+        try (var catalog = new CatalogService(repo, new Owner(), definition -> {},
+                snapshot -> CompletableFuture.completedFuture(null))) {
+            var cancelled = cancel(repo, register(repo));
+            tower = cancelled.nextTower();
+            var settings = variant();
+            settings.put("maximum-hp", 200);
+            get(catalog.reload(config(Map.of("test", settings))));
+            var retry = cancel(repo, cancelled);
+            assertEquals(tower, retry.nextTower());
+            assertEquals(tower, deliver(repo, retry, true).tower());
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var restarted = open(file, checkpoint::complete);
+        try {
+            var issued = get(checkpoint).tower().state().tower();
+            assertEquals(tower, issued.id());
+            assertEquals(200, issued.maximumHp());
+            assertEquals(0, issued.hp());
+        } finally {
+            get(restarted.closeAsync());
+        }
+    }
+
     @Test void successfulRetryBeforeRestartRequiresTheExactSavedSlot() throws Exception {
         var file = directory.resolve("lanterns.db");
         var repo = open(file, checkpoint -> fail("A fresh store has no physical custody"));
@@ -2283,12 +2404,13 @@ class NativePortableCustodyTest {
     }
 
     private static Operation completeNativeStructure(SqliteRepository repo, Intent intent) throws Exception {
-        var admitted = get(repo.beginStructureIntent(intent, 1));
+        long revision = get(repo.catalog()).revision();
+        var admitted = get(repo.beginStructureIntent(intent, revision));
         var applied = get(repo.advanceOperation(intent.id(), admitted.rowVersion(), Phase.INTENT,
                 Phase.EFFECTS_APPLIED, "Effect verified"));
         return timedStructureExit(intent.kind())
-                ? get(repo.completeStructureExit(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit(), () -> 100))
-                : get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit()));
+                ? get(repo.completeStructureExit(intent.id(), applied.rowVersion(), revision, VERIFIED_STRUCTURE, permit(), () -> 100))
+                : get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), revision, VERIFIED_STRUCTURE, permit()));
     }
 
     private static void place(SqliteRepository repo, UUID towerId, Position position, ResourceBytes source, int slot) throws Exception {

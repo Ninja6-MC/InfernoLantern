@@ -47,6 +47,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PaperCompactLanternsTest {
     private static final Geometry GEOMETRY = new Geometry("test:compact", "test:expanded", 2, 2, 3, 0, 0, 0);
 
+    @Test void healthTargetCanIntersectUpperFootprintButDoesNotSeeThroughBlocks() {
+        UUID world = UUID.randomUUID();
+        var eye = new org.bukkit.util.Vector(2.5, 71.5, 4.5);
+        var east = new org.bukkit.util.Vector(1, 0, 0);
+        var footprint = Set.of(new Cell(world, 4, 70, 4), new Cell(world, 4, 71, 4));
+        assertEquals(2.25, PaperTargetHealth.intersection(eye, east, footprint, 25));
+        assertEquals(Double.POSITIVE_INFINITY, PaperTargetHealth.intersection(eye, east, footprint, 1));
+        assertEquals(Double.POSITIVE_INFINITY, PaperTargetHealth.intersection(eye, east.clone().multiply(-1), footprint, 25));
+    }
+
+    @Test void healthTargetDoesNotTraceThroughUnloadedChunks() {
+        var world = (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[]{World.class},
+                (self, method, args) -> {
+                    if ("isChunkLoaded".equals(method.getName())) return (int) args[0] == 0;
+                    throw new AssertionError(method);
+                });
+        var eye = new org.bukkit.util.Vector(14, 70, 4);
+        assertTrue(PaperTargetHealth.loadedRay(world, eye, new org.bukkit.util.Vector(15, 71, 6)));
+        assertFalse(PaperTargetHealth.loadedRay(world, eye, new org.bukkit.util.Vector(16, 71, 6)));
+    }
+
     @Test void settledMovementReconcilesPolicyAfterReleasingItsOwnReservations() {
         var tower = UUID.randomUUID();
         var otherTower = UUID.randomUUID();

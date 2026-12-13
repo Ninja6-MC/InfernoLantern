@@ -469,6 +469,21 @@ public final class SqliteRepository {
         try(var p=statement("SELECT 1 FROM towers WHERE variant_id=? AND form<>'LOST' AND (active_operation IS NOT NULL OR (maximum_hp<>? AND (row_version=9223372036854775807 OR id IN (SELECT next_tower FROM campaign_progress)))) LIMIT 1",id,maximum);var rows=p.executeQuery()){
             require(!rows.next(),"Maximum HP migration blocked by tower ownership or exhausted revision");
         }
+        if (portableWitness != null) {
+            try (var query = statement("SELECT id FROM towers WHERE variant_id=? AND form<>'LOST' AND maximum_hp<>?", id, maximum);
+                 var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    TowerSnapshot old = loadTower(UUID.fromString(rows.getString(1)));
+                    require(!rows.next(), "Native maximum HP migration requires one tower");
+                    Tower t = old.state().tower();
+                    Tower migrated = new Tower(t.id(), t.variantId(), Math.min(t.hp(), maximum), maximum,
+                            t.form(), t.generation(), t.deploymentRevision(), t.controller(), t.position(),
+                            t.light(), t.defence(), t.expandAfter(), t.repairAfter());
+                    var state = new State(migrated, old.state().ground(), old.state().components());
+                    recordNativeMutation(old, state, NativePortableCustody.MAXIMUM_KIND);
+                }
+            }
+        }
         update("UPDATE towers SET hp=MIN(hp,?),maximum_hp=?,row_version=row_version+1 WHERE variant_id=? AND form<>'LOST' AND maximum_hp<>?",maximum,maximum,id,maximum);
     }
     /** Preferences change only, guarded by both the current catalog and tower revision. */
@@ -512,12 +527,22 @@ public final class SqliteRepository {
             Tower changed=new Tower(t.id(),t.variantId(),Math.max(0,t.hp()-damage),t.maximumHp(),t.form(),t.generation(),t.deploymentRevision(),
                     t.controller(),t.position(),t.light(),t.defence(),t.expandAfter(),Math.max(t.repairAfter(),repairAfter));
             State state=new State(changed,null,old.state().components());long version=next(expectedVersion);
+            if (portableWitness != null) recordNativeMutation(old, state, NativePortableCustody.DAMAGE_KIND);
             invalidateObservations(t.id());
             require(update("UPDATE towers SET hp=?,repair_after=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",
                     changed.hp(),changed.repairAfter(),version,t.id(),expectedVersion)==1,"Damage CAS lost");
             return new TowerSnapshot(state,version,null);
         },permit));
     }
+    private void recordNativeMutation(TowerSnapshot old, State state, String kind) throws Exception {
+        Tower tower = old.state().tower();
+        require(NativePortableCustody.validHealthChange(kind, old.state(), state), "Invalid native health receipt");
+        update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)", UUID.randomUUID(), tower.id(),
+                old.rowVersion(), tower.generation(), tower.deploymentRevision(), kind,
+                SnapshotCodec.encode(old.state()), SnapshotCodec.encode(state), 1,
+                NativePortableCustody.HEALTH_CAPTURE, Phase.COMPLETE.name(), NativePortableCustody.HEALTH_EVIDENCE);
+    }
+
     public CompletableFuture<TowerSnapshot> createTower(Tower tower){Objects.requireNonNull(tower);return submit(()->transaction(()->{
         require(tower.form()==Form.PORTABLE,"Initial storage insertion must be portable");
         Variant definition=loadVariant(tower.variantId());require(definition!=null&&definition.status()==VariantStatus.ACTIVE,"Issuance requires an active variant");
@@ -1328,6 +1353,7 @@ public final class SqliteRepository {
                 TowerSnapshot old=loadTower(proof.tower());
                 version=old.rowVersion();
                 if(!initial.equals(old.state())){
+                    if (portableWitness != null) recordNativeMutation(old, initial, NativePortableCustody.MAXIMUM_KIND);
                     version=next(version);
                     writeTower(initial,version,null,false,old.rowVersion(),null);
                 }
