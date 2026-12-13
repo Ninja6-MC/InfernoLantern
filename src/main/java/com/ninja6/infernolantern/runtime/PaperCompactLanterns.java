@@ -470,7 +470,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         repository.tower(tower).whenComplete((found, failure) -> owner(() -> {
             if (failure != null || found.isEmpty()
                     || expected != null && (!found.get().equals(expected) || !catalog.isPublished(settings))) {
-                releaseRejected(initial, tower, player);
+                releaseRejected(cell, initial, tower, player);
                 return;
             }
             begin(cell, requested, player, actor, action, source, found.get(), previous, initial);
@@ -487,7 +487,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 || (placing && (tower.form() != Form.PORTABLE || !source.matches(player)
                         || !source.token().equals(ItemLifecycle.token(tower))))
                 || (!placing && (previous != placed.get(cell) || !observed(cell, before)))) {
-            releaseRejected(initial, tower.id(), player);
+            releaseRejected(cell, initial, tower.id(), player);
             return;
         }
         String variant = tower.variantId();
@@ -500,7 +500,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         try {
             var template = appearance.apply(variant);
             if (template == null || entry == null) {
-                releaseRejected(initial, tower.id(), player);
+                releaseRejected(cell, initial, tower.id(), player);
                 return;
             }
             var layout = layout(base, entry.definition().geometry(), template.item(), action == Action.EXPAND);
@@ -514,7 +514,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             if (previous != null) footprint.addAll(previous.footprint());
             footprint.addAll(next);
             if (conflict(footprint, initial, previous)) {
-                releaseRejected(initial, tower.id(), player);
+                releaseRejected(cell, initial, tower.id(), player);
                 return;
             }
             permit = access.structure(actor, settings.get(), UUID.randomUUID(), before, action, base,
@@ -522,14 +522,14 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                             physical(candidate, kind, state, target, restoring, footprint, variant, source,
                                     placing || dropping, next)).orElse(null);
             if (permit == null || conflict(footprint, initial, previous)) {
-                releaseRejected(initial, tower.id(), player);
+                releaseRejected(cell, initial, tower.id(), player);
                 return;
             }
             int slot = placing ? source.slot() : player.getInventory().getHeldItemSlot();
             effects = new PaperStructureEffects(player, permit::currentSession, permit, layout, slot,
                     template.item(), template.ground(), ground, false);
         } catch (RuntimeException unavailable) {
-            releaseRejected(initial, tower.id(), player);
+            releaseRejected(cell, initial, tower.id(), player);
             return;
         }
 
@@ -541,15 +541,13 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 return;
             }
             if (result.outcome() != StructureLifecycle.Outcome.COMMITTED) {
-                releaseRejected(footprint, tower.id(), player);
+                releaseRejected(cell, footprint, tower.id(), player);
                 return;
             }
             if (next.isEmpty()) publish(cell, null);
             else publish(cell, new Placed(tower.id(), action == Action.EXPAND ? Form.EXPANDED : Form.COMPACT,
                     Math.incrementExact(tower.deploymentRevision()), Set.copyOf(next)));
-            changing.removeAll(footprint);
-            moving.remove(tower.id());
-            if (action == Action.EXPAND) reconcileLight(cell);
+            finishMovement(changing, moving, footprint, tower.id(), () -> reconcileLight(cell));
         }));
     }
 
@@ -614,6 +612,13 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 List.of(new PaperStructureEffects.Visual(0, 0, 0, new ResourceBytes(model.serializeAsBytes()))));
     }
 
+    static void validateLightCell(CatalogConfig.Definition definition) {
+        var geometry = definition.geometry();
+        if (definition.lightAvailable() && geometry.lightX() == 0 && geometry.lightY() == 0 && geometry.lightZ() == 0) {
+            throw new IllegalArgumentException("The light voxel must be separate from the solid base");
+        }
+    }
+
     static List<PaperStructureEffects.Voxel> expandedVoxels(String orientation, Geometry geometry) {
         var facing = BlockFace.valueOf(orientation.toUpperCase(java.util.Locale.ROOT));
         var result = new ArrayList<PaperStructureEffects.Voxel>();
@@ -674,10 +679,17 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         });
     }
 
-    private void releaseRejected(Set<Cell> cells, UUID tower, Player player) {
-        changing.removeAll(cells);
-        moving.remove(tower);
+    private void releaseRejected(Cell base, Set<Cell> cells, UUID tower, Player player) {
+        finishMovement(changing, moving, cells, tower, () -> reconcileLight(base));
         reject(player);
+    }
+
+    static void finishMovement(Set<Cell> changing, Set<UUID> moving, Set<Cell> footprint, UUID tower,
+                               Runnable reconcile) {
+        changing.removeAll(footprint);
+        moving.remove(tower);
+        // A reload or chunk admission during movement may have skipped this tower.
+        reconcile.run();
     }
 
     private static void reject(Player player) {

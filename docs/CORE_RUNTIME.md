@@ -234,6 +234,7 @@ checkpoint and compact custody. A [matching saved repair remainder](RECONCILIATI
 is diagnostic only. The runtime keeps that repair on hold for review.
 Right-click an expanded base to open its controls. Light and defence preferences
 are independent and unavailable actions are hidden. Compact bases emit no light.
+A variant with lighting enabled must declare a light voxel separate from its solid base.
 The runtime reconciles light after expansion, an accepted preference change,
 catalog publication, startup, or a chunk and its entities becoming available.
 Protection authorization applies to both illumination and cleanup. A refused

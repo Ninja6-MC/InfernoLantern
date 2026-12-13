@@ -115,7 +115,10 @@ public final class NativeCatalogRuntime implements AutoCloseable {
             return open.apply(held -> acceptReservations(held, publishReservations));
         });
         service = opening.thenCombine(validation, (repository, validator) ->
-                new CatalogService(repository, scheduler, validator, snapshot -> CompletableFuture.completedFuture(null)));
+                new CatalogService(repository, scheduler, definition -> {
+                    validator.validate(definition);
+                    PaperCompactLanterns.validateLightCell(definition);
+                }, snapshot -> CompletableFuture.completedFuture(null)));
         startup = service.handle((catalog, failure) -> {
             if (state == State.CLOSED) return CompletableFuture.completedFuture(Result.UNAVAILABLE);
             if (failure != null) {

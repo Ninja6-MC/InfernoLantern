@@ -84,6 +84,26 @@ class NativeCatalogRuntimeTest {
         }
     }
 
+    @Test void solidBaseCannotBePublishedAsAnEnabledLightVoxel() throws Exception {
+        var baseVoxel = VALID.replace("light-y: 2", "light-y: 0");
+        var defenceOnly = baseVoxel.replace("example:", "example:\n    capabilities: {light: false}");
+        var runtime = start(baseVoxel);
+        try {
+            assertEquals(REJECTED, get(runtime.startup()));
+            assertNull(runtime.owner());
+            write(defenceOnly);
+            assertEquals(PUBLISHED, get(reload(runtime)));
+            var before = get(runtime.owner().repository().catalog());
+            write(baseVoxel);
+            assertEquals(REJECTED, get(reload(runtime)));
+            assertEquals(before, get(runtime.owner().repository().catalog()));
+            write(VALID);
+            assertEquals(PUBLISHED, get(reload(runtime)));
+        } finally {
+            get(runtime.stop());
+        }
+    }
+
     @Test void rejectedStartupRemainsExclusiveAndCanReloadValidCatalog() throws Exception {
         var runtime = start("schema: 1\nvariants: null\n");
         try {
