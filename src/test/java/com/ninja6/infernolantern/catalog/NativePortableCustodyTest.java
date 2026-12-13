@@ -136,7 +136,11 @@ class NativePortableCustodyTest {
             towerId = expandAwardForRecovery(repo);
             var expanded = get(repo.tower(towerId)).orElseThrow();
             var injured = get(repo.damageTower(1, towerId, expanded.rowVersion(), 2, 2, 1, 700, permit()));
-            assertEquals(2, injured.state().tower().hp());
+            for (int hit = 0; hit < 900; hit++) {
+                injured = get(repo.damageTower(1, towerId, injured.rowVersion(), 2, 2, 1.0 / 1024, 700, permit()));
+            }
+            assertEquals(2 - 900.0 / 1024, injured.state().tower().hp());
+            assertEquals(expanded.rowVersion() + 901, injured.rowVersion());
             assertEquals(ACTOR, injured.state().tower().controller());
             assertEquals(0, injured.state().tower().expandAfter());
             assertEquals(700, injured.state().tower().repairAfter());
@@ -176,6 +180,15 @@ class NativePortableCustodyTest {
             assertEquals(800, defeated.state().tower().repairAfter());
         } finally {
             get(repo.closeAsync());
+        }
+
+        try (var reader = SqliteTestConnections.open(file); var sql = reader.createStatement();
+             var rows = sql.executeQuery("SELECT row_version FROM operations WHERE kind='catalog-damage' ORDER BY expected_version")) {
+            assertTrue(rows.next());
+            assertEquals(900, rows.getLong(1));
+            assertTrue(rows.next());
+            assertEquals(0, rows.getLong(1));
+            assertFalse(rows.next());
         }
 
         var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();

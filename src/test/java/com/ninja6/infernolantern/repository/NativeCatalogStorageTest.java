@@ -25,6 +25,37 @@ import static org.junit.jupiter.api.Assertions.*;
 class NativeCatalogStorageTest {
     @TempDir Path data;
 
+    @Test void capacityCheckSeesUncheckpointedPagesAndRetainsAnExitReserve() throws Exception {
+        var file = data.resolve("native-budget.db");
+        try (var connection = PrivateSqlite.open(file); var sql = connection.createStatement()) {
+            sql.execute("PRAGMA journal_mode=WAL");
+            sql.execute("PRAGMA wal_autocheckpoint=0");
+            sql.execute("CREATE TABLE fixture (payload BLOB)");
+            sql.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            long originalBytes = Files.size(file);
+            long optionalLimit = originalBytes + 8 * 1024;
+            long healthLimit = originalBytes + 48 * 1024;
+            long startupLimit = originalBytes + 128 * 1024;
+
+            sql.execute("BEGIN IMMEDIATE");
+            sql.execute("INSERT INTO fixture VALUES (zeroblob(24576))");
+            assertEquals(originalBytes, Files.size(file));
+            assertFalse(NativePortableCustody.withinFileBudget(connection, optionalLimit));
+            assertTrue(NativePortableCustody.withinFileBudget(connection, healthLimit));
+            sql.execute("ROLLBACK");
+            assertTrue(NativePortableCustody.withinFileBudget(connection, optionalLimit));
+
+            sql.execute("INSERT INTO fixture VALUES (zeroblob(24576))");
+            sql.execute("INSERT INTO fixture VALUES (zeroblob(65536))");
+            assertEquals(originalBytes, Files.size(file));
+            assertFalse(NativePortableCustody.withinFileBudget(connection, healthLimit));
+            assertTrue(NativePortableCustody.withinFileBudget(connection, startupLimit));
+            sql.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            assertTrue(Files.size(file) > healthLimit);
+            assertTrue(Files.size(file) <= startupLimit);
+        }
+    }
+
     @Test void nativeStoreHasOneOwnerAndRefusesLegacyOpen() throws Exception {
         var file = data.resolve("lanterns.db");
         var nativeStore = get(SqliteRepository.openCatalogOnly(file, 8));

@@ -6,6 +6,8 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.text.Component;
+import org.bukkit.FluidCollisionMode;
+import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -140,6 +142,15 @@ final class PaperTargetHealth implements Listener, AutoCloseable {
         if (view.bar == null) return;
         player.hideBossBar(view.bar);
         view.bar = null;
+    }
+
+    static boolean visible(World world, Location eye, Vector direction, double distance, Set<Cell> footprint) {
+        var end = eye.toVector().add(direction.clone().multiply(distance));
+        if (!loadedRay(world, eye.toVector(), end)) return false;
+        var hit = world.rayTraceBlocks(eye, direction, distance, FluidCollisionMode.NEVER, true);
+        if (hit == null) return true;
+        var block = hit.getHitBlock();
+        return block != null && footprint.contains(new Cell(world.getUID(), block.getX(), block.getY(), block.getZ()));
     }
 
     static boolean loadedRay(World world, Vector start, Vector end) {

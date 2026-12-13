@@ -368,12 +368,9 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var world = viewer.getWorld();
         var eye = viewer.getEyeLocation();
         var direction = eye.getDirection();
-        var end = eye.toVector().add(direction.clone().multiply(PaperTargetHealth.RANGE));
-        if (!PaperTargetHealth.loadedRay(world, eye.toVector(), end)) return null;
-        var hit = world.rayTraceBlocks(eye, direction, PaperTargetHealth.RANGE, org.bukkit.FluidCollisionMode.NEVER, true);
-        double limit = hit == null ? PaperTargetHealth.RANGE * PaperTargetHealth.RANGE
-                : hit.getHitPosition().distanceSquared(eye.toVector());
+        double limit = PaperTargetHealth.RANGE * PaperTargetHealth.RANGE;
         PaperTargetHealth.Selection selected = null;
+        Set<Cell> footprint = Set.of();
         for (var entry : placed.entrySet()) {
             var base = entry.getKey();
             var structure = entry.getValue();
@@ -381,12 +378,12 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                     || moving.contains(structure.tower())) continue;
             double distance = PaperTargetHealth.intersection(eye.toVector(), direction, structure.footprint(), limit);
             if (distance > limit) continue;
-            // An occluding block at the same distance must itself belong to this deployment.
-            if (hit != null && distance == limit && (hit.getHitBlock() == null || !structure.footprint().contains(cell(hit.getHitBlock())))) continue;
             limit = distance;
+            footprint = structure.footprint();
             selected = new PaperTargetHealth.Selection(viewer, base, structure.tower(), structure.revision());
         }
-        return selected;
+        return selected != null && PaperTargetHealth.visible(world, eye, direction, Math.sqrt(limit), footprint)
+                ? selected : null;
     }
 
     private CompletableFuture<Void> reconcileLightOnOwner(Cell base) {

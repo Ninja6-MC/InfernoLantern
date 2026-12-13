@@ -45,6 +45,10 @@ public final class NativePortableCustody {
     static final String MAXIMUM_KIND = "catalog-maximum-hp";
     static final String HEALTH_CAPTURE = "Atomic native tower health update";
     static final String HEALTH_EVIDENCE = "Exact native tower health committed without world effects";
+    // A journal operation can hold two MAX_PAYLOAD states and a MAX_PAYLOAD recipe.
+    // Reserve separate room for the last damage interval and the subsequent physical exits.
+    static final long OPTIONAL_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 32L * MAX_PAYLOAD;
+    static final long HEALTH_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 16L * MAX_PAYLOAD;
     private static final Set<String> EXPANDED_TRANSITIONS =
             Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT);
     private static final String NO_WRITE = "Dormant award identity retained";
@@ -180,6 +184,28 @@ public final class NativePortableCustody {
                         tower.maximumHp(), tower.form(), tower.generation(), tower.deploymentRevision(),
                         tower.controller(), tower.position(), after.light(), after.defence(),
                         tower.expandAfter(), tower.repairAfter()), null, before.components()));
+    }
+
+    static boolean optionalWrite(Intent intent, State before) {
+        return switch (intent.kind()) {
+            case EXPAND, "structure-place", RepairPayment.KIND, CampaignDelivery.KIND -> true;
+            case LightReconciler.KIND -> intent.after().components().stream().anyMatch(component ->
+                    component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState())
+                            && !before.components().contains(component));
+            default -> false;
+        };
+    }
+
+    static boolean withinFileBudget(Connection connection, long maximum) throws SQLException {
+        // The writer sees allocated logical pages even while they are still in WAL.
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()")) {
+            return rows.next() && rows.getLong(1) <= maximum;
+        }
+    }
+
+    static long healthReceiptEnd(long expectedVersion, long receiptVersion) {
+        return Math.addExact(Math.addExact(expectedVersion, receiptVersion), 1);
     }
 
     static boolean validHealthChange(String kind, State before, State after) {
@@ -946,14 +972,15 @@ public final class NativePortableCustody {
                     String actualKind = text(rows, "kind");
                     if (DAMAGE_KIND.equals(actualKind) || MAXIMUM_KIND.equals(actualKind)) {
                         var op = readOperation(connection, rows, 1, expectedVersion);
-                        require(state.equals(op.before()) && op.phase() == Phase.COMPLETE && receiptVersion == 0
+                        boolean damage = DAMAGE_KIND.equals(actualKind);
+                        require(state.equals(op.before()) && op.phase() == Phase.COMPLETE
                                 && op.rowVersion() == receiptVersion && HEALTH_EVIDENCE.equals(op.evidence())
                                 && op.intent().towerId().equals(tower.state().tower().id())
-                                && (!DAMAGE_KIND.equals(actualKind) || activeExpansion != null)
+                                && (damage ? activeExpansion != null : receiptVersion == 0)
                                 && op.intent().effects().equals(new Document(1, HEALTH_CAPTURE))
                                 && validHealthChange(actualKind, state, op.intent().after()));
                         state = op.intent().after();
-                        expectedVersion = Math.addExact(expectedVersion, 1);
+                        expectedVersion = healthReceiptEnd(expectedVersion, receiptVersion);
                         continue;
                     }
                     if (SWITCH_KIND.equals(actualKind) || LightReconciler.KIND.equals(actualKind)) {

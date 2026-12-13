@@ -20,6 +20,15 @@ expiry. Damage never spends either switch choice or an expansion cooldown.
 A deployed tower with positive HP continues to operate under its current capability
 rules even when its HP would be too low for a fresh expansion.
 
+Consecutive native hits on one deployment extend the same journal receipt. Its first
+snapshot remains fixed, its last snapshot advances, and each hit still advances the
+tower row version. A switch, physical change, or cap change ends that interval.
+The native writer checks allocated SQLite pages, including pending WAL changes.
+New expansion, illumination, switch, repair, delivery and catalog writes have a
+224 MiB allowance. Damage can use up to 240 MiB. The remaining space below the
+256 MiB startup ceiling is reserved for physical exits, restoration and recovery.
+A write beyond its allowance rolls back before gaining physical authority.
+
 Zero HP is durable before world compaction begins. Current capability checks suppress
 defence and lighting at zero. The system-effect adapter reuses the structure journal
 and current owner-thread protection and integrity checks. The verified expanded-to-compact

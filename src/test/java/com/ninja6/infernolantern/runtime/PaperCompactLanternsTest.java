@@ -57,6 +57,24 @@ class PaperCompactLanternsTest {
         assertEquals(Double.POSITIVE_INFINITY, PaperTargetHealth.intersection(eye, east.clone().multiply(-1), footprint, 25));
     }
 
+    @Test void healthTargetUsesTheNearHitBeforeAnUnloadedNeighbor() {
+        UUID worldId = UUID.randomUUID();
+        var world = (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[]{World.class},
+                (self, method, args) -> switch (method.getName()) {
+                    case "isChunkLoaded" -> (int) args[0] == 0;
+                    case "rayTraceBlocks" -> {
+                        assertEquals(0.5, args[2]);
+                        yield null;
+                    }
+                    default -> throw new AssertionError(method);
+                });
+        var eye = new org.bukkit.Location(world, 14.5, 71.5, 4.5);
+        var east = new org.bukkit.util.Vector(1, 0, 0);
+        var footprint = Set.of(new Cell(worldId, 15, 71, 4));
+        double distance = Math.sqrt(PaperTargetHealth.intersection(eye.toVector(), east, footprint, 25));
+        assertTrue(PaperTargetHealth.visible(world, eye, east, distance, footprint));
+    }
+
     @Test void healthTargetDoesNotTraceThroughUnloadedChunks() {
         var world = (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[]{World.class},
                 (self, method, args) -> {
