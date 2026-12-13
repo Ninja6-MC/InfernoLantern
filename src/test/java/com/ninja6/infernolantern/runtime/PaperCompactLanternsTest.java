@@ -1,19 +1,48 @@
 package com.ninja6.infernolantern.runtime;
 
+import com.ninja6.infernolantern.access.PaperNativeAccess;
+import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Geometry;
+import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
+import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
+import com.ninja6.infernolantern.repository.RepositoryRecords.State;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Tower;
+import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
+import com.ninja6.infernolantern.repository.SqliteRepository;
+import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import com.ninja6.infernolantern.structure.PaperStructureEffects.Voxel;
+import org.bukkit.Bukkit;
+import org.bukkit.Server;
+import org.bukkit.World;
+import org.bukkit.WorldBorder;
+import org.bukkit.block.Block;
+import org.bukkit.entity.Player;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Proxy;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaperCompactLanternsTest {
     private static final Geometry GEOMETRY = new Geometry("test:compact", "test:expanded", 2, 2, 3, 0, 0, 0);
@@ -35,6 +64,113 @@ class PaperCompactLanternsTest {
         });
 
         assertEquals(List.of(base), reconciled);
+    }
+
+    @Test void expandControlIsUnavailableWhenProviderDeniesRotatedCell(@TempDir Path temp) throws Exception {
+        UUID worldId = UUID.randomUUID();
+        UUID playerId = UUID.randomUUID();
+        var border = proxy(WorldBorder.class, method -> switch (method) {
+            case "isInside" -> true;
+            default -> throw new AssertionError(method);
+        });
+        var clear = proxy(Block.class, method -> switch (method) {
+            case "isEmpty" -> true;
+            default -> throw new AssertionError(method);
+        });
+        var world = proxy(World.class, method -> switch (method) {
+            case "getUID" -> worldId;
+            case "getName" -> "fixture";
+            case "getEnvironment" -> World.Environment.NORMAL;
+            case "getMinHeight" -> -64;
+            case "getMaxHeight" -> 320;
+            case "isChunkLoaded" -> true;
+            case "getWorldBorder" -> border;
+            case "getBlockAt" -> clear;
+            default -> throw new AssertionError(method);
+        });
+        var player = proxy(Player.class, method -> switch (method) {
+            case "getUniqueId" -> playerId;
+            case "getWorld" -> world;
+            case "isOnline", "hasPermission" -> true;
+            default -> throw new AssertionError(method);
+        });
+        var base = new Position(worldId, 4, 70, 4, "east");
+        var tower = new Tower(UUID.randomUUID(), "generic", 100, 100, Form.COMPACT, 2, 1,
+                null, base, false, false, 0, 0);
+        var block = new Component("base", ComponentKind.BLOCK, worldId, 4, 70, 4, "minecraft:air",
+                "minecraft:iron_block", null, null);
+        var state = new State(tower, null, List.of(block));
+        var row = new TowerSnapshot(state, 0, null);
+        var baseCell = new Cell(worldId, 4, 70, 4);
+        var claimed = new Position(worldId, 3, 71, 4, "east");
+        var denied = new HashSet<>(Set.of(claimed));
+        var checked = new HashSet<Position>();
+        PaperNativeAccess.PhysicalAccess protection = (actor, operation, before, target, restoring) -> {
+            assertSame(player, actor);
+            assertEquals(PaperNativeAccess.Action.EXPAND, operation);
+            assertEquals(state, before);
+            assertFalse(restoring);
+            checked.add(target);
+            return !denied.contains(target);
+        };
+        var bukkit = Bukkit.class.getDeclaredField("server");
+        bukkit.setAccessible(true);
+        Object previousServer = bukkit.get(null);
+        bukkit.set(null, proxy(Server.class, method -> switch (method) {
+            case "isPrimaryThread" -> true;
+            default -> throw new AssertionError(method);
+        }));
+        var scheduler = new WorldScheduler() {
+            @Override public <T> CompletableFuture<T> supply(Anchor anchor, Supplier<T> action) {
+                throw new AssertionError("Menu eligibility must run on its existing owner thread");
+            }
+        };
+        try (var sessions = new OverrideSessions()) {
+            var repository = SqliteRepository.open(temp.resolve("native-controls.db"), 64).get(10, TimeUnit.SECONDS);
+            try (var catalog = new CatalogService(repository, scheduler, definition -> {},
+                    snapshot -> CompletableFuture.completedFuture(null))) {
+                var settings = catalog.reloadYaml("""
+                        schema: 1
+                        variants:
+                          generic:
+                            player-switches: {light: false, defence: false}
+                            light-level: 15
+                            maximum-hp: 100
+                            expansion-cooldown-ms: 0
+                            geometry:
+                              compact-model: test:compact
+                              expanded-model: test:expanded
+                              width: 1
+                              height: 2
+                              depth: 2
+                              light-x: 0
+                              light-y: 1
+                              light-z: 0
+                        """).get(10, TimeUnit.SECONDS).snapshot();
+                sessions.start(List.of(player));
+                var actor = sessions.capture(player);
+                var access = new PaperNativeAccess(sessions, catalog, Logger.getAnonymousLogger());
+
+                assertFalse(PaperCompactLanterns.allowsTransitionControl(actor, settings, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
+                assertTrue(checked.contains(claimed));
+
+                denied.clear();
+                checked.clear();
+                assertTrue(PaperCompactLanterns.allowsTransitionControl(actor, settings, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
+                assertTrue(checked.containsAll(Set.of(base, claimed)));
+            } finally {
+                repository.closeAsync().get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            bukkit.set(null, previousServer);
+        }
+    }
+
+    private static <T> T proxy(Class<T> type, Function<String, Object> answer) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                (proxy, method, args) -> answer.apply(method.getName())));
     }
 
     @Test void nonSquareClearanceRotatesAroundTheUnchangedBase() {

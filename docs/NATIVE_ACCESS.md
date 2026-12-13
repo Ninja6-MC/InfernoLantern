@@ -37,13 +37,53 @@ HP, protection, repair cooling and payment checks apply to override actions. Suc
 expansion records the expander as controller through the structure transaction, and
 compaction and expanded recovery clear that controller through the same transaction.
 
+## Actor and session matrix
+
+The rows assume the lantern is in the form required by the action and all independent
+checks pass. Expansion before cooldown expiry also requires sufficient HP. The two
+switches each require their corresponding capability.
+
+| Actor | Place, break compact, or expand after cooldown | Expand during cooldown | Compact or switch while expanded | Repair compact / expanded | Break expanded directly |
+| --- | --- | --- | --- | --- | --- |
+| Ordinary eligible player without an expanded deployment | Allowed | Denied | Denied | Allowed / denied | Denied |
+| Current eligible controller | Allowed | Denied | Allowed | Allowed / allowed | Denied |
+| Eligible non-controller of the target tower | Allowed | Denied | Denied | Allowed / denied | Denied |
+| Player missing the base or configured variant permission | Denied | Denied | Denied | Denied / denied | Denied |
+| Eligible non-controller with admin permission and override off | Allowed | Denied | Denied | Allowed / denied | Denied |
+| Eligible non-controller with override enabled | Allowed | Allowed | Allowed | Allowed / allowed | Administrative recovery only |
+| Admin after logout | Denied | Denied | Denied | Denied / denied | Denied |
+| Eligible non-controller after observed admin permission revocation | Allowed | Denied | Denied | Allowed / denied | Denied |
+
+An eligible controller retains ordinary control when administrative authorization is
+revoked. Reconnecting starts a new session with override off. Once revocation is
+observed, a permission re-grant still requires explicit activation. The expanded
+repair column describes access eligibility. Expanded payment separately needs the
+fight-state and save evidence tracked in #17.
+
+## Native event, asset and protection routing
+
+A main-hand block interaction with a marked portable item requests placement. Interacting
+with the placed base opens its private controls if an action is available. Breaking the
+compact base requests journaled delivery. A break at the expanded base is routed only
+as an administrative recovery request. The listener cancels raw breaks within the reserved
+footprint, including breaks by the controller. Controls and structure actions require
+the exact current Java pack receipt for the variant's compact and expanded model pair.
+Retired variants use their retained model definitions for compaction or recovery.
+
+The configured, enabled protection plugin must own a unique
+`PaperNativeAccess.PhysicalAccess` service registration. A missing or ambiguous
+registration denies the action. Transition menu eligibility and applied transitions
+check every affected position, including prior and proposed cells and the space above the
+base. A light switch checks the configured light cell. The provider decides authority for
+the requested purpose and separately decides whether restoration is allowed.
+
 ## Owner callbacks and audit
 
-A future native router captures `OverrideSessions.Session` on the Paper owner thread and
+The native router captures `OverrideSessions.Session` on the Paper owner thread and
 uses it with `PaperNativeAccess`, the same `CatalogService` and the existing repository
 owner. A structure grant binds the exact request, before state, publication, connection
-and any required override activation. Pass that grant as `PaperStructureEffects.Access`
-and use its session supplier. The adapter rechecks it at preparation, application,
+and any required override activation. `PaperStructureEffects` uses that grant and its
+session supplier. The adapter rechecks it at preparation, application,
 verification and activation. Once the verified effects are journaled, the service repeats
 owner authorization before submitting the durable completion. Managed structures also
 check the catalog revision inside the SQLite completion transaction. The transaction also checks a revocable
@@ -83,6 +123,7 @@ bypass record solely for that mode. Audit output stays on the server.
 Local Paper API doubles and temporary SQLite stores cover command visibility, connection
 changes, override revocation, ordinary and controller actions, variant eligibility,
 retirement, world denial, protected restoration, independent switches and stale
-catalog/commit responses. The command is wired into the plugin entry point. Native
-placement, expanded interaction, recovery and repair event routes still require the
-production catalog, asset and protection bindings and live Java/Bedrock acceptance.
+catalog/commit responses. Local tests also cover full-footprint protection queries
+for a transition and distinguish authorization for restoration. Live direct-Java
+acceptance remains on the pinned Paper build with the configured protection plugin.
+Bedrock acceptance requires the mixed-client pack readiness tracked in #23.
