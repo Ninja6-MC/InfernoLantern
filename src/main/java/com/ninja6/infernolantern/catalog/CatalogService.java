@@ -53,15 +53,23 @@ public final class CatalogService implements AutoCloseable {
     }
     /** Adopt the exact durable catalog while world custody is still being admitted. */
     public CompletableFuture<Reload> resumeYaml(String text,CommitPermit permit) {
-        final Document expected;
-        try {expected=CatalogCodec.candidate(validate(CatalogYaml.read(text)));}
+        return resumeYaml(text,permit,false);
+    }
+    /** Resume verified native custody with a repository-checked policy revision. */
+    public CompletableFuture<Reload> resumeNativeYaml(String text,CommitPermit permit) {
+        return resumeYaml(text,permit,true);
+    }
+    private CompletableFuture<Reload> resumeYaml(String text,CommitPermit permit,boolean allowPolicyChange) {
+        final Candidate candidate;
+        try {candidate=validate(CatalogYaml.read(text));}
         catch(RuntimeException invalid){return CompletableFuture.failedFuture(invalid);}
         if(closed||!busy.compareAndSet(false,true))return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed or publication pending"));
         return repository.catalog().thenCompose(saved->{
             permit.requireValid();
-            if(saved.revision()==0||!expected.equals(saved.configuration()))
-                throw new RepositoryException.Conflict("World custody requires the saved catalog configuration");
-            return publishSnapshot(saved);
+            if(saved.revision()==0)throw new RepositoryException.Conflict("World custody requires a saved catalog");
+            if(CatalogCodec.candidate(candidate).equals(saved.configuration()))return publishSnapshot(saved);
+            if(!allowPolicyChange)throw new RepositoryException.Conflict("World custody requires the saved catalog configuration");
+            return storeCandidate(saved,candidate,permit).thenCompose(this::publishSnapshot);
         }).whenComplete((result,failure)->busy.set(false));
     }
     public CompletableFuture<Snapshot> load(){
@@ -70,16 +78,18 @@ public final class CatalogService implements AutoCloseable {
     }
     private CompletableFuture<Reload> publish(Candidate candidate,CommitPermit permit){
         if(closed||!busy.compareAndSet(false,true))return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed or publication pending"));
-        return repository.catalog().thenCompose(before->{
-            // Validate durable last-good definitions before any publication; never adopt opaque legacy IDs.
-            Snapshot previous=decodeStored(before);var geometry=new HashSet<String>();
-            var definitions=new TreeMap<String,Document>();for(Definition d:candidate.variants().values()){
-                Entry old=previous.entries().get(d.id());if(old!=null&&!old.definition().geometry().equals(d.geometry()))geometry.add(d.id());
-                definitions.put(d.id(),CatalogCodec.definition(d));
-            }
-            if(closed)return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed"));
-            return repository.publishCatalog(before,CatalogCodec.candidate(candidate),definitions,geometry,permit);
-        }).thenCompose(this::publishSnapshot).whenComplete((result,failure)->busy.set(false));
+        return repository.catalog().thenCompose(before->storeCandidate(before,candidate,permit))
+                .thenCompose(this::publishSnapshot).whenComplete((result,failure)->busy.set(false));
+    }
+    private CompletableFuture<CatalogSnapshot> storeCandidate(CatalogSnapshot before,Candidate candidate,CommitPermit permit){
+        // Validate durable last-good definitions before any publication; never adopt opaque legacy IDs.
+        Snapshot previous=decodeStored(before);var geometry=new HashSet<String>();
+        var definitions=new TreeMap<String,Document>();for(Definition d:candidate.variants().values()){
+            Entry old=previous.entries().get(d.id());if(old!=null&&!old.definition().geometry().equals(d.geometry()))geometry.add(d.id());
+            definitions.put(d.id(),CatalogCodec.definition(d));
+        }
+        if(closed)return CompletableFuture.failedFuture(new IllegalStateException("Catalog closed"));
+        return repository.publishCatalog(before,CatalogCodec.candidate(candidate),definitions,geometry,permit);
     }
     private CompletableFuture<Reload> publishSnapshot(CatalogSnapshot stored) {
         Snapshot snapshot=decodeStored(stored);

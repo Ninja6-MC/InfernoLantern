@@ -38,6 +38,11 @@ public final class PaperNativeAccess {
     @FunctionalInterface
     public interface PhysicalAccess {
         boolean allowed(Player actor, Action action, State before, Position target, boolean restoring);
+
+        /** Explicit authority for effects outside a player's interaction. */
+        default boolean allowedAutonomous(Action action, State before, Position target, boolean restoring) {
+            return false;
+        }
     }
 
     private final OverrideSessions sessions;
@@ -190,10 +195,24 @@ public final class PaperNativeAccess {
         }
     }
 
+    public boolean canSwitch(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+            TowerSnapshot row, CatalogConfig.Action action, PhysicalAccess physical) {
+        sessions.requireOwner();
+        var target = row.state().tower().position();
+        return row.mutationReady() && target != null
+                && decide(actor, settings, Action.valueOf(action.name()), row.state(), target, 0, physical).allowed();
+    }
+
     /** Re-evaluates a revision-bound menu action before preference CAS and again on the owner. */
     public CompletableFuture<TowerSnapshot> switchPreference(OverrideSessions.Session actor,
             CatalogService.Snapshot settings, TowerSnapshot before, CatalogConfig.Action action,
             boolean value, PhysicalAccess physical) {
+        return switchPreference(actor, settings, before, action, value, physical, null);
+    }
+
+    public CompletableFuture<TowerSnapshot> switchPreference(OverrideSessions.Session actor,
+            CatalogService.Snapshot settings, TowerSnapshot before, CatalogConfig.Action action,
+            boolean value, PhysicalAccess physical, CommitPermit menu) {
         sessions.requireOwner();
         if (action != CatalogConfig.Action.LIGHT && action != CatalogConfig.Action.DEFENCE) {
             throw new IllegalArgumentException("Player switch action required");
@@ -223,7 +242,8 @@ public final class PaperNativeAccess {
                                     + " action=" + nativeAction + " row=" + row.rowVersion());
                         }
                     }
-                }, actor.commitPermit(decision.bypassed()));
+                }, menu == null ? actor.commitPermit(decision.bypassed())
+                        : CommitPermit.allOf(actor.commitPermit(decision.bypassed()), menu));
     }
 
     /** Repair routing supplies current payment, protection and physical checks separately. */

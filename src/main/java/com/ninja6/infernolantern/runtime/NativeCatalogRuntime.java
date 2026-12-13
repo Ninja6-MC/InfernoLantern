@@ -115,7 +115,10 @@ public final class NativeCatalogRuntime implements AutoCloseable {
             return open.apply(held -> acceptReservations(held, publishReservations));
         });
         service = opening.thenCombine(validation, (repository, validator) ->
-                new CatalogService(repository, scheduler, validator, snapshot -> CompletableFuture.completedFuture(null)));
+                new CatalogService(repository, scheduler, definition -> {
+                    validator.validate(definition);
+                    PaperCompactLanterns.validateLightCell(definition);
+                }, snapshot -> CompletableFuture.completedFuture(null)));
         startup = service.handle((catalog, failure) -> {
             if (state == State.CLOSED) return CompletableFuture.completedFuture(Result.UNAVAILABLE);
             if (failure != null) {
@@ -207,7 +210,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
                     return text;
                 }))
                 .thenComposeAsync(text -> service.thenCompose(catalog -> resumedWorldCustody
-                        ? catalog.resumeYaml(text, permit) : catalog.reloadYaml(text, permit)), io)
+                        ? catalog.resumeNativeYaml(text, permit) : catalog.reloadYaml(text, permit)), io)
                 .handle((result, failure) -> {
                     try {
                         if (state == State.CLOSED) return Result.UNAVAILABLE;

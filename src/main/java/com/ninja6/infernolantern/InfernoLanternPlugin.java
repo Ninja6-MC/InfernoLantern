@@ -388,8 +388,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             sender.sendMessage("Native catalog mode is disabled. Select it in config.yml and restart.");
             return;
         }
-        if (compactSettings != null) {
-            sender.sendMessage("Restart to publish catalog changes in compact gameplay mode.");
+        if (compactSettings != null && !gameplayReady()) {
+            sender.sendMessage("Native gameplay is unavailable. Check startup status before reloading.");
             return;
         }
         CommitPermit authority = new CommitPermit();
@@ -406,8 +406,9 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         nativeCatalog.reload(request, () -> dispatch.check(() -> authorizedReload(sender, request)))
                 .thenAccept(result -> dispatch.check(() -> {
                     updateJavaPacks(result);
+                    if (result == NativeCatalogRuntime.Result.PUBLISHED && gameplayReady()) gameplay.catalogChanged();
                     if (authorizedReload(sender, request)) sender.sendMessage(switch (result) {
-                        case PUBLISHED -> "Catalog published. Native gameplay remains unavailable.";
+                        case PUBLISHED -> gameplayReady() ? "Catalog published." : "Catalog published. Native gameplay remains unavailable.";
                         case REJECTED -> "Catalog reload rejected. Check the file and current permissions.";
                         case UNAVAILABLE -> "Native catalog runtime is unavailable.";
                         case BUSY -> "Native catalog startup or reload is in progress.";

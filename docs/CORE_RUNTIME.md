@@ -140,7 +140,10 @@ published catalog, and the named, enabled plugin must register exactly one
 `PaperNativeAccess.PhysicalAccess` service. The runtime checks the base and
 drop clearance for placement and break, and the affected footprint for
 expansion, compaction and expanded recovery. The provider must also be able to
-authorize restoration of the cells changed by a transition.
+authorize restoration of the cells changed by a transition. For automatic
+light changes, the same registration must implement `allowedAutonomous`
+for the exact `LIGHT` voxel and distinguish illumination from restoration.
+An absent, disabled, duplicate or replaced registration authorizes no effect.
 
 ```yaml
 compact-gameplay:
@@ -229,8 +232,21 @@ when the original drop and empty destination are still independently verified.
 It can also release an unarmed repair reservation after verifying the source
 checkpoint and compact custody. A [matching saved repair remainder](RECONCILIATION.md#native-compact-repair-recovery-matrix)
 is diagnostic only. The runtime keeps that repair on hold for review.
-Apply catalog changes before starting a flow. Catalog reload is unavailable in
-compact mode, and the existing cascade holds incompatible persisted state.
+Right-click an expanded base to open its controls. Light and defence preferences
+are independent and unavailable actions are hidden. Compact bases emit no light.
+A variant with lighting enabled must declare a light voxel separate from its solid base.
+The runtime reconciles light after expansion, an accepted preference change,
+catalog publication, startup, or a chunk and its entities becoming available.
+Protection authorization applies to both illumination and cleanup. A refused
+cleanup leaves the existing block as observed.
+
+Reload publishes valid catalog policy changes and preserves the previous
+catalog on rejection. A placed variant may retire while keeping its exact
+deployment and available recovery path. The native custody mode rejects a
+change to an existing identity's recorded geometry, maximum HP or original
+switch defaults. Completed switch receipts and exact light adjustments are
+checked against the state history and matched saves at restart. An interrupted
+light write remains on hold for recovery evidence.
 
 ## Integration and acceptance
 
@@ -238,7 +254,7 @@ compact mode, and the existing cascade holds incompatible persisted state.
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
 | Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
-| Switches, lighting, combat, blasts and pistons | Requires loaded component, protection-provider and owner registration. |
+| Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. Combat, blasts and further piston integration remain pending. |
 | Repair, health view and campaign awards | One Java campaign award and compact repair are supported. Payment requires an exclusive slot lease. Expanded repair remains pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |

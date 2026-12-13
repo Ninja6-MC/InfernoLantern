@@ -128,7 +128,7 @@ public final class PaperStructureEffects implements WorldEffects {
     private static boolean air(Material m){return m==Material.AIR||m==Material.CAVE_AIR||m==Material.VOID_AIR;}
     private static byte[] bytes(ItemStack item){return item==null||air(item.getType())?null:item.serializeAsBytes();}
     private boolean emptySource(){return bytes(player.getInventory().getItem(sourceSlot))==null;}
-    static boolean componentOwned(Entity e,UUID world,UUID tower,long revision){return e!=null&&e.isValid()&&e.getWorld().getUID().equals(world)
+    public static boolean componentOwned(Entity e,UUID world,UUID tower,long revision){return e!=null&&e.isValid()&&e.getWorld().getUID().equals(world)
             &&tower.toString().equals(e.getPersistentDataContainer().get(TOWER,PersistentDataType.STRING))
             &&Long.valueOf(revision).equals(e.getPersistentDataContainer().get(REVISION,PersistentDataType.LONG));}
 
