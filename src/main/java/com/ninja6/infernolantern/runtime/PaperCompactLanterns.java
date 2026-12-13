@@ -75,6 +75,7 @@ import java.util.concurrent.Executor;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /** Owner-thread routing for journaled Java lantern structures. */
 public final class PaperCompactLanterns implements Listener, AutoCloseable {
@@ -416,10 +417,19 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private boolean canTransition(OverrideSessions.Session actor, CatalogService.Snapshot settings,
                                   TowerSnapshot row, Cell base) {
         if (!observed(base, row) || !catalog.isPublished(settings)) return false;
-        var tower = row.state().tower();
         var previous = placed.get(base);
+        UUID tower = row.state().tower().id();
+        return allowsTransitionControl(actor, settings, row, base, previous.footprint(),
+                cell -> conflict(cell, previous), player -> !lightWork.containsKey(tower)
+                        && repairBaseAvailable(player, base, row), access, protection);
+    }
+
+    static boolean allowsTransitionControl(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+            TowerSnapshot row, Cell base, Set<Cell> previous, Predicate<Cell> conflicts, Predicate<Player> current,
+            PaperNativeAccess access, PaperNativeAccess.PhysicalAccess protection) {
+        var tower = row.state().tower();
         var entry = settings.entries().get(tower.variantId());
-        if (entry == null || lightWork.containsKey(tower.id())) return false;
+        if (entry == null) return false;
         Action action = tower.form() == Form.COMPACT ? Action.EXPAND : Action.COMPACT;
         Set<Cell> next;
         try {
@@ -429,14 +439,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             return false;
         }
         Set<Cell> footprint = footprint(Set.of(base, above(base)), previous, next);
-        if (footprint.stream().anyMatch(target -> conflict(target, previous))) return false;
+        if (footprint.stream().anyMatch(conflicts)) return false;
         return access.structure(actor, settings, UUID.randomUUID(), row, action, tower.position(),
                 System.currentTimeMillis(), (player, kind, state, target, restoring) ->
-                        repairBaseAvailable(player, base, row)
-                                && physical(player, kind, state, target, restoring, footprint, tower.variantId(),
-                                        null, false, next)
-                                && repairBaseAvailable(player, base, row)
-                                && footprint.stream().noneMatch(cell -> conflict(cell, previous))).isPresent();
+                        current.test(player) && terrainAllowed(player, kind, state, target, restoring, footprint, next, protection)
+                                && current.test(player) && footprint.stream().noneMatch(conflicts)).isPresent();
     }
 
     private boolean transition(Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
@@ -520,7 +527,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             var layout = layout(base, entry.definition().geometry(), template.item(), action == Action.EXPAND);
             boolean dropping = action == Action.BREAK || action == Action.ADMIN_RECOVER;
             next = dropping ? Set.of() : targetCells(base, layout.voxels());
-            footprint = footprint(initial, previous, next);
+            footprint = footprint(initial, previous == null ? Set.of() : previous.footprint(), next);
             if (conflict(footprint, initial, previous)) {
                 releaseRejected(cell, initial, tower.id(), player);
                 return;
@@ -583,23 +590,22 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                              boolean restoring, Set<Cell> footprint, String variant, Placement source,
                              boolean needsClearDropSpace, Set<Cell> next) {
         if (closed || !reachable(player, base)
-                || !allowsFootprint(player, action, before, base, restoring, footprint, protection)) return false;
-        if (!restoring && action == PaperNativeAccess.Action.EXPAND
-                && !expandableClearance(player.getWorld(), cell(base), next)) return false;
+                || !terrainAllowed(player, action, before, base, restoring, footprint, next, protection)) return false;
         return !closed && reachable(player, base) && (restoring
                 || (!needsClearDropSpace || clearDropSpace(player, base))
                         && javaReady.test(player, variant) && sourceAvailable(player, source));
     }
 
-    static boolean allowsFootprint(Player player, PaperNativeAccess.Action action, State before, Position base,
-                                    boolean restoring, Set<Cell> footprint, PaperNativeAccess.PhysicalAccess protection) {
+    private static boolean terrainAllowed(Player player, PaperNativeAccess.Action action, State before, Position base,
+            boolean restoring, Set<Cell> footprint, Set<Cell> next, PaperNativeAccess.PhysicalAccess protection) {
         for (Cell cell : footprint) {
             var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
             if ((cell.x() >> 4) != (base.x() >> 4) || (cell.z() >> 4) != (base.z() >> 4)
                     || !available(player.getWorld(), target)
                     || !protection.allowed(player, action, before, target, restoring)) return false;
         }
-        return true;
+        return restoring || action != PaperNativeAccess.Action.EXPAND
+                || expandableClearance(player.getWorld(), cell(base), next);
     }
 
     private static boolean expandableClearance(World world, Cell base, Set<Cell> footprint) {
@@ -638,9 +644,9 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         return cells;
     }
 
-    private static Set<Cell> footprint(Set<Cell> initial, Placed previous, Set<Cell> next) {
+    private static Set<Cell> footprint(Set<Cell> initial, Set<Cell> previous, Set<Cell> next) {
         var cells = new HashSet<>(initial);
-        if (previous != null) cells.addAll(previous.footprint());
+        cells.addAll(previous);
         cells.addAll(next);
         return cells;
     }
