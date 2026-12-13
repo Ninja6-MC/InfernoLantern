@@ -232,6 +232,53 @@ final class PaperNativeAccessTest {
                 access.repair(admin.session(), settings, expanded, 0, 200, SAFE));
     }
 
+    @Test void nativeAccessMatrixChangesWithRoleAndSessionState() {
+        var ordinary = new Client(false);
+        var controller = new Client(false);
+        var nonController = new Client(false);
+        var unauthorized = new Client(false);
+        unauthorized.permissions.remove(USE);
+        var admin = new Client(true);
+        var portable = snapshot(Form.PORTABLE, null, 80, 100, 0, 0);
+        var compact = snapshot(Form.COMPACT, null, 80, 100, 100, 0);
+        var expanded = snapshot(Form.EXPANDED, controller.actor, 80, 100, 0, 0);
+
+        assertTrue(structure(ordinary, portable, PLACE, 0, SAFE).isPresent());
+        assertTrue(structure(ordinary, compact, BREAK, 0, SAFE).isPresent());
+        assertTrue(structure(ordinary, compact, EXPAND, 0, SAFE).isEmpty());
+        assertTrue(structure(ordinary, compact, EXPAND, 100, SAFE).isPresent());
+        assertExpandedAccess(controller, expanded, true, false);
+        assertExpandedAccess(nonController, expanded, false, false);
+        assertExpandedAccess(unauthorized, expanded, false, false);
+        assertTrue(structure(unauthorized, portable, PLACE, 0, SAFE).isEmpty());
+
+        assertExpandedAccess(admin, expanded, false, false);
+        admin.enable();
+        assertExpandedAccess(admin, expanded, true, true);
+        assertTrue(structure(admin, compact, EXPAND, 0, SAFE).isPresent());
+        assertTrue(structure(admin, expanded, ADMIN_RECOVER, 0, DENIED).isEmpty());
+
+        admin.permissions.remove(OverrideSessions.PERMISSION);
+        assertExpandedAccess(admin, expanded, false, false);
+        admin.permissions.add(OverrideSessions.PERMISSION);
+        assertExpandedAccess(admin, expanded, false, false);
+        admin.enable();
+        assertExpandedAccess(admin, expanded, true, true);
+        sessions.quit(new PlayerQuitEvent(admin.player, (net.kyori.adventure.text.Component) null,
+                PlayerQuitEvent.QuitReason.DISCONNECTED));
+        assertExpandedAccess(admin, expanded, false, false);
+        assertExpandedAccess(new Client(admin.actor, true), expanded, false, false);
+    }
+
+    private void assertExpandedAccess(Client client, TowerSnapshot expanded, boolean controllerActions, boolean recovery) {
+        assertEquals(controllerActions, structure(client, expanded, COMPACT, 100, SAFE).isPresent());
+        assertEquals(controllerActions, access.canSwitch(client.session(), settings, expanded, CatalogConfig.Action.LIGHT, SAFE));
+        assertEquals(controllerActions, access.canSwitch(client.session(), settings, expanded, CatalogConfig.Action.DEFENCE, SAFE));
+        assertEquals(controllerActions, repair(client, expanded, 100, SAFE).allowed());
+        assertEquals(recovery, structure(client, expanded, ADMIN_RECOVER, 100, SAFE).isPresent());
+        assertTrue(structure(client, expanded, BREAK, 100, SAFE).isEmpty());
+    }
+
     @Test void repairAuthorizationBindsViewerAndCurrentCombatPermit() {
         var controller = new Client(false);
         var outsider = new Client(false);

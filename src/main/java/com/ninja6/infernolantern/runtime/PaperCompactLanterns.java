@@ -415,14 +415,28 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private boolean canTransition(OverrideSessions.Session actor, CatalogService.Snapshot settings,
                                   TowerSnapshot row, Cell base) {
-        if (!observed(base, row) || changing.contains(base)) return false;
+        if (!observed(base, row) || !catalog.isPublished(settings)) return false;
         var tower = row.state().tower();
+        var previous = placed.get(base);
+        var entry = settings.entries().get(tower.variantId());
+        if (entry == null || lightWork.containsKey(tower.id())) return false;
         Action action = tower.form() == Form.COMPACT ? Action.EXPAND : Action.COMPACT;
+        Set<Cell> next;
+        try {
+            next = targetCells(tower.position(), targetVoxels(tower.position(), entry.definition().geometry(),
+                    action == Action.EXPAND));
+        } catch (IllegalArgumentException | ArithmeticException invalid) {
+            return false;
+        }
+        Set<Cell> footprint = footprint(Set.of(base, above(base)), previous, next);
+        if (footprint.stream().anyMatch(target -> conflict(target, previous))) return false;
         return access.structure(actor, settings, UUID.randomUUID(), row, action, tower.position(),
                 System.currentTimeMillis(), (player, kind, state, target, restoring) ->
                         repairBaseAvailable(player, base, row)
-                                && protection.allowed(player, kind, state, target, restoring)
-                                && repairBaseAvailable(player, base, row)).isPresent();
+                                && physical(player, kind, state, target, restoring, footprint, tower.variantId(),
+                                        null, false, next)
+                                && repairBaseAvailable(player, base, row)
+                                && footprint.stream().noneMatch(cell -> conflict(cell, previous))).isPresent();
     }
 
     private boolean transition(Player player, OverrideSessions.Session actor, CatalogService.Snapshot settings,
@@ -493,8 +507,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         String variant = tower.variantId();
         var entry = settings.get().entries().get(variant);
         Position base = placing ? requested : tower.position();
-        var next = new HashSet<Cell>();
-        var footprint = new HashSet<Cell>(initial);
+        Set<Cell> next;
+        Set<Cell> footprint;
         PaperStructureEffects effects;
         PaperNativeAccess.StructureAccess permit;
         try {
@@ -505,14 +519,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             }
             var layout = layout(base, entry.definition().geometry(), template.item(), action == Action.EXPAND);
             boolean dropping = action == Action.BREAK || action == Action.ADMIN_RECOVER;
-            if (!dropping) {
-                for (var voxel : layout.voxels()) {
-                    next.add(new Cell(base.world(), Math.addExact(base.x(), voxel.x()),
-                            Math.addExact(base.y(), voxel.y()), Math.addExact(base.z(), voxel.z())));
-                }
-            }
-            if (previous != null) footprint.addAll(previous.footprint());
-            footprint.addAll(next);
+            next = dropping ? Set.of() : targetCells(base, layout.voxels());
+            footprint = footprint(initial, previous, next);
             if (conflict(footprint, initial, previous)) {
                 releaseRejected(cell, initial, tower.id(), player);
                 return;
@@ -574,18 +582,24 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private boolean physical(Player player, PaperNativeAccess.Action action, State before, Position base,
                              boolean restoring, Set<Cell> footprint, String variant, Placement source,
                              boolean needsClearDropSpace, Set<Cell> next) {
-        if (closed || !reachable(player, base)) return false;
+        if (closed || !reachable(player, base)
+                || !allowsFootprint(player, action, before, base, restoring, footprint, protection)) return false;
+        if (!restoring && action == PaperNativeAccess.Action.EXPAND
+                && !expandableClearance(player.getWorld(), cell(base), next)) return false;
+        return !closed && reachable(player, base) && (restoring
+                || (!needsClearDropSpace || clearDropSpace(player, base))
+                        && javaReady.test(player, variant) && sourceAvailable(player, source));
+    }
+
+    static boolean allowsFootprint(Player player, PaperNativeAccess.Action action, State before, Position base,
+                                    boolean restoring, Set<Cell> footprint, PaperNativeAccess.PhysicalAccess protection) {
         for (Cell cell : footprint) {
             var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
             if ((cell.x() >> 4) != (base.x() >> 4) || (cell.z() >> 4) != (base.z() >> 4)
                     || !available(player.getWorld(), target)
                     || !protection.allowed(player, action, before, target, restoring)) return false;
         }
-        if (!restoring && action == PaperNativeAccess.Action.EXPAND
-                && !expandableClearance(player.getWorld(), cell(base), next)) return false;
-        return !closed && reachable(player, base) && (restoring
-                || (!needsClearDropSpace || clearDropSpace(player, base))
-                        && javaReady.test(player, variant) && sourceAvailable(player, source));
+        return true;
     }
 
     private static boolean expandableClearance(World world, Cell base, Set<Cell> footprint) {
@@ -606,10 +620,29 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (meta == null || key == null) throw new IllegalArgumentException("Invalid lantern model");
         meta.setItemModel(key);
         model.setItemMeta(meta);
-        var voxels = expanded ? expandedVoxels(base.orientation(), geometry)
-                : List.of(new PaperStructureEffects.Voxel(0, 0, 0, BASE_BLOCK));
-        return new PaperStructureEffects.Layout(voxels,
+        return new PaperStructureEffects.Layout(targetVoxels(base, geometry, expanded),
                 List.of(new PaperStructureEffects.Visual(0, 0, 0, new ResourceBytes(model.serializeAsBytes()))));
+    }
+
+    private static List<PaperStructureEffects.Voxel> targetVoxels(Position base, Geometry geometry, boolean expanded) {
+        return expanded ? expandedVoxels(base.orientation(), geometry)
+                : List.of(new PaperStructureEffects.Voxel(0, 0, 0, BASE_BLOCK));
+    }
+
+    private static Set<Cell> targetCells(Position base, List<PaperStructureEffects.Voxel> voxels) {
+        var cells = new HashSet<Cell>();
+        for (var voxel : voxels) {
+            cells.add(new Cell(base.world(), Math.addExact(base.x(), voxel.x()),
+                    Math.addExact(base.y(), voxel.y()), Math.addExact(base.z(), voxel.z())));
+        }
+        return cells;
+    }
+
+    private static Set<Cell> footprint(Set<Cell> initial, Placed previous, Set<Cell> next) {
+        var cells = new HashSet<>(initial);
+        if (previous != null) cells.addAll(previous.footprint());
+        cells.addAll(next);
+        return cells;
     }
 
     static void validateLightCell(CatalogConfig.Definition definition) {
