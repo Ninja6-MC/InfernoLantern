@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.runtime;
 
 import com.ninja6.infernolantern.award.PaperAwardSaveWitness;
+import com.ninja6.infernolantern.catalog.LightReconciler;
 import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
@@ -68,9 +69,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     private record Expected(Path holderFile, ResourceBytes item, Path destinationFile) {}
     private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected, String remainderHash) {}
-    private record CheckedChunk(Chunk chunk, List<Footprint> footprints, Placed placement, Ground drop) {
+    private record CheckedChunk(Chunk chunk, List<Footprint> footprints, Placed placement, State current, Ground drop) {
         boolean matches(ResourceBytes stack, GroundPolicy groundPolicy) {
-            return matchesFootprints(footprints, placement, drop, stack, chunk, groundPolicy);
+            return matchesFootprints(footprints, placement, current, drop, stack, chunk, groundPolicy);
         }
     }
     private record Active(CheckedChunk current, List<CheckedChunk> pinned, ResourceBytes stack, boolean recovering,
@@ -223,7 +224,13 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             if (placed != null && operation.equals(placed.current())) continue;
             var intent = operation.intent();
             if (intent.after().tower().position() != null) {
-                footprints.add(new Footprint(intent.expectedRowVersion(), intent.after(), null));
+                State after = intent.after();
+                if (LightReconciler.KIND.equals(intent.kind())) {
+                    // Light never replaces the published visual. Record only the touched voxel.
+                    var changed = after.components().stream().filter(c -> !operation.before().components().contains(c)).toList();
+                    after = new State(after.tower(), null, changed);
+                }
+                footprints.add(new Footprint(intent.expectedRowVersion(), after, null));
             }
         }
         footprints.sort(Comparator.comparingLong(Footprint::version));
@@ -234,7 +241,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         Anchor custodyAnchor = null;
         var guarded = new HashSet<Cell>();
         if (placement != null) {
-            State state = placement.current().intent().after();
+            State state = placed == null ? placement.current().intent().after() : checkpoint.tower().state();
             var position = state.tower().position();
             guarded.add(new Cell(position.world(), position.x(), position.y(), position.z()));
             guarded.add(new Cell(position.world(), position.x(), Math.addExact(position.y(), 1), position.z()));
@@ -277,7 +284,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 for (var entry : byChunk.entrySet()) {
                     boolean currentEntry = entry.getKey().equals(current);
                     var checked = new CheckedChunk(chunks.get(entry.getKey()).join(), List.copyOf(entry.getValue()),
-                            currentEntry ? placed : null, currentEntry ? drop : null);
+                            currentEntry ? placed : null, currentEntry && placed != null ? checkpoint.tower().state() : null,
+                            currentEntry ? drop : null);
                     if (!checked.matches(stack, groundPolicy)) return null;
                     if (currentEntry) currentChunk = checked;
                     if (currentEntry || retainHistory) verified.add(checked);
@@ -395,16 +403,15 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     static boolean restored(List<Footprint> footprints, Chunk chunk) {
-        return matchesFootprints(footprints, null, null, null, chunk, GroundPolicy.DEFAULT);
+        return matchesFootprints(footprints, null, null, null, null, chunk, GroundPolicy.DEFAULT);
     }
 
-    private static boolean matchesFootprints(List<Footprint> footprints, Placed placed, Ground drop,
+    private static boolean matchesFootprints(List<Footprint> footprints, Placed placed, State current, Ground drop,
                                              ResourceBytes stack, Chunk chunk, GroundPolicy groundPolicy) {
         if (chunk == null || !chunk.isLoaded()) return false;
         var anchor = new Anchor(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
         var terrain = new LinkedHashMap<Cell, String>();
         var removed = new HashSet<UUID>();
-        State current = placed == null ? null : placed.current().intent().after();
         String tower = (current == null ? footprints.getFirst().placed() : current).tower().id().toString();
         for (var footprint : footprints) {
             if (!anchor.equals(footprint.anchor())) return false;

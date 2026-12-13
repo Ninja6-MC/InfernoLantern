@@ -415,9 +415,14 @@ public final class SqliteRepository {
         }
         return submit(()->transaction(()->{
             CatalogSnapshot current=loadCatalog();require(current.equals(expected),"Catalog publication changed");
-            if(portableWitness!=null&&!configuration.equals(current.configuration())){
-                try(var query=connection.createStatement();var rows=query.executeQuery("SELECT 1 FROM towers LIMIT 1")){
-                    require(!rows.next(),"Catalog change needs portable custody review");
+            if (portableWitness != null && !configuration.equals(current.configuration())) {
+                try (var query = connection.createStatement(); var rows = query.executeQuery("SELECT * FROM towers LIMIT 2")) {
+                    if (rows.next()) {
+                        var variant = loadVariant(rows.getString("variant_id"));
+                        require(!rows.next() && variant != null && NativePortableCustody.compatibleCatalog(
+                                CatalogCodec.definition(variant.lastValidDefinition()), candidate.variants().get(variant.id())),
+                                "Catalog change needs portable custody review");
+                    }
                 }
             }
             observationCatalog=new Object();
@@ -479,6 +484,16 @@ public final class SqliteRepository {
             require(t.deploymentRevision()==expectedDeploymentRevision,"Stale switch deployment");
             Tower changed=new Tower(t.id(),t.variantId(),t.hp(),t.maximumHp(),t.form(),t.generation(),t.deploymentRevision(),t.controller(),t.position(),light,defence,t.expandAfter(),t.repairAfter());
             State state=new State(changed,old.state().ground(),old.state().components());
+            if (portableWitness != null) {
+                require(t.form() == Form.EXPANDED, "Native switches require a deployed structure");
+                if (state.equals(old.state())) return old;
+                var receipt = new Intent(UUID.randomUUID(), tower, expectedVersion, t.generation(), t.deploymentRevision(),
+                        NativePortableCustody.SWITCH_KIND, state, NativePortableCustody.SWITCH_CAPTURE);
+                update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)", receipt.id(), tower,
+                        expectedVersion, t.generation(), t.deploymentRevision(), receipt.kind(),
+                        SnapshotCodec.encode(old.state()), SnapshotCodec.encode(state), receipt.effects().version(),
+                        receipt.effects().content(), Phase.COMPLETE.name(), NativePortableCustody.SWITCH_EVIDENCE);
+            }
             writeTower(state,next(expectedVersion),null,false,expectedVersion,null);return new TowerSnapshot(state,next(expectedVersion),null);
         },permit));
     }

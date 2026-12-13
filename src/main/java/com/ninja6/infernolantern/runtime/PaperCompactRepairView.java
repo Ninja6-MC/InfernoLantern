@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.runtime;
 
 import com.ninja6.infernolantern.access.OverrideSessions;
+import com.ninja6.infernolantern.catalog.CatalogConfig.Action;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
@@ -54,6 +55,8 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int MORE = 15;
     private static final int PREVIOUS = 19;
     private static final int PAYMENT = 22;
+    private static final int LIGHT_SWITCH = 11;
+    private static final int DEFENCE_SWITCH = 15;
     private static final int TRANSITION = 24;
     private static final int NEXT = 25;
     private static final int RATES_PER_PAGE = 8;
@@ -75,8 +78,15 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                                                 TowerSnapshot row, Cell base, CommitPermit menu);
     }
 
-    record Controls(boolean repair, boolean transition) {
-        boolean available() { return repair || transition; }
+    interface Switches {
+        boolean allowed(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                        TowerSnapshot row, Cell base, Action action);
+        java.util.concurrent.CompletableFuture<TowerSnapshot> submit(OverrideSessions.Session actor,
+                CatalogService.Snapshot settings, TowerSnapshot row, Cell base, Action action, CommitPermit menu);
+    }
+
+    record Controls(boolean repair, boolean transition, boolean light, boolean defence) {
+        boolean available() { return repair || transition || light || defence; }
     }
 
     private record Selection(int slot, String resource, int count, ResourceBytes bytes) {}
@@ -122,6 +132,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private final Access canTransition;
     private final Transition transition;
     private final PaymentAccess paymentAccess;
+    private final Switches switches;
     private final RepairService repairs;
     private final BooleanSupplier paymentAvailable;
     private final PaperRepairSlotProvider slots;
@@ -132,7 +143,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
 
     PaperCompactRepairView(JavaPlugin plugin, SqliteRepository repository, CatalogService catalog,
                            OverrideSessions sessions, PaperItemIdentity identity, Access access,
-                           Access canTransition, Transition transition, PaymentAccess paymentAccess,
+                           Access canTransition, Transition transition, PaymentAccess paymentAccess, Switches switches,
                            RepairService repairs, BooleanSupplier paymentAvailable,
                            PaperRepairSlotProvider slots, Executor io) {
         this.plugin = plugin;
@@ -144,6 +155,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         this.canTransition = canTransition;
         this.transition = transition;
         this.paymentAccess = paymentAccess;
+        this.switches = switches;
         this.repairs = repairs;
         this.paymentAvailable = paymentAvailable;
         this.slots = slots;
@@ -167,7 +179,9 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                 return;
             }
             var controls = new Controls(access.allowed(actor, settings, row, base),
-                    canTransition.allowed(actor, settings, row, base));
+                    canTransition.allowed(actor, settings, row, base),
+                    switches.allowed(actor, settings, row, base, Action.LIGHT),
+                    switches.allowed(actor, settings, row, base, Action.DEFENCE));
             if (!controls.available()) {
                 unavailable(player);
                 return;
@@ -197,6 +211,12 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                 dismiss(menu);
                 if (!transition.submit(menu.player, menu.actor, menu.settings, menu.row, menu.base)) unavailable(menu.player);
             });
+            return;
+        }
+        if (raw == LIGHT_SWITCH && menu.controls.light() || raw == DEFENCE_SWITCH && menu.controls.defence()) {
+            Action action = raw == LIGHT_SWITCH ? Action.LIGHT : Action.DEFENCE;
+            menu.checking = true;
+            owner(() -> changeSwitch(menu, action));
             return;
         }
         if (!menu.controls.repair()) return;
@@ -257,6 +277,17 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         opening.remove(player);
         var menu = menus.remove(player);
         if (menu != null) revoke(menu);
+    }
+
+    private void changeSwitch(Menu menu, Action action) {
+        if (!current(menu)) return;
+        switches.submit(menu.actor, menu.settings, menu.row, menu.base, action, menu.paymentPermit)
+                .whenComplete((saved, failure) -> owner(() -> {
+                    if (!current(menu)) return;
+                    dismiss(menu);
+                    if (failure != null) unavailable(menu.player);
+                    else open(menu.player, saved.state().tower().id(), menu.base);
+                }));
     }
 
     private void beginPayment(Menu menu) {
@@ -397,6 +428,14 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                 "Health needed to expand: " + number(remaining) + " HP")));
         if (menu.controls.transition()) {
             inventory.setItem(TRANSITION, display(Material.PISTON, compact ? "Expand lantern" : "Compact lantern", List.of()));
+        }
+        if (menu.controls.light()) {
+            inventory.setItem(LIGHT_SWITCH, display(Material.LANTERN,
+                    tower.light() ? "Light: On" : "Light: Off", List.of("Toggle light")));
+        }
+        if (menu.controls.defence()) {
+            inventory.setItem(DEFENCE_SWITCH, display(Material.SHIELD,
+                    tower.defence() ? "Defence: On" : "Defence: Off", List.of("Toggle defence")));
         }
         if (!menu.controls.repair()) return;
 

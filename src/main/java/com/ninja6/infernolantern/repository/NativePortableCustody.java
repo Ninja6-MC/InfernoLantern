@@ -2,6 +2,7 @@ package com.ninja6.infernolantern.repository;
 
 import com.ninja6.infernolantern.catalog.CatalogCodec;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
+import com.ninja6.infernolantern.catalog.LightReconciler;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
@@ -37,6 +38,9 @@ public final class NativePortableCustody {
     private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
     private static final int MAX_EXPANSION_ATTEMPTS = 8;
     private static final String EXPAND = "structure-expand";
+    static final String SWITCH_KIND = "catalog-switch";
+    static final Document SWITCH_CAPTURE = new Document(1, "Atomic native player preference update");
+    static final String SWITCH_EVIDENCE = "Exact native player preference committed without world effects";
     private static final Set<String> EXPANDED_TRANSITIONS = Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER);
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
@@ -133,7 +137,13 @@ public final class NativePortableCustody {
     }
 
     static boolean admits(Connection connection, Intent intent, State before) throws Exception {
-        if (intent.kind().equals("structure-activation-review")) return intent.after().equals(before);
+        if (intent.kind().equals("structure-activation-review") || intent.kind().equals(LightReconciler.REVIEW_KIND)) {
+            return intent.after().equals(before);
+        }
+        if (intent.kind().equals(LightReconciler.KIND)) {
+            var definition = managedDefinition(connection, before.tower().variantId());
+            return validLightAdjustment(intent, before, definition);
+        }
         long generation = before.tower().generation();
         if (generation == 0) return false;
         int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
@@ -147,6 +157,51 @@ public final class NativePortableCustody {
                 && (!loss || admitsGroundLoss(connection, intent, before, recipe))
                 && (!EXPAND.equals(intent.kind()) || hasExpansionRoom(connection))
                 && hasPhysicalRoom(connection, step);
+    }
+
+    /** Keep the original custody recipe interpretable under a changed capability policy. */
+    static boolean compatibleCatalog(Definition original, Definition changed) {
+        return changed == null || original.geometry().equals(changed.geometry())
+                && original.maximumHp() == changed.maximumHp()
+                && original.defaultLight() == changed.defaultLight()
+                && original.defaultDefence() == changed.defaultDefence();
+    }
+
+    private static boolean validPreferenceChange(Intent intent, State before) {
+        var tower = before.tower();
+        var after = intent.after().tower();
+        boolean changed = tower.light() != after.light() || tower.defence() != after.defence();
+        return tower.form() == Form.EXPANDED && changed && intent.effects().equals(SWITCH_CAPTURE)
+                && intent.after().equals(new State(new Tower(tower.id(), tower.variantId(), tower.hp(),
+                        tower.maximumHp(), tower.form(), tower.generation(), tower.deploymentRevision(),
+                        tower.controller(), tower.position(), after.light(), after.defence(),
+                        tower.expandAfter(), tower.repairAfter()), null, before.components()));
+    }
+
+    private static boolean validLightAdjustment(Intent intent, State before, Definition definition) {
+        var after = intent.after();
+        if (before.tower().form() != Form.EXPANDED || !before.tower().equals(after.tower())
+                || !intent.effects().equals(LightReconciler.CAPTURE)) return false;
+        var snapshot = new TowerSnapshot(before, intent.expectedRowVersion(), null);
+        var oldCell = LightReconciler.lightCell(snapshot, definition.geometry());
+        var newCell = LightReconciler.lightCell(new TowerSnapshot(after, intent.expectedRowVersion(), null),
+                definition.geometry());
+        if (oldCell.equals(newCell) || !validLightBlock(oldCell) || !validLightBlock(newCell)
+                || !oldCell.equals(new Component(newCell.id(), newCell.kind(), newCell.world(), newCell.x(),
+                        newCell.y(), newCell.z(), newCell.originalState(), oldCell.expectedState(), null, null))) return false;
+        var expected = new ArrayList<>(before.components());
+        expected.replaceAll(component -> component.equals(oldCell) ? newCell : component);
+        return after.components().equals(expected);
+    }
+
+    private static boolean validLightBlock(Component cell) {
+        boolean water = "minecraft:water[level=0]".equals(cell.originalState());
+        if (!water && !NATIVE_PLACEMENT_TERRAIN.contains(cell.originalState())) return false;
+        if (cell.originalState().equals(cell.expectedState())) return true;
+        for (int level = 1; level <= 15; level++) {
+            if (cell.expectedState().equals("minecraft:light[level=" + level + ",waterlogged=" + water + "]")) return true;
+        }
+        return false;
     }
 
     /** Called only inside witnessed repair admission, before the matching escrow is inserted. */
@@ -203,17 +258,19 @@ public final class NativePortableCustody {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
-                      WHERE kind NOT IN (?,?,?)
+                      WHERE kind NOT IN (?,?,?,?,?)
                         AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?) OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, RepairPayment.KIND);
             query.setString(2, EXPAND);
             query.setString(3, STRUCTURE_EXIT_COMPACT);
-            query.setString(4, CampaignDelivery.KIND);
-            query.setString(5, STRUCTURE_EXIT_RECOVER);
-            query.setString(6, ITEM_PICKUP);
-            query.setString(7, PICKUP_ROLLBACK);
-            query.setInt(8, MAX_PHYSICAL_HISTORY);
+            query.setString(4, SWITCH_KIND);
+            query.setString(5, LightReconciler.KIND);
+            query.setString(6, CampaignDelivery.KIND);
+            query.setString(7, STRUCTURE_EXIT_RECOVER);
+            query.setString(8, ITEM_PICKUP);
+            query.setString(9, PICKUP_ROLLBACK);
+            query.setInt(10, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -283,14 +340,15 @@ public final class NativePortableCustody {
         verifyGroundRow(connection, tower);
         var award = readAward(connection);
         boolean pending = tower.state().tower().form() == Form.LOST;
-        require(award.status() == (pending ? AwardStatus.PENDING : AwardStatus.DELIVERED)
+        require((pending ? award.status() == AwardStatus.PENDING || award.status() == AwardStatus.PAUSED
+                : award.status() == AwardStatus.DELIVERED)
                 && tower.state().tower().variantId().equals(award.variantId())
                 && towerId.equals(CampaignDelivery.towerId(award.id(), 0)));
         verifyAwardLink(connection, award, towerId);
         var definition = verifyProgress(connection, award, pending ? 0 : 1, pending ? towerId : null);
         var dormant = new State(new Tower(towerId, definition.id(), 0, definition.maximumHp(), Form.LOST,
                 0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
-        var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows);
+        var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows, definition);
         if (pending) return Optional.empty();
 
         if (!journal.expandedHistory().isEmpty()) {
@@ -485,24 +543,31 @@ public final class NativePortableCustody {
         var cycles = new ArrayList<Cycle>();
         var seenEntities = new HashSet<UUID>();
         Placed placed = null;
+        State placedState = null;
         Operation broken = null;
         for (var op : ordered) {
             switch (op.intent().kind()) {
                 case "structure-place" -> {
                     require(placed == null);
                     placed = verifySettledPlacement(op);
+                    placedState = op.intent().after();
                     require(addEntityIds(seenEntities, op.intent().after()));
                     if (cycles.isEmpty()) require(placed.source().bytes().equals(delivery.active()));
                 }
+                case LightReconciler.KIND -> {
+                    require(placed != null && broken == null && placedState.components().equals(op.before().components()));
+                    placedState = op.intent().after();
+                }
                 case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, "structure-break" -> {
                     require(placed != null && broken == null);
-                    var visual = verifyStructureChange(op, placed.current(), placed.helmet());
+                    var visual = verifyStructureChange(op, placedState, placed.helmet());
                     require(addEntityIds(seenEntities, op.intent().after()));
                     if (op.phase() == Phase.COMPLETE) {
                         if (visual == null) {
                             broken = op;
                         } else {
                             placed = new Placed(placed.placement(), placed.source(), visual, op, placed.compactHelmet());
+                            placedState = op.intent().after();
                         }
                     }
                 }
@@ -555,12 +620,11 @@ public final class NativePortableCustody {
     }
 
     /** Compare the recorded capture against the exact manifest and previously vouched visual. */
-    private static ResourceBytes verifyStructureChange(Operation op, Operation previous, ResourceBytes previousHelmet)
+    private static ResourceBytes verifyStructureChange(Operation op, State original, ResourceBytes previousHelmet)
             throws IOException {
         var after = op.intent().after();
         var before = op.before();
         var base = before.tower().position();
-        var original = previous.intent().after();
         require(base != null && original.components().equals(before.components()));
         var context = RecoveryEnvelope.decode(op.intent().effects()).orElseThrow(IOException::new);
         boolean complete = op.phase() == Phase.COMPLETE;
@@ -728,13 +792,20 @@ public final class NativePortableCustody {
                     AwardStatus.valueOf(text(row, "status")), integer(row, "row_version"));
             require(integer(row, "payload_version") == 1 && !row.next());
             require(award.quantity() == 1 && CampaignDelivery.matches(award));
+            try (var holds = connection.prepareStatement("SELECT 1 FROM catalog_award_holds WHERE award_id=?")) {
+                holds.setString(1, award.id().toString());
+                try (var hold = holds.executeQuery()) {
+                    require(hold.next() == (award.status() == AwardStatus.PAUSED));
+                }
+            }
             return award;
         }
     }
 
     private static void verifyUnstartedAward(Connection connection) throws Exception {
         var award = readAward(connection);
-        require(award.status() == AwardStatus.PENDING && award.rowVersion() == 0);
+        require(award.status() == AwardStatus.PENDING || award.status() == AwardStatus.PAUSED);
+        requireAwardVersion(award, 0);
         try (var query = connection.createStatement()) {
             for (String table : List.of("operations", "award_towers")) {
                 try (var rows = query.executeQuery("SELECT 1 FROM " + table + " LIMIT 1")) {
@@ -760,14 +831,18 @@ public final class NativePortableCustody {
                     && (nextTower == null ? row.getObject("next_tower") == null : uuid(row, "next_tower").equals(nextTower))
                     && row.getObject("operation_id") == null && !row.next());
         }
+        return managedDefinition(connection, award.variantId());
+    }
+
+    private static Definition managedDefinition(Connection connection, String variant) throws Exception {
         try (var query = connection.prepareStatement("SELECT v.payload_version, v.definition FROM variants v JOIN catalog_managed_variants m"
-                + " ON v.id=m.variant_id WHERE v.id=? AND v.status='ACTIVE'")) {
-            query.setString(1, award.variantId());
+                + " ON v.id=m.variant_id WHERE v.id=?")) {
+            query.setString(1, variant);
             try (var row = query.executeQuery()) {
                 require(row.next());
                 var definition = CatalogCodec.definition(new Document(Math.toIntExact(integer(row, "payload_version")),
                         text(row, "definition")));
-                require(definition.id().equals(award.variantId()));
+                require(definition.id().equals(variant));
                 return definition;
             }
         }
@@ -777,7 +852,7 @@ public final class NativePortableCustody {
                            List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair, List<Operation> expandedHistory) {}
 
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant,
-                                       boolean pendingRecovery, long repairEscrows) throws Exception {
+                                       boolean pendingRecovery, long repairEscrows, Definition definition) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
         var expandedHistory = new ArrayList<Operation>();
@@ -822,6 +897,29 @@ public final class NativePortableCustody {
                         continue;
                     }
                     String actualKind = text(rows, "kind");
+                    if (SWITCH_KIND.equals(actualKind) || LightReconciler.KIND.equals(actualKind)) {
+                        var op = readOperation(connection, rows, 1, expectedVersion);
+                        require(state.equals(op.before()) && op.rowVersion() == receiptVersion && activeExpansion != null
+                                && op.intent().towerId().equals(tower.state().tower().id()));
+                        if (SWITCH_KIND.equals(actualKind)) {
+                            require(op.phase() == Phase.COMPLETE && receiptVersion == 0 && SWITCH_EVIDENCE.equals(op.evidence())
+                                    && validPreferenceChange(op.intent(), state));
+                            state = op.intent().after();
+                            expectedVersion = Math.addExact(expectedVersion, 1);
+                        } else {
+                            boolean complete = op.phase() == Phase.COMPLETE && receiptVersion == 2
+                                    && LightReconciler.COMPLETE_EVIDENCE.equals(op.evidence());
+                            require(validLightAdjustment(op.intent(), state, definition)
+                                    && (complete || op.phase() == Phase.ROLLED_BACK && receiptVersion >= 2
+                                            && receiptVersion <= 3 && LightReconciler.ROLLBACK_EVIDENCE.equals(op.evidence())));
+                            if (complete) {
+                                state = op.intent().after();
+                                expandedHistory.add(op);
+                            }
+                            expectedVersion = Math.addExact(expectedVersion, 2);
+                        }
+                        continue;
+                    }
                     if (EXPANDED_TRANSITIONS.contains(actualKind)) {
                         boolean expanding = EXPAND.equals(actualKind);
                         var op = readOperation(connection, rows, expanding ? 2 : 3, expectedVersion);
@@ -850,7 +948,7 @@ public final class NativePortableCustody {
                                 // The same published expansion remains authoritative. Validate
                                 // each compensation without retaining a new footprint per attempt.
                                 // The anchor scan rejects any surviving tower-tagged stage.
-                                verifyStructureChange(op, activeExpansion, activeHelmet);
+                                verifyStructureChange(op, state, activeHelmet);
                             }
                         }
                         if (complete) state = op.intent().after();
@@ -904,7 +1002,7 @@ public final class NativePortableCustody {
                 }
             }
         }
-        boolean pending = award.status() == AwardStatus.PENDING;
+        boolean pending = award.status() == AwardStatus.PENDING || award.status() == AwardStatus.PAUSED;
         int finalStep = switch (tower.state().tower().form()) {
             case COMPACT, EXPANDED -> 1;
             case GROUND -> 2;
@@ -912,11 +1010,17 @@ public final class NativePortableCustody {
         };
         require(pending ? cancellations > 0 && operations.isEmpty()
                 : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == finalStep);
-        require(award.rowVersion() == 2L * cancellations + (pending ? 0 : 2));
+        requireAwardVersion(award, Math.addExact(Math.multiplyExact(2, cancellations), pending ? 0 : 2));
         require(tower.state().equals(state) && expectedVersion == tower.rowVersion()
                 && pendingRecovery == (interrupted != null || interruptedRepair != null)
                 && repairs == repairEscrows);
         return new History(operations, rollbacks, interrupted, pickupRollbacks, interruptedRepair, expandedHistory);
+    }
+
+    private static void requireAwardVersion(Award award, long minimum) throws IOException {
+        // Retire/reactivate pairs each add two versions. A still-held award has one extra pause.
+        long current = award.rowVersion();
+        require(current >= minimum && (current - minimum) % 2 == (award.status() == AwardStatus.PAUSED ? 1 : 0));
     }
 
     /** Payment was independently witnessed at settlement. Later valid inventory movement does not change that receipt. */

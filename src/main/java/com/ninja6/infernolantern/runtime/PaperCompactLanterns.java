@@ -3,8 +3,12 @@ package com.ninja6.infernolantern.runtime;
 import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.access.PaperNativeAccess;
 import com.ninja6.infernolantern.award.PaperAwardInventory;
+import com.ninja6.infernolantern.catalog.CatalogConfig;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Geometry;
 import com.ninja6.infernolantern.catalog.CatalogService;
+import com.ninja6.infernolantern.catalog.LightReconciler;
+import com.ninja6.infernolantern.catalog.PaperLightEffects;
+import com.ninja6.infernolantern.catalog.PaperWorldRef;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperGroundItems;
@@ -12,6 +16,7 @@ import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
 import com.ninja6.infernolantern.repair.RepairService;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
@@ -26,6 +31,7 @@ import com.ninja6.infernolantern.structure.PaperStructureEffects;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
 import com.ninja6.infernolantern.structure.StructureLifecycle.Action;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.GameMode;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
@@ -47,6 +53,9 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -61,6 +70,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
@@ -92,6 +102,14 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final OverrideSessions sessions;
     private final PaperNativeAccess access;
     private final StructureLifecycle structures;
+    private final LightReconciler lighting;
+    private record LightWork(CompletableFuture<Void> finished, World world, Cell base, boolean ticket) {
+        void release(JavaPlugin plugin) {
+            if (ticket) world.removePluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin);
+            finished.complete(null);
+        }
+    }
+    private final Map<UUID, LightWork> lightWork = new HashMap<>();
     private final PaperCompactRepairView repairView;
     private final PaperGroundItems ground;
     private final BiPredicate<Player, String> javaReady;
@@ -122,8 +140,30 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         this.protection = Objects.requireNonNull(protection);
         this.access = new PaperNativeAccess(sessions, catalog, plugin.getLogger());
         this.structures = new StructureLifecycle(repository, scheduler);
+        this.lighting = new LightReconciler(repository, scheduler);
         this.repairView = new PaperCompactRepairView(plugin, repository, catalog, sessions, ground.identity(),
                 this::canInspectRepair, this::canTransition, this::transition, this::authorizeRepair,
+                new PaperCompactRepairView.Switches() {
+                    @Override
+                    public boolean allowed(OverrideSessions.Session actor, CatalogService.Snapshot settings,
+                                           TowerSnapshot row, Cell base, CatalogConfig.Action action) {
+                        return access.canSwitch(actor, settings, row, action, switchProtection(settings, row, base));
+                    }
+
+                    @Override
+                    public CompletableFuture<TowerSnapshot> submit(OverrideSessions.Session actor,
+                            CatalogService.Snapshot settings, TowerSnapshot row, Cell base,
+                            CatalogConfig.Action action, CommitPermit menu) {
+                        boolean value = action == CatalogConfig.Action.LIGHT
+                                ? !row.state().tower().light() : !row.state().tower().defence();
+                        return access.switchPreference(actor, settings, row, action, value,
+                                switchProtection(settings, row, base), menu).handle((saved, failure) ->
+                                reconcileLightOnOwner(base).thenApply(ignored -> {
+                                    if (failure != null) throw new java.util.concurrent.CompletionException(failure);
+                                    return saved;
+                                })).thenCompose(result -> result);
+                    }
+                },
                 new RepairService(repository, catalog, scheduler, System::currentTimeMillis), paymentAvailable, slots, io);
     }
 
@@ -145,6 +185,135 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         manager.registerEvents(pistons, plugin);
         manager.registerEvents(repairView, plugin);
         started = true;
+        if (resumed != null) owner(() -> reconcileLight(cell(resumed.tower().position())));
+    }
+
+    @EventHandler
+    public void chunkLoaded(ChunkLoadEvent event) {
+        reconcileChunk(event.getChunk());
+    }
+
+    @EventHandler
+    public void entitiesLoaded(EntitiesLoadEvent event) {
+        owner(() -> reconcileChunk(event.getChunk()));
+    }
+
+    @EventHandler
+    public void controllerJoined(PlayerJoinEvent event) {
+        // At join, permissions may differ from the last online observation.
+        owner(this::catalogChanged);
+    }
+
+    public void catalogChanged() {
+        requireOwner();
+        for (Cell base : List.copyOf(placed.keySet())) reconcileLight(base);
+    }
+
+    private void reconcileChunk(Chunk chunk) {
+        UUID world = chunk.getWorld().getUID();
+        int x = chunk.getX(), z = chunk.getZ();
+        for (Cell base : List.copyOf(placed.keySet())) {
+            if (base.world().equals(world) && base.x() >> 4 == x && base.z() >> 4 == z) reconcileLight(base);
+        }
+    }
+
+    private CompletableFuture<Void> reconcileLightOnOwner(Cell base) {
+        if (Bukkit.isPrimaryThread()) return reconcileLight(base);
+        var result = new CompletableFuture<Void>();
+        if (!plugin.isEnabled()) return CompletableFuture.completedFuture(null);
+        try {
+            plugin.getServer().getScheduler().runTask(plugin, () ->
+                    reconcileLight(base).whenComplete((ignored, failure) -> {
+                        if (failure == null) result.complete(null);
+                        else result.completeExceptionally(failure);
+                    }));
+        } catch (org.bukkit.plugin.IllegalPluginAccessException stopped) {
+            result.complete(null);
+        }
+        return result;
+    }
+
+    private CompletableFuture<Void> reconcileLight(Cell base) {
+        requireOwner();
+        var structure = placed.get(base);
+        World world = plugin.getServer().getWorld(base.world());
+        var settings = catalog.current().orElse(null);
+        if (closed || structure == null || structure.form() != Form.EXPANDED || moving.contains(structure.tower())
+                || settings == null || !catalog.isPublished(settings) || world == null
+                || !world.isChunkLoaded(base.x() >> 4, base.z() >> 4)
+                || !world.getChunkAt(base.x() >> 4, base.z() >> 4).isEntitiesLoaded()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        var previous = lightWork.get(structure.tower());
+        if (previous != null) return previous.finished().thenCompose(ignored -> reconcileLightOnOwner(base));
+        var work = new LightWork(new CompletableFuture<>(), world, base,
+                world.addPluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin));
+        lightWork.put(structure.tower(), work);
+        repository.tower(structure.tower()).thenCompose(found -> {
+            var row = found.orElse(null);
+            if (row == null || !row.mutationReady() || row.state().tower().form() != Form.EXPANDED) {
+                return CompletableFuture.completedFuture(LightReconciler.Outcome.NO_CHANGE);
+            }
+            var request = new LightReconciler.Request(UUID.randomUUID(), structure.tower(), row.rowVersion(),
+                    structure.revision(), settings);
+            return lighting.reconcile(request, new PaperLightEffects(world,
+                    (current, expected) -> lightView(base, structure, world, settings, current, expected),
+                    (before, lightCell) -> authorizedLight(base, structure, world, before, lightCell, true)));
+        }).whenComplete((outcome, failure) -> owner(() -> {
+            if (!lightWork.remove(structure.tower(), work)) return;
+            if (failure != null || outcome == LightReconciler.Outcome.QUARANTINED) {
+                plugin.getLogger().warning("Lantern light reconciliation requires review.");
+            }
+            work.release(plugin);
+        }));
+        return work.finished();
+    }
+
+    private LightReconciler.View lightView(Cell base, Placed projection, World world,
+                                           CatalogService.Snapshot settings, TowerSnapshot current, Component expected) {
+        var tower = current.state().tower();
+        var definition = settings.entries().get(tower.variantId()).definition();
+        var cell = LightReconciler.lightCell(current, definition.geometry());
+        boolean integrity = intact(world, current, expected);
+        var controller = plugin.getServer().getPlayer(tower.controller());
+        boolean eligible = controller == null || controller.hasPermission("infernolantern.use")
+                && (definition.permission() == null || controller.hasPermission(definition.permission()));
+        boolean fluid = !cell.originalState().equals("minecraft:water[level=0]") || definition.fluids().water().expand();
+        var conditions = new CatalogService.Conditions(eligible, fluid, true, false, integrity);
+        var worldRef = PaperWorldRef.capture(world);
+        // Restoration needs its own permit even when today's policy disables lighting.
+        boolean restoring = CatalogService.effective(settings, current, worldRef, conditions).lightLevel() == 0;
+        boolean authorized = catalog.isPublished(settings) && authorizedLight(base, projection, world, current, cell, restoring)
+                && catalog.isPublished(settings) && (!integrity || intact(world, current, expected));
+        return new LightReconciler.View(settings.revision(), worldRef, conditions, authorized);
+    }
+
+    private boolean authorizedLight(Cell base, Placed projection, World world, TowerSnapshot row,
+                                    Component cell, boolean restoring) {
+        var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), row.state().tower().position().orientation());
+        return lightRouteCurrent(base, projection, world, row, target)
+                && protection.allowedAutonomous(PaperNativeAccess.Action.LIGHT, row.state(), target, restoring)
+                && lightRouteCurrent(base, projection, world, row, target);
+    }
+
+    private boolean lightRouteCurrent(Cell base, Placed projection, World world, TowerSnapshot row, Position target) {
+        return !closed && placed.get(base) == projection && observed(base, row) && !changing.contains(base)
+                && plugin.getServer().getWorld(base.world()) == world && available(world, target);
+    }
+
+    private static boolean intact(World world, TowerSnapshot row, Component expectedLight) {
+        var tower = row.state().tower();
+        for (var component : row.state().components()) {
+            var target = new Position(component.world(), component.x(), component.y(), component.z(), tower.position().orientation());
+            if (!available(world, target)) return false;
+            if (component.kind() == ComponentKind.BLOCK) {
+                String expected = expectedLight != null && expectedLight.id().equals(component.id())
+                        ? expectedLight.expectedState() : component.expectedState();
+                if (!expected.equals(world.getBlockAt(target.x(), target.y(), target.z()).getBlockData().getAsString())) return false;
+            } else if (!PaperStructureEffects.componentOwned(world.getEntity(component.entity()), component.world(),
+                    tower.id(), tower.deploymentRevision())) return false;
+        }
+        return true;
     }
 
     /** Include both published structures and cells whose effects may still be changing. */
@@ -229,6 +398,21 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 && BASE_BLOCK.equals(player.getWorld().getBlockAt(base.x(), base.y(), base.z()).getBlockData().getAsString());
     }
 
+    private PaperNativeAccess.PhysicalAccess switchProtection(CatalogService.Snapshot settings, TowerSnapshot row, Cell base) {
+        return (player, action, state, position, restoring) -> {
+            if (lightWork.containsKey(state.tower().id()) || !repairBaseAvailable(player, base, row)
+                    || !intact(player.getWorld(), row, null)) return false;
+            Position target = position;
+            if (action == PaperNativeAccess.Action.LIGHT) {
+                var definition = settings.entries().get(state.tower().variantId()).definition();
+                var component = LightReconciler.lightCell(row, definition.geometry());
+                target = new Position(component.world(), component.x(), component.y(), component.z(), position.orientation());
+            }
+            return protection.allowed(player, action, state, target, restoring)
+                    && repairBaseAvailable(player, base, row) && intact(player.getWorld(), row, null);
+        };
+    }
+
     private boolean canTransition(OverrideSessions.Session actor, CatalogService.Snapshot settings,
                                   TowerSnapshot row, Cell base) {
         if (!observed(base, row) || changing.contains(base)) return false;
@@ -280,7 +464,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                            Action action, Placement source, TowerSnapshot expected, CatalogService.Snapshot settings) {
         var previous = placed.get(cell);
         var initial = Set.of(cell, above(cell));
-        if (initial.stream().anyMatch(target -> conflict(target, previous)) || !moving.add(tower)) return false;
+        if (lightWork.containsKey(tower) || initial.stream().anyMatch(target -> conflict(target, previous))
+                || !moving.add(tower)) return false;
         changing.addAll(initial);
         repository.tower(tower).whenComplete((found, failure) -> owner(() -> {
             if (failure != null || found.isEmpty()
@@ -364,6 +549,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                     Math.incrementExact(tower.deploymentRevision()), Set.copyOf(next)));
             changing.removeAll(footprint);
             moving.remove(tower.id());
+            if (action == Action.EXPAND) reconcileLight(cell);
         }));
     }
 
@@ -571,6 +757,10 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         closed = true;
         repairView.close();
         structures.close();
+        lighting.close();
+        var pendingLights = List.copyOf(lightWork.values());
+        lightWork.clear();
+        pendingLights.forEach(work -> work.release(plugin));
         HandlerList.unregisterAll(this);
         HandlerList.unregisterAll(fluids);
         HandlerList.unregisterAll(pistons);

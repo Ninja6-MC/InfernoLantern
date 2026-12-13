@@ -207,7 +207,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
                     return text;
                 }))
                 .thenComposeAsync(text -> service.thenCompose(catalog -> resumedWorldCustody
-                        ? catalog.resumeYaml(text, permit) : catalog.reloadYaml(text, permit)), io)
+                        ? catalog.resumeNativeYaml(text, permit) : catalog.reloadYaml(text, permit)), io)
                 .handle((result, failure) -> {
                     try {
                         if (state == State.CLOSED) return Result.UNAVAILABLE;

@@ -58,6 +58,83 @@ class NativePortableCustodyTest {
             new ResourceBytes(new byte[]{1, 1}), new ResourceBytes(new byte[]{1}), new ResourceBytes(new byte[]{1}));
     @TempDir Path directory;
 
+    @Test
+    void nativeSwitchesAndExactLightReceiptsSurviveRestartAndRetirement() throws Exception {
+        var file = directory.resolve("capabilities.db");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        UUID towerId;
+        Operation expanded;
+        var created = open(file, checkpoint -> fail("An empty store has no portable witness"));
+        try {
+            towerId = awardForRepair(created, 1).tower();
+            completeNativeStructure(created, nativePlacementIntent(created, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(created, towerId, false, true);
+            expanded = completeNativeStructure(created, expandedIntent(created, towerId, "EXPAND", false));
+            var row = get(created.tower(towerId)).orElseThrow();
+            var forged = lightIntent(row, row.state().components().getFirst(), "minecraft:light[level=15,waterlogged=false]");
+            assertThrows(ExecutionException.class, () -> get(created.beginCatalogIntent(forged, 1)));
+        } finally {
+            get(created.closeAsync());
+        }
+
+        State expected = expanded.intent().after();
+        for (int bits = 0; bits < 4; bits++) {
+            boolean light = (bits & 1) != 0;
+            boolean defence = (bits & 2) != 0;
+            var observed = new CompletableFuture<NativePortableCustody.Checkpoint>();
+            var repo = open(file, observed::complete);
+            try {
+                var saved = get(observed);
+                assertEquals(expected, saved.tower().state());
+                assertEquals(expanded, saved.placed().current());
+                var row = get(repo.saveSwitches(1, towerId, saved.tower().rowVersion(),
+                        expected.tower().deploymentRevision(), light, defence));
+                assertEquals(light, row.state().tower().light());
+                assertEquals(defence, row.state().tower().defence());
+                var cell = LightReconciler.lightCell(row, CatalogConfig.parse(config()).variants().get("test").geometry());
+                String target = light ? "minecraft:light[level=15,waterlogged=false]" : cell.originalState();
+                if (!target.equals(cell.expectedState())) {
+                    var intent = lightIntent(row, cell, target);
+                    var begun = get(repo.beginCatalogIntent(intent, 1));
+                    var applied = get(repo.advanceOperation(intent.id(), begun.rowVersion(), Phase.INTENT,
+                            Phase.EFFECTS_APPLIED, "Owner verified the fixture light"));
+                    get(repo.completeCatalogOperation(intent.id(), applied.rowVersion(), 1, LightReconciler.COMPLETE_EVIDENCE));
+                }
+                expected = get(repo.tower(towerId)).orElseThrow().state();
+            } finally {
+                get(repo.closeAsync());
+            }
+        }
+
+        var retired = open(file, checkpoint -> true);
+        try {
+            var catalog = new CatalogService(retired, new Owner(), definition -> {},
+                    snapshot -> CompletableFuture.completedFuture(null));
+            get(catalog.resumeNativeYaml("schema: 1\nvariants: {}\n", permit()));
+            var entry = catalog.current().orElseThrow().entries().get("test");
+            assertEquals(VariantStatus.RETIRED, entry.status());
+            assertEquals(expected, get(retired.tower(towerId)).orElseThrow().state());
+        } finally {
+            get(retired.closeAsync());
+        }
+        var finalCheckpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var restarted = open(file, finalCheckpoint::complete);
+        try {
+            assertEquals(expected, get(finalCheckpoint).tower().state());
+        } finally {
+            get(restarted.closeAsync());
+        }
+    }
+
+    private static Intent lightIntent(TowerSnapshot row, Component cell, String target) {
+        var tower = row.state().tower();
+        var replacement = new Component(cell.id(), cell.kind(), cell.world(), cell.x(), cell.y(), cell.z(),
+                cell.originalState(), target, null, null);
+        var components = row.state().components().stream().map(c -> c.equals(cell) ? replacement : c).toList();
+        return new Intent(UUID.randomUUID(), tower.id(), row.rowVersion(), tower.generation(), tower.deploymentRevision(),
+                LightReconciler.KIND, new State(tower, null, components), LightReconciler.CAPTURE);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void settledExpandedHistoryMatchesAfterEveryReopen(boolean adminRecovery) throws Exception {

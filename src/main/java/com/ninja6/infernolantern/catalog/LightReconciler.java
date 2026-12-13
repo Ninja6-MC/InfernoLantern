@@ -7,8 +7,15 @@ import java.util.concurrent.*;
 import static com.ninja6.infernolantern.catalog.CatalogConfig.*;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 
-/** Journaled real-light adjustment. Not registered as a native switch or startup handler. */
+/** Journaled real-light adjustment. */
 public final class LightReconciler implements AutoCloseable {
+    public static final String KIND = "catalog-light";
+    public static final String REVIEW_KIND = "catalog-light-review";
+    public static final String COMPLETE_EVIDENCE = "Light manifest/effect verified against catalog revision";
+    public static final String ROLLBACK_EVIDENCE = "Owner proved original light state restored with exact pending ownership";
+    public static final Document CAPTURE = new Document(1,
+            "Owner captured exact canonical light voxel and terrain; recovery requires administrative evidence");
+
     public enum Outcome { COMMITTED, NO_CHANGE, REJECTED, ROLLED_BACK, QUARANTINED }
     public record Request(UUID operation,UUID tower,long rowVersion,long deploymentRevision,CatalogService.Snapshot catalog) {
         public Request {Objects.requireNonNull(operation);Objects.requireNonNull(tower);Objects.requireNonNull(catalog);if(rowVersion<0||deploymentRevision<0)throw new IllegalArgumentException("Expected version");}
@@ -44,7 +51,7 @@ public final class LightReconciler implements AutoCloseable {
                     if(!sameCell(cell,prepared.after()))throw new IllegalArgumentException("Light preparation moved a component");
                     if(cell.equals(prepared.after()))return repository.catalog().thenApply(c->CatalogService.decodeStored(c).equals(request.catalog())?Outcome.NO_CHANGE:Outcome.REJECTED);
                     var components=new ArrayList<>(row.state().components());components.replaceAll(c->c.id().equals(cell.id())?prepared.after():c);
-                    State after=new State(t,null,components);Intent intent=new Intent(request.operation(),t.id(),row.rowVersion(),t.generation(),t.deploymentRevision(),"catalog-light",after,prepared.evidence());
+                    State after=new State(t,null,components);Intent intent=new Intent(request.operation(),t.id(),row.rowVersion(),t.generation(),t.deploymentRevision(),KIND,after,prepared.evidence());
                     return repository.beginCatalogIntent(intent,request.catalog().revision()).thenCompose(op->run(new Claim(request,row,op,prepared),effects,anchor));
                 });
             });});
@@ -58,7 +65,7 @@ public final class LightReconciler implements AutoCloseable {
                             .handle((ok,failure)->failure==null&&Boolean.TRUE.equals(ok)).thenCompose(verified->{
                                 if(!verified)return compensate(claim,effects,anchor);
                                 return repository.advanceOperation(claim.request().operation(),claim.operation().rowVersion(),Phase.INTENT,Phase.EFFECTS_APPLIED,"Owner verified exact owned light adjustment")
-                                        .thenCompose(op->repository.completeCatalogOperation(op.intent().id(),op.rowVersion(),claim.request().catalog().revision(),"Light manifest/effect verified against catalog revision")
+                                        .thenCompose(op->repository.completeCatalogOperation(op.intent().id(),op.rowVersion(),claim.request().catalog().revision(),COMPLETE_EVIDENCE)
                                                 .handle((done,failure)->{
                                                     if(failure!=null)return unwrap(failure) instanceof RepositoryException.CatalogSuperseded?compensate(claim,effects,anchor):freeze(claim);
                                                     // A newer policy does not make this matching committed effect uncertain.
@@ -88,7 +95,7 @@ public final class LightReconciler implements AutoCloseable {
             return claimed.thenCompose(operation->pendingOwned(claim).thenCompose(fresh->{
                 if(fresh.isEmpty()||!fresh.get().equals(operation))return freeze(claim);
                 return scheduler.supply(anchor,()->!closed&&effects.rollback(claim)).handle((ok,failure)->failure==null&&Boolean.TRUE.equals(ok))
-                        .thenCompose(restored->restored?repository.resolveRollback(operation.intent().id(),operation.rowVersion(),"Owner proved original light state restored with exact pending ownership").thenApply(done->Outcome.ROLLED_BACK):CompletableFuture.completedFuture(Outcome.QUARANTINED));
+                        .thenCompose(restored->restored?repository.resolveRollback(operation.intent().id(),operation.rowVersion(),ROLLBACK_EVIDENCE).thenApply(done->Outcome.ROLLED_BACK):CompletableFuture.completedFuture(Outcome.QUARANTINED));
             }));
         }).exceptionallyCompose(failure->freeze(claim));
     }
@@ -97,14 +104,14 @@ public final class LightReconciler implements AutoCloseable {
         if(found.isEmpty())return CompletableFuture.completedFuture(Outcome.QUARANTINED);Operation op=found.get();
         if(op.phase()==Phase.COMPLETE)return repository.tower(claim.request().tower()).thenCompose(row->{
             if(row.isEmpty()||!row.get().mutationReady()||row.get().rowVersion()!=claim.request().rowVersion()+2||!row.get().state().equals(op.intent().after()))return CompletableFuture.completedFuture(Outcome.QUARANTINED);
-            var review=new Intent(UUID.randomUUID(),op.intent().towerId(),row.get().rowVersion(),row.get().state().tower().generation(),row.get().state().tower().deploymentRevision(),"catalog-light-review",row.get().state(),new Document(1,"Completed light outcome changed; preserve physical evidence"));
+            var review=new Intent(UUID.randomUUID(),op.intent().towerId(),row.get().rowVersion(),row.get().state().tower().generation(),row.get().state().tower().deploymentRevision(),REVIEW_KIND,row.get().state(),new Document(1,"Completed light outcome changed; preserve physical evidence"));
             return repository.beginNewIntent(review).thenCompose(pending->repository.advanceOperation(pending.intent().id(),pending.rowVersion(),Phase.INTENT,Phase.RECONCILING,"Light review required")).thenApply(ignored->Outcome.QUARANTINED);
         });
         if(!op.pending()||op.phase()==Phase.RECONCILING)return CompletableFuture.completedFuture(Outcome.QUARANTINED);
         return repository.advanceOperation(op.intent().id(),op.rowVersion(),op.phase(),Phase.RECONCILING,"Light effect/commit uncertain; no blind restoration").thenApply(ignored->Outcome.QUARANTINED);
     }).exceptionally(failure->Outcome.QUARANTINED);}
-    static Component lightCell(TowerSnapshot row,Geometry geometry){Position p=row.state().tower().position();int x=geometry.lightX(),z=geometry.lightZ();int dx,dz;
-        switch(p.orientation()){case "north"->{dx=x;dz=z;}case "east"->{dx=-z;dz=x;}case "south"->{dx=-x;dz=-z;}case "west"->{dx=z;dz=-x;}default->throw new IllegalArgumentException("Unknown orientation");}
+    public static Component lightCell(TowerSnapshot row,Geometry geometry){Position p=row.state().tower().position();int x=geometry.lightX(),z=geometry.lightZ();int dx,dz;
+        switch(p.orientation().toLowerCase(Locale.ROOT)){case "north"->{dx=x;dz=z;}case "east"->{dx=-z;dz=x;}case "south"->{dx=-x;dz=-z;}case "west"->{dx=z;dz=-x;}default->throw new IllegalArgumentException("Unknown orientation");}
         int targetX=Math.addExact(p.x(),dx),targetY=Math.addExact(p.y(),geometry.lightY()),targetZ=Math.addExact(p.z(),dz);
         return row.state().components().stream().filter(c->c.kind()==ComponentKind.BLOCK&&c.x()==targetX&&c.y()==targetY&&c.z()==targetZ&&c.world().equals(p.world())).findFirst().orElseThrow(()->new IllegalArgumentException("Declared light voxel missing"));
     }
