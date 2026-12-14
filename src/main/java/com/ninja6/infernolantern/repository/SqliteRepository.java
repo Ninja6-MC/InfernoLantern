@@ -692,6 +692,21 @@ public final class SqliteRepository {
     public CompletableFuture<Operation> beginIntent(Intent intent){return beginIntent(intent,true,-1,false);}
     /** Fresh-only physical effect admission. Existing receipts must never grant a second effect owner. */
     public CompletableFuture<Operation> beginNewIntent(Intent intent){return beginIntent(intent,false,-1,false);}
+    public record GroundDamage(TowerSnapshot tower, NativePortableCustody.GroundLossPolicy policy) {}
+
+    /** Read the exact drop and its supported loss causes on the same durable snapshot. */
+    public CompletableFuture<Optional<GroundDamage>> groundDamage(UUID tower) {
+        Objects.requireNonNull(tower);
+        return submit(() -> snapshot(() -> {
+            var row = loadTower(tower);
+            if (row == null || !row.mutationReady() || row.state().ground() == null) return Optional.empty();
+            if (portableWitness == null) {
+                return Optional.of(new GroundDamage(row, NativePortableCustody.GroundLossPolicy.GENERIC));
+            }
+            return NativePortableCustody.groundLossPolicy(connection, row.state()).map(policy -> new GroundDamage(row, policy));
+        }));
+    }
+
     public boolean requiresPickupEffectFence(){return portableWitness!=null;}
 
     /** Durably leave the recoverable phase before giving a native pickup effect authority. */

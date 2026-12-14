@@ -2,6 +2,7 @@ package com.ninja6.infernolantern.item;
 
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.*;
+import com.ninja6.infernolantern.repository.NativePortableCustody.GroundLossPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -189,23 +190,43 @@ class ItemLifecycleTest {
 
         var pending = new PaperGroundItems.DamageSequence(5);
         pending.add(1, "damage-BLOCK_EXPLOSION", true);
-        assertNull(pending.lethal());
-        assertEquals(4, pending.remainingHealth());
+        assertNull(pending.result(GroundLossPolicy.NATIVE_BLAST).lethal());
+        assertEquals(4, pending.result(GroundLossPolicy.NATIVE_BLAST).remainingHealth());
         pending.add(5, "damage-ENTITY_EXPLOSION", true);
         pending.add(6, "damage-LAVA", true);
 
         assertTrue(pending.matches(5));
         assertFalse(pending.matches(4));
-        assertEquals(4, pending.remainingHealth());
-        assertEquals(new PaperGroundItems.LethalDamage("damage-ENTITY_EXPLOSION", true), pending.lethal());
+        var result = pending.result(GroundLossPolicy.NATIVE_BLAST);
+        assertEquals(4, result.remainingHealth());
+        assertEquals(new PaperGroundItems.LethalDamage("damage-ENTITY_EXPLOSION", true), result.lethal());
         var moved = new WorldScheduler.Anchor(world, 1, 0);
         var loss = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token(2), 1, entity,
-                moved, null, new Document(1, pending.lethal().cause()));
+                moved, null, new Document(1, result.lethal().cause()));
         scheduler.anchors.clear();
         assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
         assertEquals(List.of(moved, moved), scheduler.anchors);
         assertEquals(Form.LOST, current().state().tower().form());
         assertEquals(2, physicalEffects.get());
+    }
+
+    @Test
+    void onlyTheExactDeliveryPolicyCanMakeQueuedDamageLethal() {
+        var pending = new PaperGroundItems.DamageSequence(5);
+        pending.add(4, "damage-BLOCK_EXPLOSION", true);
+        pending.add(1, "damage-CONTACT", false);
+        pending.add(5, "damage-ENTITY_EXPLOSION", true);
+        pending.add(5, "damage-LAVA", true);
+
+        assertEquals(new PaperGroundItems.DamageResult(1,
+                        new PaperGroundItems.LethalDamage("damage-CONTACT", false)),
+                pending.result(GroundLossPolicy.GENERIC));
+        assertEquals(new PaperGroundItems.DamageResult(1,
+                        new PaperGroundItems.LethalDamage("damage-LAVA", true)),
+                pending.result(GroundLossPolicy.NATIVE_STRUCTURE));
+        assertEquals(new PaperGroundItems.DamageResult(1,
+                        new PaperGroundItems.LethalDamage("damage-ENTITY_EXPLOSION", true)),
+                pending.result(GroundLossPolicy.NATIVE_BLAST));
     }
 
     @ParameterizedTest

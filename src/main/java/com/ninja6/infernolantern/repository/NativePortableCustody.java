@@ -290,19 +290,33 @@ public final class NativePortableCustody {
         }
     }
 
+    public enum GroundLossPolicy {
+        GENERIC, NATIVE_STRUCTURE, NATIVE_BLAST;
+
+        public boolean permits(String cause) {
+            return switch (this) {
+                case GENERIC -> cause.equals("despawn") || cause.matches("damage-[A-Z_]+");
+                case NATIVE_STRUCTURE -> GROUND_LOSS_CAUSES.contains(cause);
+                case NATIVE_BLAST -> GROUND_LOSS_CAUSES.contains(cause) || BLAST_GROUND_LOSS_CAUSES.contains(cause);
+            };
+        }
+    }
+
     private static boolean admitsGroundLoss(Connection connection, Intent intent, State before,
                                             RecoveryEnvelope.Context recipe) throws Exception {
-        var ground = before.ground();
         var cause = recipe.original();
-        if (!"active".equals(ground.status())
-                || cause.version() != 1
-                || !intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))) return false;
+        return cause.version() == 1 && intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))
+                && groundLossPolicy(connection, before).filter(policy -> policy.permits(cause.content())).isPresent();
+    }
+
+    static Optional<GroundLossPolicy> groundLossPolicy(Connection connection, State before) throws Exception {
+        var ground = before.ground();
+        if (ground == null || !"active".equals(ground.status())) return Optional.empty();
         var breaking = SqliteRepository.loadOperation(connection, ground.deliveryOperation());
-        return breaking != null && breaking.phase() == Phase.COMPLETE && breaking.rowVersion() == 2
-                && isGroundExit(breaking.intent().kind()) && VERIFIED_STRUCTURE.equals(breaking.evidence())
-                && (GROUND_LOSS_CAUSES.contains(cause.content()) || isBlast(breaking.intent().kind())
-                        && BLAST_GROUND_LOSS_CAUSES.contains(cause.content()))
-                && before.equals(breaking.intent().after());
+        if (breaking == null || breaking.phase() != Phase.COMPLETE || breaking.rowVersion() != 2
+                || !isGroundExit(breaking.intent().kind()) || !VERIFIED_STRUCTURE.equals(breaking.evidence())
+                || !before.equals(breaking.intent().after())) return Optional.empty();
+        return Optional.of(isBlast(breaking.intent().kind()) ? GroundLossPolicy.NATIVE_BLAST : GroundLossPolicy.NATIVE_STRUCTURE);
     }
 
     private static boolean isGroundExit(String kind) {

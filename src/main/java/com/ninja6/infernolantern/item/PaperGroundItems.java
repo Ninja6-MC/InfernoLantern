@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.item;
 
 import com.ninja6.infernolantern.repository.*;
+import com.ninja6.infernolantern.repository.NativePortableCustody.GroundLossPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.bukkit.*;
 import org.bukkit.entity.*;
@@ -319,10 +320,8 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         if (heat && policy(token.get()).survivesFireAndLava()) return;
         boolean observedDamage = heat || kind == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION
                 || kind == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION;
-        if (observedDamage || damageReads.containsKey(item.getUniqueId())) {
+        if (observedDamage || damageReads.containsKey(item.getUniqueId()) || damage >= item.getHealth()) {
             queueDamage(item, token.get(), damage, cause, observedDamage);
-        } else if (damage >= item.getHealth()) {
-            lose(item, token.get(), cause);
         } else {
             item.setHealth(Math.max(1, item.getHealth() - (int) Math.ceil(damage)));
         }
@@ -334,26 +333,32 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
 
     record LethalDamage(String cause, boolean observed) {}
 
-    /** Fold distinct owner callbacks in order without storing an unbounded list of small hits. */
+    record DamageResult(int remainingHealth, LethalDamage lethal) {
+        DamageResult add(double damage, String cause, boolean observed, GroundLossPolicy policy) {
+            if (lethal != null) return this;
+            if (damage >= remainingHealth) {
+                return policy.permits(cause) ? new DamageResult(remainingHealth, new LethalDamage(cause, observed)) : this;
+            }
+            return new DamageResult(Math.max(1, remainingHealth - (int) Math.ceil(damage)), null);
+        }
+    }
+
+    /** Fold callbacks under each possible durable policy until the exact receipt is known. */
     static final class DamageSequence {
         private final int startingHealth;
-        private int remainingHealth;
-        private LethalDamage lethal;
+        private final Map<GroundLossPolicy, DamageResult> results = new EnumMap<>(GroundLossPolicy.class);
 
         DamageSequence(int startingHealth) {
             this.startingHealth = startingHealth;
-            this.remainingHealth = startingHealth;
+            for (var policy : GroundLossPolicy.values()) results.put(policy, new DamageResult(startingHealth, null));
         }
 
         void add(double damage, String cause, boolean observed) {
-            if (lethal != null) return;
-            if (damage >= remainingHealth) lethal = new LethalDamage(cause, observed);
-            else remainingHealth = Math.max(1, remainingHealth - (int) Math.ceil(damage));
+            results.replaceAll((policy, result) -> result.add(damage, cause, observed, policy));
         }
 
         boolean matches(int currentHealth) { return currentHealth == startingHealth; }
-        int remainingHealth() { return remainingHealth; }
-        LethalDamage lethal() { return lethal; }
+        DamageResult result(GroundLossPolicy policy) { return results.get(policy); }
     }
 
     private record PendingDamage(Item item, ItemToken token, UUID world, byte[] bytes, DamageSequence damage) {
@@ -375,7 +380,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
                 new DamageSequence(item.getHealth()));
         request.damage().add(damage, cause, observedDamage);
         damageReads.put(id, request);
-        repository.tower(token.tower()).whenComplete((found, failure) -> {
+        repository.groundDamage(token.tower()).whenComplete((found, failure) -> {
             if (!plugin.isEnabled()) return;
             Bukkit.getScheduler().runTask(plugin, () -> {
                 if (!damageReads.remove(id, request)) return;
@@ -383,11 +388,11 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
                 if (closed || failure != null || !request.matches(item, token)
                         || !request.damage().matches(item.getHealth())) return;
                 var current = anchor(item);
-                if (found.filter(TowerSnapshot::mutationReady).filter(row ->
-                        matchesGround(item, token, row.state(), current)).isEmpty()) return;
-                var sequence = request.damage();
-                if (item.getHealth() != sequence.remainingHealth()) item.setHealth(sequence.remainingHealth());
-                var lethal = sequence.lethal();
+                var ground = found.filter(read -> matchesGround(item, token, read.tower().state(), current)).orElse(null);
+                if (ground == null) return;
+                var result = request.damage().result(ground.policy());
+                if (item.getHealth() != result.remainingHealth()) item.setHealth(result.remainingHealth());
+                var lethal = result.lethal();
                 if (lethal != null) lose(item, token, lethal.cause(), current, lethal.observed());
             });
         });

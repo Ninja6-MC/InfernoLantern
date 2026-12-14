@@ -9,6 +9,7 @@ import com.ninja6.infernolantern.repair.RepairService;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
+import com.ninja6.infernolantern.repository.NativePortableCustody.GroundLossPolicy;
 import com.ninja6.infernolantern.repository.RepairPayment;
 import com.ninja6.infernolantern.repository.RepairPayment.SaveEvidence;
 import com.ninja6.infernolantern.repository.RepairPayment.SaveStage;
@@ -375,7 +376,9 @@ class NativePortableCustodyTest {
             completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
             finishRepair(repo, towerId, false, true);
             completeNativeStructure(repo, nativeBlastIntent(repo, get(repo.tower(towerId)).orElseThrow()));
-            var ground = get(repo.tower(towerId)).orElseThrow().state();
+            var custody = get(repo.groundDamage(towerId)).orElseThrow();
+            assertEquals(GroundLossPolicy.NATIVE_BLAST, custody.policy());
+            var ground = custody.tower().state();
             var present = new AtomicBoolean(true);
             var loss = lossRequest(ground.tower(), ground.ground().entity(), anchor(position), "damage-ENTITY_EXPLOSION");
             var effects = new ItemLifecycle.Effects() {
@@ -1679,7 +1682,9 @@ class NativePortableCustodyTest {
         var repo = open(file, checkpoint -> checkpoint.dropped() != null);
         var owner = new Owner();
         try (var lifecycle = new ItemLifecycle(repo, owner)) {
-            var settled = get(repo.tower(delivery.tower())).orElseThrow();
+            var custody = get(repo.groundDamage(delivery.tower())).orElseThrow();
+            assertEquals(GroundLossPolicy.NATIVE_STRUCTURE, custody.policy());
+            var settled = custody.tower();
             var tower = settled.state().tower();
             UUID drop = settled.state().ground().entity();
             var present = new AtomicBoolean(true);
