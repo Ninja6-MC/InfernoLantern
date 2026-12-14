@@ -284,6 +284,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             var admission = source.authorize(exact);
             if (admission == null || !healthAllowed(work, exact.state(), PaperNativeAccess.Action.DAMAGE, false)
                     || !intact(work.world(), exact, null)) return null;
+            repairView.invalidate(tower.id());
+            if (!healthCurrent(work) || !intact(work.world(), exact, null)) return null;
             var permit = admission.permit();
             return new TowerHealth.Admission(permit == null ? work.lifetime() : CommitPermit.allOf(permit, work.lifetime()));
         }, UUID.randomUUID(), defeated -> defeatEffects(work, settings, defeated))
@@ -546,23 +548,29 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private boolean canInspectRepair(OverrideSessions.Session actor, CatalogService.Snapshot settings,
                                      TowerSnapshot row, Cell base) {
         var tower = row.state().tower();
-        if (tower.form() != Form.COMPACT || !observed(base, row)) return false;
+        if (!observed(base, row)) return false;
         return access.repair(actor, settings, row, tower.deploymentRevision(), System.currentTimeMillis(),
                 repairProtection(base, row)).allowed();
     }
 
     private Optional<RepairService.Access> authorizeRepair(OverrideSessions.Session actor,
             CatalogService.Snapshot settings, TowerSnapshot row, Cell base, CommitPermit menu) {
-        if (row.state().tower().form() != Form.COMPACT) return Optional.empty();
-        // A compact structure runs neither combat nor defence. The exact row and
-        // revision must remain current until this menu's authority is revoked.
-        return access.repairAccess(actor, settings, row, System.currentTimeMillis(), repairProtection(base, row), () -> menu);
+        // Native incoming damage revokes this menu before mutating HP. There is no
+        // native outgoing attack route; a future router must supply its own idle permit.
+        return access.repairAccess(actor, settings, row, System.currentTimeMillis(), repairProtection(base, row),
+                () -> moving.contains(row.state().tower().id()) ? null : menu);
     }
 
     private PaperNativeAccess.PhysicalAccess repairProtection(Cell base, TowerSnapshot row) {
-        return (player, action, state, position, restoring) -> repairBaseAvailable(player, base, row)
+        return (player, action, state, position, restoring) -> repairGeometryAvailable(player, base, row)
                 && protection.allowed(player, action, state, position, restoring)
-                && repairBaseAvailable(player, base, row);
+                && repairGeometryAvailable(player, base, row);
+    }
+
+    private boolean repairGeometryAvailable(Player player, Cell base, TowerSnapshot row) {
+        var tower = row.state().tower();
+        return repairBaseAvailable(player, base, row) && !moving.contains(tower.id()) && !lightWork.containsKey(tower.id())
+                && (tower.form() == Form.COMPACT || tower.hp() > 0) && intact(player.getWorld(), row, null);
     }
 
     private boolean repairBaseAvailable(Player player, Cell base, TowerSnapshot row) {

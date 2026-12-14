@@ -232,7 +232,7 @@ the store for review. The compact runtime can
 [roll back one interrupted pickup](RECONCILIATION.md#native-compact-pickup-interrupted-before-effects)
 when the original drop and empty destination are still independently verified.
 It can also release an unarmed repair reservation after verifying the source
-checkpoint and compact custody. A [matching saved repair remainder](RECONCILIATION.md#native-compact-repair-recovery-matrix)
+checkpoint and placed custody. A [matching saved repair remainder](RECONCILIATION.md#native-repair-recovery-matrix)
 is diagnostic only. The runtime keeps that repair on hold for review.
 Right-click an expanded base to open its controls. Light and defence preferences
 are independent and unavailable actions are hidden. Compact bases emit no light.
@@ -257,7 +257,7 @@ light write remains on hold for recovery evidence.
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
 | Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
 | Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. Combat, blasts and further piston integration remain pending. |
-| Repair, health view and campaign awards | One Java campaign award and compact repair are supported. Payment requires an exclusive slot lease. Expanded repair remains pending. |
+| Repair, health view and campaign awards | One Java campaign award and witnessed compact or expanded repair are available. Payment requires an exclusive slot lease. Live provider and client acceptance remain pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
 
