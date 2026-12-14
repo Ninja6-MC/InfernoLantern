@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.catalog;
 
+import com.ninja6.infernolantern.health.TowerHealth;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.prototype.PrototypeLedger.CleanupInspection;
 import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
@@ -17,6 +18,7 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
 import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
+import com.ninja6.infernolantern.structure.StructureLifecycle;
 import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -821,15 +823,129 @@ class NativePortableCustodyTest {
         }
     }
 
+    @Test void expandedRepairAndAttackCoolingSurviveRestartAndTransfer() throws Exception {
+        var file = directory.resolve("expanded-repair.db");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        UUID towerId;
+        TowerSnapshot repaired;
+        try {
+            towerId = awardForRepair(repo, 1, 20).tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, false);
+            completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", false));
+            var deployed = get(repo.tower(towerId)).orElseThrow();
+            var cooled = get(repo.recordRepairCooling(1, deployed, 10, permit()));
+            var extended = get(repo.recordRepairCooling(1, cooled, 12, permit()));
+            assertEquals(32, extended.state().tower().repairAfter());
+            assertEquals(deployed.rowVersion() + 2, extended.rowVersion());
+
+            assertThrows(ExecutionException.class, () -> beginRepair(repo, towerId, 31));
+            assertEquals(PaymentPhase.COMMITTED, finishRepair(repo, towerId, false, false, 32).payment());
+            assertEquals(PaymentPhase.REFUNDED, finishRepair(repo, towerId, true, true, 33).payment());
+            repaired = get(repo.tower(towerId)).orElseThrow();
+            assertEquals(6, repaired.state().tower().hp());
+            assertEquals(ACTOR, repaired.state().tower().controller());
+            assertEquals(32, repaired.state().tower().repairAfter());
+            assertEquals(deployed.state().components(), repaired.state().components());
+        } finally {
+            get(repo.closeAsync());
+        }
+        try (var reader = SqliteTestConnections.open(file); var sql = reader.createStatement();
+             var rows = sql.executeQuery("SELECT row_version FROM operations WHERE kind='catalog-repair-cooling'")) {
+            assertTrue(rows.next());
+            assertEquals(1, rows.getLong(1));
+            assertFalse(rows.next());
+        }
+
+        var resumed = open(file, saved -> saved.tower().equals(repaired) && saved.placed() != null);
+        try {
+            completeNativeStructure(resumed, expandedIntent(resumed, towerId, "COMPACT", false));
+            completeNativeStructure(resumed, nativeBreakIntent(resumed, towerId));
+            pickUp(resumed, towerId, position, GROUND, 4);
+        } finally {
+            get(resumed.closeAsync());
+        }
+        get(open(file, saved -> {
+            var tower = saved.tower().state().tower();
+            return saved.retrieved() && tower.form() == Form.PORTABLE && tower.hp() == 6
+                    && tower.repairAfter() == 32 && tower.expandAfter() == 60_100;
+        }).closeAsync());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expandedRepairRestartOnlyReleasesAnIndependentlyMatchedUnarmedIntent(boolean debited) throws Exception {
+        var file = directory.resolve("expanded-interrupted-repair.db");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        Operation pending;
+        try {
+            var tower = awardForRepair(repo, 1).tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, tower, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, tower, false, false);
+            completeNativeStructure(repo, expandedIntent(repo, tower, "EXPAND", false));
+            var unarmed = beginRepair(repo, tower);
+            if (debited) {
+                var armed = get(repo.armNativeRepairDebit(unarmed, permit()));
+                pending = get(repo.advanceOperation(armed.intent().id(), armed.rowVersion(), Phase.INTENT,
+                        Phase.EFFECTS_APPLIED, "Observed debit"));
+            } else {
+                pending = unarmed;
+            }
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checked = new AtomicBoolean();
+        var witness = new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint saved) {
+                assertEquals(pending, saved.interruptedRepair().operation());
+                assertEquals(debited, saved.interruptedRepair().debitObserved());
+                assertEquals(pending.before(), saved.tower().state());
+                assertEquals(Form.EXPANDED, saved.placed().current().intent().after().tower().form());
+                return true;
+            }
+
+            @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint saved) {
+                return checked.compareAndSet(false, true);
+            }
+        };
+        if (debited) {
+            assertPreservedHold(file, witness, NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
+        } else {
+            var recovered = open(file, witness);
+            try {
+                var rollback = get(recovered.operation(pending.intent().id())).orElseThrow();
+                assertEquals(Phase.ROLLED_BACK, rollback.phase());
+                assertEquals(PaymentPhase.REFUNDED, get(recovered.escrow(pending.intent().id())).orElseThrow().payment());
+                var saved = get(recovered.tower(pending.intent().towerId())).orElseThrow();
+                assertEquals(pending.before(), saved.state());
+                assertTrue(saved.mutationReady());
+            } finally {
+                get(recovered.closeAsync());
+            }
+            get(open(file, saved -> saved.interruptedRepair() == null && saved.tower().state().equals(pending.before()))
+                    .closeAsync());
+        }
+        assertTrue(checked.get());
+    }
+
     private static final class RepairSlot implements RepairService.Inventory {
         private final Owner owner;
         private final CommitPermit slot = permit();
         private final List<SaveStage> saves = new ArrayList<>();
+        private final CompletableFuture<Optional<String>> debitCheckpoint;
         private ResourceBytes live = PAYMENT.before();
         private ResourceBytes saved;
         private int debits;
 
-        RepairSlot(Owner owner) { this.owner = owner; }
+        RepairSlot(Owner owner) { this(owner, null); }
+
+        RepairSlot(Owner owner, CompletableFuture<Optional<String>> debitCheckpoint) {
+            this.owner = owner;
+            this.debitCheckpoint = debitCheckpoint;
+        }
 
         @Override public String resource() { return PAYMENT.resource(); }
         @Override public int offered() { return PAYMENT.items(); }
@@ -854,20 +970,103 @@ class NativePortableCustodyTest {
             owner.assertOwner();
             saves.add(stage);
             saved = live;
+            if (stage == SaveStage.DEBIT && debitCheckpoint != null) return debitCheckpoint;
             return CompletableFuture.completedFuture(Optional.of(debitMatches(payment) ? REPAIR_DEBIT : REPAIR_BEFORE));
         }
         @Override public void release() { slot.revoke(); }
     }
 
     private static TowerSnapshot placeRepairTarget(SqliteRepository repo, CatalogService catalog) throws Exception {
+        return placeRepairTarget(repo, catalog, 50, 0);
+    }
+
+    private static TowerSnapshot placeRepairTarget(SqliteRepository repo, CatalogService catalog, int threshold,
+                                                    int cooling) throws Exception {
         var variant = variant();
-        variant.put("repair", Map.of("resources", Map.of(PAYMENT.resource(), 3), "cooling-ms", 0));
+        variant.put("expansion-hp-percent", threshold);
+        variant.put("repair", Map.of("resources", Map.of(PAYMENT.resource(), 3), "cooling-ms", cooling));
         var settings = get(catalog.reload(config(Map.of("test", variant)))).snapshot();
         var progress = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, settings.revision(), permit()));
         var tower = deliver(repo, progress, true).tower();
         completeNativeStructure(repo,
-                nativePlacementIntent(repo, tower, new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+                nativePlacementIntent(repo, tower, new Position(WORLD, 4, 70, 4, "NORTH"), ACTIVE, ACTOR, 0));
         return get(repo.tower(tower)).orElseThrow();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void authorizedDamageWaitsForTheExactRepairWhenTheDebitSaveIsPaused(boolean witnessed) throws Exception {
+        var file = directory.resolve("damage-during-repair.db");
+        var owner = new Owner();
+        var repo = open(file, saved -> fail("Initial store"));
+        var catalog = new CatalogService(repo, owner, definition -> {}, published -> CompletableFuture.completedFuture(null));
+        var debitCheckpoint = new CompletableFuture<Optional<String>>();
+        var inventory = new RepairSlot(owner, debitCheckpoint);
+        TowerSnapshot settled = null;
+        try {
+            var compact = placeRepairTarget(repo, catalog, 1, 20);
+            var tower = compact.state().tower().id();
+            finishRepair(repo, tower, false, false);
+            completeNativeStructure(repo, expandedIntent(repo, tower, "EXPAND", false));
+            var before = get(repo.tower(tower)).orElseThrow();
+            var settings = catalog.current().orElseThrow();
+            var repair = new RepairService(repo, catalog, owner, () -> 1);
+            var preview = owner.drain(repair.preview(settings, before, inventory,
+                    (observed, now) -> new RepairService.Authorization(ACTOR, SESSION, permit()))).orElseThrow();
+            var confirmation = preview.confirm();
+            while (!inventory.saves.contains(SaveStage.DEBIT)) {
+                owner.await();
+                owner.run();
+            }
+
+            var row = get(repo.tower(tower)).orElseThrow();
+            assertEquals(preview.operation(), row.activeOperation());
+            assertEquals(Phase.EFFECTS_APPLIED, get(repo.operation(preview.operation())).orElseThrow().phase());
+            assertFalse(preview.addresses(new TowerSnapshot(row.state(), row.rowVersion(), UUID.randomUUID())));
+            assertTrue(preview.addresses(row));
+            assertTrue(preview.addresses(before));
+            var health = new TowerHealth(repo, catalog, owner, new StructureLifecycle(repo, owner), () -> 1_000);
+            var hit = preview.interruptForDamage(row).thenCompose(ready -> health.damageAt(settings, ready,
+                    new TowerHealth.Damage(1, 0), exact -> new TowerHealth.Admission(permit()), UUID.randomUUID(),
+                    zero -> fail("A nonlethal hit should not compact"), 40));
+            assertFalse(hit.isDone());
+            assertEquals(PAYMENT.remainder(), inventory.live);
+            assertEquals(PAYMENT.remainder(), inventory.saved);
+            assertEquals(row, get(repo.tower(tower)).orElseThrow());
+
+            debitCheckpoint.complete(witnessed ? Optional.of(REPAIR_DEBIT) : Optional.empty());
+            var outcome = owner.drain(confirmation);
+            if (witnessed) {
+                assertEquals(RepairService.Outcome.RESTORED, outcome);
+                settled = owner.drain(hit).settled();
+                assertEquals(before.rowVersion() + 3, settled.rowVersion());
+                assertEquals(2, settled.state().tower().hp());
+                assertEquals(60, settled.state().tower().repairAfter());
+                assertEquals(PaymentPhase.REFUNDED, get(repo.escrow(preview.operation())).orElseThrow().payment());
+                assertEquals(PAYMENT.before(), inventory.live);
+                assertEquals(PAYMENT.before(), inventory.saved);
+                assertEquals(List.of(SaveStage.BEFORE, SaveStage.DEBIT, SaveStage.RESTORED), inventory.saves);
+            } else {
+                assertEquals(RepairService.Outcome.QUARANTINED, outcome);
+                assertInstanceOf(RepositoryException.Conflict.class,
+                        assertThrows(ExecutionException.class, () -> owner.drain(hit)).getCause());
+                assertEquals(row, get(repo.tower(tower)).orElseThrow());
+                assertEquals(PaymentPhase.RESERVED, get(repo.escrow(preview.operation())).orElseThrow().payment());
+                assertEquals(PAYMENT.remainder(), inventory.live);
+                assertEquals(PAYMENT.remainder(), inventory.saved);
+            }
+            assertEquals(1, inventory.debits);
+        } finally {
+            catalog.close();
+            get(repo.closeAsync());
+        }
+        if (witnessed) {
+            var exact = settled;
+            get(open(file, saved -> saved.tower().equals(exact)).closeAsync());
+        } else {
+            assertPreservedHold(file, saved -> fail("Unproved debit and restoration remain held"),
+                    NativeStartupHold.Reason.PENDING_OPERATIONS);
+        }
     }
 
     @Test void menuCancellationAfterReservationRestoresWithoutDispatchingNativeDebit() throws Exception {
@@ -2215,9 +2414,13 @@ class NativePortableCustodyTest {
     }
 
     private static CampaignDelivery awardForRepair(SqliteRepository repo, int threshold) throws Exception {
+        return awardForRepair(repo, threshold, 0);
+    }
+
+    private static CampaignDelivery awardForRepair(SqliteRepository repo, int threshold, int cooling) throws Exception {
         var variant = variant();
         variant.put("expansion-hp-percent", threshold);
-        variant.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 0));
+        variant.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", cooling));
         var candidate = CatalogConfig.parse(config(Map.of("test", variant)));
         var definition = CatalogCodec.definition(candidate.variants().get("test"));
         var catalog = get(repo.publishCatalog(get(repo.catalog()), CatalogCodec.candidate(candidate),
@@ -2226,14 +2429,23 @@ class NativePortableCustodyTest {
     }
 
     private static Operation beginRepair(SqliteRepository repo, UUID towerId) throws Exception {
+        return beginRepair(repo, towerId, 1);
+    }
+
+    private static Operation beginRepair(SqliteRepository repo, UUID towerId, long now) throws Exception {
         var tower = get(repo.tower(towerId)).orElseThrow();
         var id = UUID.randomUUID();
         var witness = new SaveEvidence(id, 0, PAYMENT, SaveStage.BEFORE, REPAIR_BEFORE);
-        return get(repo.beginWitnessedRepair(id, tower, 1, PAYMENT, 1, permit(), witness));
+        return get(repo.beginWitnessedRepair(id, tower, 1, PAYMENT, now, permit(), witness));
     }
 
     private static Escrow finishRepair(SqliteRepository repo, UUID towerId, boolean restored, boolean debited) throws Exception {
-        var op = beginRepair(repo, towerId);
+        return finishRepair(repo, towerId, restored, debited, 1);
+    }
+
+    private static Escrow finishRepair(SqliteRepository repo, UUID towerId, boolean restored, boolean debited, long now)
+            throws Exception {
+        var op = beginRepair(repo, towerId, now);
         var id = op.intent().id();
         if (!restored || debited) {
             op = get(repo.armNativeRepairDebit(op, permit()));
@@ -2247,7 +2459,7 @@ class NativePortableCustodyTest {
                 () -> get(repo.settleRepair(id, pending.rowVersion(), 1, restored, () -> 1, permit())));
         var witness = new SaveEvidence(id, op.rowVersion(), PAYMENT, restored ? SaveStage.RESTORED : SaveStage.DEBIT,
                 restored ? REPAIR_BEFORE : REPAIR_DEBIT);
-        var terminal = get(repo.settleWitnessedRepair(id, op.rowVersion(), 1, restored, () -> 1, permit(), witness));
+        var terminal = get(repo.settleWitnessedRepair(id, op.rowVersion(), 1, restored, () -> now, permit(), witness));
         assertTrue(terminal.evidence().startsWith(restored ? "repair-native-save-v1:restored:" : "repair-native-save-v1:debit:"));
         return get(repo.escrow(id)).orElseThrow();
     }

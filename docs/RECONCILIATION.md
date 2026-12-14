@@ -62,14 +62,14 @@ interruption in that generation, or missing, altered, duplicate, or
 post-effect evidence, stays on hold. A store with SQLite sidecars also stays
 on hold with those files intact.
 
-## Native compact repair recovery matrix
+## Native repair recovery matrix
 
 Paper can save a debit before the owner rechecks the menu, permissions, protection, combat and slot lease. Closing the menu during that interval can leave exactly the same player file and journal as an outstanding confirmation. A matching remainder therefore cannot authorize HP, a second charge or a refund.
 
 | Last durable evidence | Startup action |
 | --- | --- |
 | SQLite sidecars present | Hold before examining payment evidence. Preserve the database and sidecars together. |
-| Version 4, `INTENT` row 0, unarmed marker, reserved escrow, exact original player checkpoint and compact custody | Recheck under the writer transaction and release the reservation once. Record a rollback without an inventory write or HP change. |
+| Version 4, `INTENT` row 0, unarmed marker, reserved escrow, exact original player checkpoint and placed custody | Recheck under the writer transaction and release the reservation once. Record a rollback without an inventory write or HP change. |
 | Version 4, `INTENT` row 1, armed | Hold. The debit may already have run in memory even if the saved source still matches. |
 | Version 4, `EFFECTS_APPLIED` row 2, exact observed debit marker, reserved escrow and verified custody, saved slot matches the expected remainder | Report the matching remainder and unconfirmed settlement. Keep gameplay on hold and retain the reservation. |
 | Version 4, `RECONCILING` row 3 after an observed debit, saved slot still contains the remainder | Hold the reservation. The inventory may have been restored in memory before Paper saved the change. |

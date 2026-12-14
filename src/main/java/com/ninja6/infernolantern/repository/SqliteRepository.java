@@ -232,8 +232,14 @@ public final class SqliteRepository {
     private static Set<Cell> recoveryFootprint(NativePortableCustody.Checkpoint recovery){
         var placement=recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
         var position=placement.placement().intent().after().tower().position();
-        return Set.of(new Cell(position.world(),position.x(),position.y(),position.z()),
-                new Cell(position.world(),position.x(),Math.addExact(position.y(),1),position.z()));
+        var footprint = new HashSet<Cell>();
+        footprint.add(new Cell(position.world(), position.x(), position.y(), position.z()));
+        footprint.add(new Cell(position.world(), position.x(), Math.addExact(position.y(), 1), position.z()));
+        for (var component : recovery.tower().state().components()) {
+            if (component.kind() == ComponentKind.BLOCK)
+                footprint.add(new Cell(component.world(), component.x(), component.y(), component.z()));
+        }
+        return Set.copyOf(footprint);
     }
 
     private boolean rollbackInterruptedCustody(NativePortableCustody.Checkpoint recovery)throws Exception{
@@ -281,8 +287,9 @@ public final class SqliteRepository {
                         +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
                 RepairPayment.startupRollback(repair.operation(),repair.sourceCheckpoint()),id,RepairPayment.UNARMED)==1,
                 "Startup repair operation CAS lost");
+        validateCells(tower);
         require(update("UPDATE structure_cells SET operation_id=NULL WHERE tower_id=? AND operation_id=?",
-                tower.state().tower().id(),id)==1,"Startup repair reservation CAS lost");
+                tower.state().tower().id(),id)==cells(List.of(tower.state())).size(),"Startup repair reservation CAS lost");
         require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
                 next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),id)==1,"Startup repair tower CAS lost");
     }
@@ -543,20 +550,21 @@ public final class SqliteRepository {
     private void recordNativeMutation(TowerSnapshot old, State state, String kind) throws Exception {
         Tower tower = old.state().tower();
         require(NativePortableCustody.validHealthChange(kind, old.state(), state), "Invalid native health receipt");
-        if (NativePortableCustody.DAMAGE_KIND.equals(kind) && extendNativeDamageReceipt(old, state)) return;
+        if ((NativePortableCustody.DAMAGE_KIND.equals(kind) || NativePortableCustody.REPAIR_COOLING_KIND.equals(kind))
+                && extendNativeHealthReceipt(old, state, kind)) return;
         update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)", UUID.randomUUID(), tower.id(),
                 old.rowVersion(), tower.generation(), tower.deploymentRevision(), kind,
                 SnapshotCodec.encode(old.state()), SnapshotCodec.encode(state), 1,
                 NativePortableCustody.HEALTH_CAPTURE, Phase.COMPLETE.name(), NativePortableCustody.HEALTH_EVIDENCE);
     }
 
-    /** Extend only the contiguous damage interval at the current deployment's journal tail. */
-    private boolean extendNativeDamageReceipt(TowerSnapshot old, State after) throws Exception {
+    /** Extend only a contiguous interval of the same mutation at this deployment's journal tail. */
+    private boolean extendNativeHealthReceipt(TowerSnapshot old, State after, String kind) throws Exception {
         Operation tail;
         try (var query = statement("""
                 SELECT id,kind FROM operations WHERE tower_id=? ORDER BY expected_version DESC LIMIT 1
                 """, old.state().tower().id()); var rows = query.executeQuery()) {
-            if (!rows.next() || !NativePortableCustody.DAMAGE_KIND.equals(rows.getString("kind"))) return false;
+            if (!rows.next() || !kind.equals(rows.getString("kind"))) return false;
             tail = loadOperation(UUID.fromString(rows.getString("id")));
         }
         var intent = tail.intent();
@@ -565,10 +573,10 @@ public final class SqliteRepository {
                         && intent.effects().equals(new Document(1, NativePortableCustody.HEALTH_CAPTURE))
                         && NativePortableCustody.HEALTH_EVIDENCE.equals(tail.evidence())
                         && NativePortableCustody.validHealthChange(intent.kind(), tail.before(), after),
-                "Native damage receipt tail changed");
+                "Native health receipt tail changed");
         require(update("UPDATE operations SET after_state=?,row_version=? WHERE id=? AND phase='COMPLETE' AND row_version=?",
                 SnapshotCodec.encode(after), next(tail.rowVersion()), intent.id(), tail.rowVersion()) == 1,
-                "Native damage receipt CAS lost");
+                "Native health receipt CAS lost");
         return true;
     }
 
@@ -808,6 +816,7 @@ public final class SqliteRepository {
                     RepairPayment.KIND,after,journal);
             Operation admitted=insertIntent(intent,false,catalogRevision,false,escrow);
             insertEscrow(escrow);
+            if (portableWitness != null) NativePortableCustody.requireFileBudget(connection, NativePortableCustody.OPTIONAL_DB_BYTES);
             return admitted;
         },permit));
     }
@@ -931,9 +940,11 @@ public final class SqliteRepository {
                     t.controller(),t.position(),t.light(),t.defence(),t.expandAfter(),until);
             State after=new State(changed,null,expected.state().components());
             long version=next(expected.rowVersion());
+            if (portableWitness != null) recordNativeMutation(expected, after, NativePortableCustody.REPAIR_COOLING_KIND);
             invalidateObservations(t.id());
             require(update("UPDATE towers SET repair_after=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",
                     until,version,t.id(),expected.rowVersion())==1,"Attack cooling CAS lost");
+            if (portableWitness != null) NativePortableCustody.requireFileBudget(connection, NativePortableCustody.HEALTH_DB_BYTES);
             return new TowerSnapshot(after,version,null);
         },permit));
     }

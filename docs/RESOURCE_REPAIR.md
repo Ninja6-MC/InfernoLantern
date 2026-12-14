@@ -1,23 +1,26 @@
 # Resource Repair and Confirmation
 
 Task #17 adds a revision-bound quote, owner-checked payment, durable escrow and
-repair cooling. The Paper storage-slot adapter and native eligibility checks
-are available to the production router. Native compact startup recognizes
-terminal witnessed repair receipts. Authorized Java players can right-click a
-compact base to open private health and repair quote controls. Select an actual
-storage stack and adjust the offered count to see the exact useful cost and
-health gain. With a configured slot lease provider, **Confirm repair** pays the displayed
-quote through the witnessed transaction. A provider refusal leaves the
-resources in player storage. Expanded repair and provider compatibility remain
-under #17.
+repair cooling. Authorized players can right-click a placed base to open its
+private controls. Expanded repair requires the current controller or explicit
+admin override. Select a storage stack and adjust the offered count to see the
+exact useful cost and health gain. **Confirm repair** pays the displayed quote
+through the independently witnessed transaction.
 
 The plugin named by `native-catalog.compact-gameplay.protection-provider`
-must register exactly one `PaperRepairSlotProvider` service to enable compact
-payment. The provider must protect the exact player storage slot from all
-writers and revoke its permit before protection ends. Vanilla event
-cancellation does not cover direct inventory writes by other plugins. A
-provider that cannot establish exclusive access must refuse the lease. Without
-this service the menu provides quotes only.
+must register exactly one `PaperRepairSlotProvider` service to enable payment.
+The provider must protect the exact player storage slot from all writers and
+revoke its permit before protection ends. Vanilla event cancellation does not
+cover direct inventory writes by other plugins. A provider that cannot establish
+exclusive access must refuse the lease. Without this service, the menu shows
+quotes and leaves the inventory untouched.
+
+The menu cancels vanilla inventory changes. A plain left click can select a
+storage slot, adjust the quote, or confirm payment. Drags, shift-clicks, hotbar
+swaps, double-clicks, drops, and creative clone gestures cannot transfer or
+confirm items through it. Closing the menu, teleporting, dying, disconnecting,
+or taking an authorized tower hit revokes the original payment authority.
+A stale tower, deployment, catalog, or source stack requires another quote.
 
 ## Configuration and Quote
 
@@ -110,22 +113,27 @@ of the saved expiry and the current hit's expiry. A deadline beyond the
 representable range saturates at that range's endpoint, so an authorized hit
 still settles. Once repair owns the tower,
 damage and attack-cooling changes cannot mutate that row until settlement.
-Native callers must deny a conflicting damage effect before admission or
-defer its exact authorized receipt until the same deployment can be
-revalidated. A stale revision or duplicate callback must not repeat a hit.
+When an authorized incoming hit addresses an in-flight repair, the native
+router revokes that confirmation and waits for the exact witnessed settlement
+or restoration. Damage and cooling use the resulting ready row and the
+original hit time. An unproved save or changed deployment keeps the hit
+uncommitted. A stale revision or duplicate callback cannot repeat a hit.
 The actual damaging-attack router supplies source and provider authorization
 and coordinates which hits happened. `recordRepairCooling` is the durable
 cooling boundary, not an instruction to refresh cooling for target
 acquisition, a toggle, an idle tick, or a canceled attack. Positive incoming
 damage through the health service uses the configured cooling duration.
-Compaction, transfer and restart preserve the saved deadline.
+Native startup replays attack cooling receipts with exact row-version continuity.
+Compaction, transfer and restart preserve the saved deadline. The native combat
+integration must revoke the shared repair authorization when attack activity
+starts, before it applies any outgoing effect.
 
 ## Recovery Scope and Acceptance
 
-Native compact custody admits repair only through witnessed admission on a
-settled compact tower. A terminal native receipt binds the matched player save
+Native custody admits repair only through witnessed admission on a settled
+compact or positive-HP expanded tower. A terminal native receipt binds the matched player save
 hash, exact version-3 or version-4 escrow journal, both tower snapshots, operation lineage
-and terminal outcome. Startup replays the award, placements, breaks and
+and terminal outcome. Startup replays the award, structure transitions and
 pickups in order. It requires a matching escrow for every repair and
 preserves all fields except HP in a committed repair. A witnessed restoration
 leaves the original state. Generic repair receipts, mismatches, missing or
@@ -141,7 +149,7 @@ The native witness still independently checks the current lantern custody
 and its recorded footprints before admitting the store.
 
 Startup can roll back one final version-4 repair still at the exact unarmed
-intent with a reserved escrow and unchanged compact tower. It checks the
+intent with a reserved escrow and unchanged placed tower. It checks the
 offline contributor's original slot bytes and full player file hash, the
 placer's saved lantern absence and the pinned world footprints. The writer
 repeats the journal and custody checks inside the recovery transaction.
@@ -182,7 +190,7 @@ The escrow stays `RESERVED / NOT_APPLIED` until the refund transaction commits.
 For example, a player who offered two of five ingots can have three saved
 ingots both before restoration and after the live stack returns to five.
 Even a save containing all five can precede the final lease check and receipt.
-All three interruptions retain the [pending operation hold](RECONCILIATION.md#native-compact-repair-recovery-matrix).
+All three interruptions retain the [pending operation hold](RECONCILIATION.md#native-repair-recovery-matrix).
 The saved-remainder diagnostic applies only to the earlier `EFFECTS_APPLIED`
 phase. A successful restoration records `ROLLED_BACK` at row version 4
 and releases the tower without changing HP.
@@ -191,6 +199,8 @@ The local regressions cover decimal and partial quotes, simultaneous
 viewers, cross-tower payer contention, revoked queued commits, exact slot
 restoration, failed database settlement, interrupted state after reopen,
 configured cooling, and use of the Paper adapter and access policy with
-strict API doubles. Production routing still needs Java/Bedrock gesture and
-close tests, real protection integration, and matched player-save failures
-in a disposable environment. Do not infer compatibility from local tests.
+strict API doubles. Expanded regressions cover settled and interrupted
+payments, repeated restart inspection, and cooling across transfer. Live
+acceptance requires Java and Bedrock gesture and close tests, the configured
+provider, and matched player-save failure evidence from a disposable server.
+Bedrock testing follows mixed-client readiness.

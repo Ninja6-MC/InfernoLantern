@@ -42,6 +42,7 @@ public final class NativePortableCustody {
     static final Document SWITCH_CAPTURE = new Document(1, "Atomic native player preference update");
     static final String SWITCH_EVIDENCE = "Exact native player preference committed without world effects";
     static final String DAMAGE_KIND = "catalog-damage";
+    static final String REPAIR_COOLING_KIND = "catalog-repair-cooling";
     static final String MAXIMUM_KIND = "catalog-maximum-hp";
     static final String HEALTH_CAPTURE = "Atomic native tower health update";
     static final String HEALTH_EVIDENCE = "Exact native tower health committed without world effects";
@@ -222,6 +223,9 @@ public final class NativePortableCustody {
         if (DAMAGE_KIND.equals(kind)) {
             if (t.form() != Form.EXPANDED || t.hp() <= 0 || changed.hp() > t.hp()
                     || changed.maximumHp() != t.maximumHp() || changed.repairAfter() < t.repairAfter()) return false;
+        } else if (REPAIR_COOLING_KIND.equals(kind)) {
+            if (t.form() != Form.EXPANDED || t.hp() <= 0 || changed.hp() != t.hp()
+                    || changed.maximumHp() != t.maximumHp() || changed.repairAfter() <= t.repairAfter()) return false;
         } else {
             if (!MAXIMUM_KIND.equals(kind) || (t.form() == Form.LOST && t.generation() != 0)
                     || changed.maximumHp() == t.maximumHp() || changed.hp() != Math.min(t.hp(), changed.maximumHp())
@@ -260,12 +264,16 @@ public final class NativePortableCustody {
 
     /** Called only inside witnessed repair admission, before the matching escrow is inserted. */
     static boolean admitsRepair(Intent intent, State before, Escrow escrow) {
-        return RepairPayment.KIND.equals(intent.kind()) && before.tower().form() == Form.COMPACT
+        return RepairPayment.KIND.equals(intent.kind()) && repairForm(before.tower())
                 && before.tower().generation() > 0
                 && (before.tower().generation() - 1) % COMPACT_CYCLE.size() == 1
                 && RepairPayment.changesOnlyHp(before, intent.after())
                 && intent.effects().version() == RepairPayment.FENCED_VERSION
                 && RepairPayment.witnessedBefore(intent.effects(), escrow) != null;
+    }
+
+    private static boolean repairForm(Tower tower) {
+        return tower.form() == Form.COMPACT || tower.form() == Form.EXPANDED && tower.hp() > 0;
     }
 
     private static long countRepairEscrows(Connection connection) throws SQLException, IOException {
@@ -312,7 +320,7 @@ public final class NativePortableCustody {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
-                      WHERE kind NOT IN (?,?,?,?,?,?,?,?)
+                      WHERE kind NOT IN (?,?,?,?,?,?,?,?,?)
                         AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?) OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, RepairPayment.KIND);
@@ -323,11 +331,12 @@ public final class NativePortableCustody {
             query.setString(6, DAMAGE_KIND);
             query.setString(7, MAXIMUM_KIND);
             query.setString(8, STRUCTURE_DEFEAT);
-            query.setString(9, CampaignDelivery.KIND);
-            query.setString(10, STRUCTURE_EXIT_RECOVER);
-            query.setString(11, ITEM_PICKUP);
-            query.setString(12, PICKUP_ROLLBACK);
-            query.setInt(13, MAX_PHYSICAL_HISTORY);
+            query.setString(9, REPAIR_COOLING_KIND);
+            query.setString(10, CampaignDelivery.KIND);
+            query.setString(11, STRUCTURE_EXIT_RECOVER);
+            query.setString(12, ITEM_PICKUP);
+            query.setString(13, PICKUP_ROLLBACK);
+            query.setInt(14, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -377,7 +386,7 @@ public final class NativePortableCustody {
             towerId = uuid(row, "id");
             Object form = row.getObject("form");
             if (pendingRecovery) {
-                require("GROUND".equals(form) || "COMPACT".equals(form));
+                require("GROUND".equals(form) || "COMPACT".equals(form) || "EXPANDED".equals(form));
                 uuid(row, "active_operation");
             } else {
                 require(("PORTABLE".equals(form) || "LOST".equals(form) || "COMPACT".equals(form) || "EXPANDED".equals(form) || "GROUND".equals(form))
@@ -961,10 +970,13 @@ public final class NativePortableCustody {
                     int step = (int) ((state.tower().generation() - 1) % COMPACT_CYCLE.size());
                     long receiptVersion = integer(rows, "row_version");
                     if (RepairPayment.KIND.equals(rows.getObject("kind"))) {
-                        require(step == 1 && state.tower().form() == Form.COMPACT && ++repairs <= repairEscrows
+                        require(step == 1 && repairForm(state.tower())
+                                && (state.tower().form() == Form.COMPACT || activeExpansion != null)
+                                && ++repairs <= repairEscrows
                                 && tower.state().tower().id().equals(uuid(rows, "tower_id")));
                         int effectsVersion = Math.toIntExact(integer(rows, "effects_version"));
-                        require(effectsVersion == 3 || effectsVersion == RepairPayment.FENCED_VERSION);
+                        require(effectsVersion == RepairPayment.FENCED_VERSION
+                                || effectsVersion == 3 && state.tower().form() == Form.COMPACT);
                         var repair = readOperation(connection, rows, effectsVersion, expectedVersion);
                         require(repair.rowVersion() == receiptVersion && state.equals(repair.before()));
                         if (pendingRecovery && repair.pending()) {
@@ -978,13 +990,14 @@ public final class NativePortableCustody {
                         continue;
                     }
                     String actualKind = text(rows, "kind");
-                    if (DAMAGE_KIND.equals(actualKind) || MAXIMUM_KIND.equals(actualKind)) {
+                    if (DAMAGE_KIND.equals(actualKind) || REPAIR_COOLING_KIND.equals(actualKind)
+                            || MAXIMUM_KIND.equals(actualKind)) {
                         var op = readOperation(connection, rows, 1, expectedVersion);
-                        boolean damage = DAMAGE_KIND.equals(actualKind);
+                        boolean expandedHealth = !MAXIMUM_KIND.equals(actualKind);
                         require(state.equals(op.before()) && op.phase() == Phase.COMPLETE
                                 && op.rowVersion() == receiptVersion && HEALTH_EVIDENCE.equals(op.evidence())
                                 && op.intent().towerId().equals(tower.state().tower().id())
-                                && (damage ? activeExpansion != null : receiptVersion == 0)
+                                && (expandedHealth ? activeExpansion != null : receiptVersion == 0)
                                 && op.intent().effects().equals(new Document(1, HEALTH_CAPTURE))
                                 && validHealthChange(actualKind, state, op.intent().after()));
                         state = op.intent().after();
@@ -1148,7 +1161,7 @@ public final class NativePortableCustody {
                                                 PaymentPhase payment, HpPhase hpPhase) throws Exception {
         var intent = repair.intent();
         var tower = repair.before().tower();
-        require(tower.form() == Form.COMPACT && RepairPayment.changesOnlyHp(repair.before(), intent.after()));
+        require(repairForm(tower) && RepairPayment.changesOnlyHp(repair.before(), intent.after()));
         try (var query = connection.prepareStatement("SELECT operation_id,tower_id,deployment_revision,contributor,"
                 + "resource_format,payment,hp_phase,row_version,payload_version,typeof(resources) AS resource_type,"
                 + "length(resources) AS resource_size,CASE WHEN typeof(resources)='blob' AND length(resources) BETWEEN 1 AND ?"

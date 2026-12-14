@@ -91,6 +91,7 @@ public final class RepairService {
         private final Details details;
         private final CommitPermit menuPermit = new CommitPermit();
         private final AtomicBoolean decided = new AtomicBoolean();
+        private final CompletableFuture<Outcome> completion = new CompletableFuture<>();
 
         private Preview(CatalogService.Snapshot settings, TowerSnapshot observed, Inventory inventory,
                         Access access, RepairPayment payment, Details details) {
@@ -109,14 +110,59 @@ public final class RepairService {
         /** Confirm this exact, displayed cost and gain. One callback can admit an operation. */
         public CompletableFuture<Outcome> confirm() {
             if (!decided.compareAndSet(false,true)) return done(Outcome.REJECTED);
-            return confirmPreview(this).whenComplete((result,failure) -> inventory.release());
+            CompletableFuture.completedFuture(this).thenCompose(RepairService.this::confirmPreview)
+                    .whenComplete((result, failure) -> inventory.release())
+                    .whenComplete((result, failure) -> {
+                        if (failure != null) completion.completeExceptionally(failure);
+                        else completion.complete(result);
+                    });
+            return completion.copy();
         }
 
         /** Close/revoke this menu, including one awaiting database admission. */
         public void cancel() {
             menuPermit.revoke();
-            if (decided.compareAndSet(false,true)) inventory.release();
+            if (decided.compareAndSet(false,true)) {
+                inventory.release();
+                completion.complete(Outcome.REJECTED);
+            }
         }
+
+        /** Both the original ready row and its exact reservation address this confirmation. */
+        public boolean addresses(TowerSnapshot row) {
+            return observed.equals(row) || operation.equals(row.activeOperation())
+                    && row.rowVersion() == Math.incrementExact(observed.rowVersion()) && observed.state().equals(row.state());
+        }
+
+        /** The owner already authorized the hit. Wait for this escrow before returning its exact ready row. */
+        public CompletableFuture<TowerSnapshot> interruptForDamage(TowerSnapshot addressed) {
+            if (!addresses(addressed)) return damageConflict();
+            cancel();
+            long terminalVersion = Math.addExact(observed.rowVersion(), 2);
+            return completion.thenCompose(outcome -> switch (outcome) {
+                case REJECTED -> readyForDamage(observed);
+                case RESTORED -> readyForDamage(new TowerSnapshot(observed.state(), terminalVersion, null));
+                case COMMITTED -> repository.operation(operation).thenCompose(found -> {
+                    var receipt = found.orElse(null);
+                    return receipt != null && receipt.phase() == Phase.COMPLETE
+                            && receipt.intent().expectedRowVersion() == observed.rowVersion()
+                            && receipt.before().equals(observed.state())
+                            ? readyForDamage(new TowerSnapshot(receipt.intent().after(), terminalVersion, null))
+                            : damageConflict();
+                });
+                case QUARANTINED -> damageConflict();
+            });
+        }
+
+        private CompletableFuture<TowerSnapshot> readyForDamage(TowerSnapshot expected) {
+            return repository.tower(expected.state().tower().id()).thenCompose(found ->
+                    found.filter(expected::equals).map(CompletableFuture::completedFuture)
+                            .orElseGet(RepairService::damageConflict));
+        }
+    }
+
+    private static <T> CompletableFuture<T> damageConflict() {
+        return CompletableFuture.failedFuture(new RepositoryException.Conflict("Repair did not release the exact damage target"));
     }
 
     private final SqliteRepository repository;

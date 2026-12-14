@@ -21,6 +21,7 @@ import org.bukkit.World;
 import org.bukkit.WorldBorder;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
+import org.bukkit.event.inventory.ClickType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -46,6 +47,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaperCompactLanternsTest {
     private static final Geometry GEOMETRY = new Geometry("test:compact", "test:expanded", 2, 2, 3, 0, 0, 0);
+
+    @Test void repairControlAllowsOnlyAnUncancelledPlainLeftClick() {
+        for (ClickType click : ClickType.values()) {
+            assertEquals(click == ClickType.LEFT, PaperCompactRepairView.controlClick(false, click), click.name());
+            assertFalse(PaperCompactRepairView.controlClick(true, click), click.name());
+        }
+    }
 
     @Test void healthTargetCanIntersectUpperFootprintButDoesNotSeeThroughBlocks() {
         UUID world = UUID.randomUUID();

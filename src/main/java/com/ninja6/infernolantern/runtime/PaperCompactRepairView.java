@@ -23,11 +23,13 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.InventoryView;
@@ -50,9 +52,9 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int SIZE = 27;
     private static final int HEALTH = 4;
     private static final int RATES = 6;
-    private static final int LESS = 11;
+    private static final int LESS = 10;
     private static final int QUOTE = 13;
-    private static final int MORE = 15;
+    private static final int MORE = 16;
     private static final int PREVIOUS = 19;
     private static final int PAYMENT = 22;
     private static final int LIGHT_SWITCH = 11;
@@ -139,6 +141,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private final Executor io;
     private final Map<UUID, Object> opening = new HashMap<>();
     private final Map<UUID, Menu> menus = new HashMap<>();
+    private final Map<UUID, RepairService.Preview> confirming = new HashMap<>();
     private boolean closed;
 
     PaperCompactRepairView(JavaPlugin plugin, SqliteRepository repository, CatalogService catalog,
@@ -201,7 +204,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         if (!(event.getView().getTopInventory().getHolder(false) instanceof Menu menu)) return;
         boolean denied = event.isCancelled();
         event.setCancelled(true);
-        if (denied || event.getView() != menu.view || event.getClick() != ClickType.LEFT || event.getWhoClicked() != menu.player
+        if (!controlClick(denied, event.getClick()) || event.getView() != menu.view || event.getWhoClicked() != menu.player
                 || !current(menu) || menu.checking) return;
         int raw = event.getRawSlot();
         if (raw == TRANSITION && menu.controls.transition()) {
@@ -258,6 +261,10 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         }));
     }
 
+    static boolean controlClick(boolean cancelled, ClickType click) {
+        return !cancelled && click == ClickType.LEFT;
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST)
     public void drag(InventoryDragEvent event) {
         if (event.getView().getTopInventory().getHolder(false) instanceof Menu) event.setCancelled(true);
@@ -273,10 +280,42 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
 
     @EventHandler
     public void quit(PlayerQuitEvent event) {
-        UUID player = event.getPlayer().getUniqueId();
-        opening.remove(player);
-        var menu = menus.remove(player);
+        revokeViewer(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void death(PlayerDeathEvent event) {
+        revokeViewer(event.getEntity());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void teleport(PlayerTeleportEvent event) {
+        var menu = menus.get(event.getPlayer().getUniqueId());
+        if (menu != null) dismiss(menu);
+        opening.remove(event.getPlayer().getUniqueId());
+    }
+
+    private void revokeViewer(Player player) {
+        UUID id = player.getUniqueId();
+        opening.remove(id);
+        var menu = menus.remove(id);
         if (menu != null) revoke(menu);
+    }
+
+    RepairService.Preview confirming(TowerSnapshot row) {
+        var preview = confirming.get(row.state().tower().id());
+        return preview != null && preview.addresses(row) ? preview : null;
+    }
+
+    void invalidate(UUID tower) {
+        for (Menu menu : List.copyOf(menus.values())) {
+            if (!menu.controls.repair() || !menu.row.state().tower().id().equals(tower)) continue;
+            revoke(menu);
+            menu.checking = true;
+            dispatch(() -> {
+                if (current(menu)) dismiss(menu);
+            });
+        }
     }
 
     private void changeSwitch(Menu menu, Action action) {
@@ -334,15 +373,24 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             finishPayment(menu, RepairService.Outcome.REJECTED);
             return;
         }
+        UUID tower = menu.row.state().tower().id();
+        if (confirming.putIfAbsent(tower, preview) != null) {
+            preview.cancel();
+            finishPayment(menu, RepairService.Outcome.REJECTED);
+            return;
+        }
         menu.preview = preview;
         menu.pendingInventory = null;
-        preview.confirm().whenComplete((outcome, failure) -> dispatch(() ->
-                finishPayment(menu, failure == null ? outcome : RepairService.Outcome.QUARANTINED)));
+        preview.confirm().whenComplete((outcome, failure) -> dispatch(() -> {
+            confirming.remove(tower, preview);
+            finishPayment(menu, failure == null ? outcome : RepairService.Outcome.QUARANTINED);
+        }));
     }
 
     private void finishPayment(Menu menu, RepairService.Outcome outcome) {
-        if (!current(menu)) return;
-        dismiss(menu);
+        if (current(menu)) dismiss(menu);
+        else if (outcome == RepairService.Outcome.REJECTED
+                || !menu.actor.id().equals(sessions.currentSession(menu.player))) return;
         String message = switch (outcome) {
             case COMMITTED -> "Lantern repaired.";
             case QUARANTINED -> "Repair needs review. Do not retry this payment.";
@@ -368,7 +416,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private boolean current(Menu menu) {
         return !closed && menus.get(menu.actor.actor()) == menu
                 && menu.actor.id().equals(sessions.currentSession(menu.player))
-                && menu.view != null && menu.player.getOpenInventory() == menu.view;
+                && menu.base.world().equals(menu.player.getWorld().getUID()) && menu.view != null && menu.player.getOpenInventory() == menu.view;
     }
 
     private void dismiss(Menu menu) {
@@ -508,6 +556,8 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         closed = true;
         opening.clear();
         menus.clear();
+        confirming.values().forEach(RepairService.Preview::cancel);
+        confirming.clear();
         HandlerList.unregisterAll(this);
     }
 }
