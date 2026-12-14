@@ -291,13 +291,14 @@ public final class PaperStructureEffects implements WorldEffects {
         if(dropping){
             Cell base=cell(0,0,0);available(base);
             Location dropLocation = new Location(world(), base.x() + 0.5, base.y() + 0.5, base.z() + 0.5);
-            if (r.action() == Action.BREAK || r.action() == Action.ADMIN_RECOVER) {
-                // Paper pushes a staged item out of a still-solid base even without gravity.
-                Cell headroom = cell(0, 1, 0);
-                available(headroom);
-                if (!air(Bukkit.createBlockData(state(headroom)).getMaterial())) return null;
-                dropLocation.setY(headroom.y() + 0.5);
+            // Paper pushes a staged item out of a still-solid base even without gravity.
+            Cell headroom = cell(0, 1, 0);
+            if (!dropSpace(headroom, r.action() == Action.BLAST)) {
+                if (r.action() != Action.BLAST) return null;
+                headroom = cell(0, 2, 0);
+                if (!dropSpace(headroom, true)) return null;
             }
+            dropLocation.setY(headroom.y() + 0.5);
             ItemToken token=new ItemToken(ItemToken.SCHEMA,before.state().tower().variantId(),r.tower(),Math.incrementExact(r.generation()));
             ItemStack item=identity.create(appearance,token,groundPolicy);
             if(identity.read(item).filter(token::equals).isEmpty())return null;
@@ -312,6 +313,13 @@ public final class PaperStructureEffects implements WorldEffects {
         String evidence=physicalEvidence+";stagedVisuals="+stagedVisuals.stream().map(Entity::getUniqueId).toList()+";stagedGround="+(ground==null?"none":ground.entity());
         preparation=new Preparation(manifest,ground,recoveryEvidence(r,evidence,inventory));return preparation;
     }
+    private boolean dropSpace(Cell target, boolean dryLightAllowed) {
+        if (target.y() >= world().getMaxHeight()) return false;
+        BlockData data = Bukkit.createBlockData(state(target));
+        return air(data.getMaterial()) || dryLightAllowed && data.getMaterial() == Material.LIGHT
+                && data instanceof Waterlogged light && !light.isWaterlogged();
+    }
+
     private static Document recoveryEvidence(Request request,String evidence,RecoveryEnvelope.Inventory inventory){
         String kind=kind(request);
         var payload=new Document(1,evidence);

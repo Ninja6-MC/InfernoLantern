@@ -4,12 +4,15 @@ import com.ninja6.infernolantern.repair.PaperRepairInventory;
 import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
+import com.ninja6.infernolantern.structure.PaperBlastProvider;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.ServicesManager;
 
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /** Resolves an exact service registration from the configured, enabled provider. */
@@ -41,6 +44,20 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
                     && registration == service(PaperNativeAccess.PhysicalAccess.class);
         } catch (RuntimeException unavailable) {
             return false;
+        }
+    }
+
+    public record BlastObservation(PaperBlastProvider.Hit hit, BooleanSupplier registrationCurrent) {}
+
+    public BlastObservation observeBlast(Event explosion, PaperBlastProvider.Target target) {
+        try {
+            var registration = service(PaperBlastProvider.class);
+            if (registration == null) return null;
+            var hit = registration.getProvider().capture(explosion, target);
+            if (hit == null || registration != service(PaperBlastProvider.class)) return null;
+            return new BlastObservation(hit, () -> registration == service(PaperBlastProvider.class));
+        } catch (RuntimeException unavailable) {
+            return null;
         }
     }
 

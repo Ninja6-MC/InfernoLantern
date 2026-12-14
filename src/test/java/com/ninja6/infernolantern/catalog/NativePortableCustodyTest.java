@@ -18,6 +18,7 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
 import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
+import com.ninja6.infernolantern.structure.BlastImpact;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
 import com.ninja6.infernolantern.structure.StructureLifecycle.Policy;
 import org.junit.jupiter.api.Test;
@@ -305,6 +306,134 @@ class NativePortableCustodyTest {
         } finally {
             get(retrieved.closeAsync());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void trustedBlastCompensationThenGroundCustodySurvivesCleanRestart(boolean expanded) throws Exception {
+        var file = directory.resolve("blast.db");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        UUID towerId;
+        Operation blast;
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try {
+            towerId = awardForRepair(repo, 1, 500).tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, true);
+            if (expanded) completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", false));
+            var before = get(repo.tower(towerId)).orElseThrow();
+            var rolled = nativeBlastIntent(repo, before);
+            var admitted = get(repo.beginStructureIntent(rolled, 1));
+            var reconciling = get(repo.advanceOperation(rolled.id(), admitted.rowVersion(), Phase.INTENT,
+                    Phase.RECONCILING, "Exact original structure restored"));
+            get(repo.resolveRollback(rolled.id(), reconciling.rowVersion(), COMPENSATED));
+            var restored = get(repo.tower(towerId)).orElseThrow();
+            assertEquals(before.state(), restored.state());
+            blast = completeNativeStructure(repo, nativeBlastIntent(repo, restored));
+            assertEquals(1, blast.intent().after().tower().hp());
+            assertEquals(expanded ? 60_100 : 0, blast.intent().after().tower().expandAfter());
+            assertEquals(1_500, blast.intent().after().tower().repairAfter());
+            assertNull(blast.intent().after().tower().controller());
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, checkpoint::complete);
+        try {
+            var saved = get(checkpoint);
+            assertEquals(blast, saved.dropped().breaking());
+            assertNull(saved.placed());
+            assertTrue(get(reopened.structureCells(towerId)).isEmpty());
+            pickUp(reopened, towerId, position, GROUND, 4);
+        } finally {
+            get(reopened.closeAsync());
+        }
+
+        var portable = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var retrieved = open(file, portable::complete);
+        try {
+            var saved = get(portable);
+            assertTrue(saved.retrieved());
+            assertEquals(blast, saved.cycles().getFirst().breaking());
+            assertEquals(1, saved.tower().state().tower().hp());
+            assertEquals(towerId, saved.tower().state().tower().id());
+        } finally {
+            get(retrieved.closeAsync());
+        }
+    }
+
+    @Test
+    void laterBlastCanConsumeAnAlreadyPublishedBlastDropWithoutAnotherTower() throws Exception {
+        var file = directory.resolve("chained-blast.db");
+        var position = new Position(WORLD, 4, 70, 4, "NORTH");
+        var owner = new Owner();
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try (var items = new ItemLifecycle(repo, owner)) {
+            var delivered = awardForRepair(repo, 1, 500);
+            UUID towerId = delivered.tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, true);
+            completeNativeStructure(repo, nativeBlastIntent(repo, get(repo.tower(towerId)).orElseThrow()));
+            var ground = get(repo.tower(towerId)).orElseThrow().state();
+            var present = new AtomicBoolean(true);
+            var loss = lossRequest(ground.tower(), ground.ground().entity(), anchor(position), "damage-ENTITY_EXPLOSION");
+            var effects = new ItemLifecycle.Effects() {
+                @Override
+                public boolean apply(ItemLifecycle.Claim claim) {
+                    return present.compareAndSet(true, false);
+                }
+
+                @Override
+                public boolean verify(ItemLifecycle.Claim claim) {
+                    return !present.get();
+                }
+            };
+            assertEquals(ItemLifecycle.Outcome.COMMITTED, owner.drain(items.execute(loss, effects)).outcome());
+            assertEquals(ItemLifecycle.Outcome.COMMITTED, owner.drain(items.execute(loss, effects)).outcome());
+            var lost = get(repo.tower(towerId)).orElseThrow().state();
+            assertEquals(Form.LOST, lost.tower().form());
+            assertNull(lost.ground());
+            assertFalse(present.get());
+            var award = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, 1, permit()));
+            assertEquals(AwardStatus.DELIVERED, award.award().status());
+            assertEquals(List.of(towerId), get(repo.awardTowerIds(award.award().id(), null, 5)));
+        } finally {
+            get(repo.closeAsync());
+        }
+    }
+
+    private static Intent nativeBlastIntent(SqliteRepository repo, TowerSnapshot row) throws Exception {
+        var before = row.state();
+        var tower = before.tower();
+        var anchor = anchor(tower.position());
+        boolean expanded = tower.form() == Form.EXPANDED;
+        String kind = expanded ? STRUCTURE_EXIT_BLAST : STRUCTURE_BLAST;
+        var impact = BlastImpact.respectingProtection(UUID.randomUUID(), anchor.world(), Set.of("cell.0"),
+                2, 1, expanded, 1_000, 500);
+        UUID id = impact.operation(tower.id());
+        var ground = new Ground(UUID.randomUUID(), anchor.world(), anchor.chunkX(), anchor.chunkZ(), id, "active");
+        var dropped = new Tower(tower.id(), tower.variantId(), impact.remainingHp(tower.hp()), tower.maximumHp(),
+                Form.GROUND, tower.generation() + 1, tower.deploymentRevision() + 1, null, null, tower.light(),
+                tower.defence(), tower.expandAfter(), impact.repairAfter(tower));
+        var captured = new LinkedHashMap<Cell, String>();
+        for (var component : before.components()) {
+            if (component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState())) {
+                captured.put(new Cell(component.world(), component.x(), component.y(), component.z()), component.expectedState());
+            }
+        }
+        var stand = before.components().stream().filter(component -> component.kind() == ComponentKind.ENTITY)
+                .findFirst().orElseThrow();
+        long revision = get(repo.catalog()).revision();
+        var evidence = new Document(1, "blast-request:" + id + ":" + tower.id() + ":" + row.rowVersion()
+                + ":" + tower.generation() + ":" + tower.deploymentRevision() + ":" + revision + ":60000\n"
+                + impact.encode() + "\nSource=none;captured=" + captured + ";blocks=[];visualTemplates=[];beforeVisuals=["
+                + stand.entity() + ":" + Base64.getEncoder().encodeToString(HELMET.copy())
+                + "];stagedVisuals=[];stagedGround=" + ground.entity());
+        var effects = expanded ? RecoveryEnvelope.timedStructure(kind, anchor, evidence, 60_000)
+                : RecoveryEnvelope.structure(kind, anchor, evidence, null);
+        return new Intent(id, tower.id(), row.rowVersion(), tower.generation(), tower.deploymentRevision(), kind,
+                new State(dropped, ground, List.of()), effects);
     }
 
     @Test void repeatedCompensatedExitsKeepTheTowerEligibleToRecoverAfterRestart() throws Exception {

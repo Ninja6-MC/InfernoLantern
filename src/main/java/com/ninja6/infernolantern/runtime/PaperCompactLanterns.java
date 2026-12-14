@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.runtime;
 
 import com.ninja6.infernolantern.access.OverrideSessions;
+import com.ninja6.infernolantern.access.PaperNamedProtection;
 import com.ninja6.infernolantern.access.PaperNativeAccess;
 import com.ninja6.infernolantern.award.PaperAwardInventory;
 import com.ninja6.infernolantern.catalog.CatalogConfig;
@@ -29,6 +30,8 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
+import com.ninja6.infernolantern.structure.BlastImpact;
+import com.ninja6.infernolantern.structure.PaperBlastProvider;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
@@ -130,11 +133,12 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final PaperGroundItems ground;
     private final BiPredicate<Player, String> javaReady;
     private final Function<String, PaperAwardInventory.Appearance> appearance;
-    private final PaperNativeAccess.PhysicalAccess protection;
+    private final PaperNamedProtection protection;
     private final Map<Cell, Placed> placed = new HashMap<>();
     private final Map<Cell, Placed> reserved = new HashMap<>();
     private final Set<Cell> changing = new HashSet<>();
     private final Set<UUID> moving = new HashSet<>();
+    private final Set<UUID> pendingBlastReads = new HashSet<>();
     private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved);
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
@@ -145,7 +149,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 CatalogService catalog, OverrideSessions sessions, PaperGroundItems ground,
                                 BiPredicate<Player, String> javaReady,
                                 Function<String, PaperAwardInventory.Appearance> appearance,
-                                PaperNativeAccess.PhysicalAccess protection, BooleanSupplier paymentAvailable,
+                                PaperNamedProtection protection, BooleanSupplier paymentAvailable,
                                 PaperRepairSlotProvider slots, Executor io) {
         this.plugin = Objects.requireNonNull(plugin);
         this.repository = Objects.requireNonNull(repository);
@@ -365,7 +369,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var world = plugin.getServer().getWorld(base.world());
         if (closed || !projected(base, row) || !catalog.isPublished(settings) || world == null
                 || !available(world, tower.position()) || !world.getChunkAt(base.x() >> 4, base.z() >> 4).isEntitiesLoaded()
-                || lightWork.containsKey(tower.id()) || moving.contains(tower.id())) return null;
+                || lightWork.containsKey(tower.id()) || moving.contains(tower.id())
+                || pendingBlastReads.contains(tower.id())) return null;
         var footprint = footprint(Set.of(base, above(base)), projection.footprint(), Set.of());
         if (conflict(footprint, Set.of(), projection)) return null;
         boolean ticket = world.addPluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin);
@@ -740,7 +745,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                            Action action, Placement source, TowerSnapshot expected, CatalogService.Snapshot settings) {
         var previous = placed.get(cell);
         var initial = Set.of(cell, above(cell));
-        if (lightWork.containsKey(tower) || initial.stream().anyMatch(target -> conflict(target, previous))
+        if (lightWork.containsKey(tower) || pendingBlastReads.contains(tower) || initial.stream().anyMatch(target -> conflict(target, previous))
                 || !moving.add(tower)) return false;
         changing.addAll(initial);
         repository.tower(tower).whenComplete((found, failure) -> owner(() -> {
@@ -1050,6 +1055,129 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         event.blockList().removeIf(block -> reserved(cell(block)));
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void observeExplosion(EntityExplodeEvent event) {
+        observeExplosion(event, event.getLocation().getWorld(), event.isCancelled());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void observeExplosion(BlockExplodeEvent event) {
+        observeExplosion(event, event.getBlock().getWorld(), event.isCancelled());
+    }
+
+    private void observeExplosion(Event event, World world, boolean cancelled) {
+        if (closed || world == null) return;
+        requireOwner();
+        var settings = catalog.current().orElse(null);
+        if (settings == null) return;
+        for (var candidate : List.copyOf(placed.entrySet())) {
+            Cell base = candidate.getKey();
+            Placed projection = candidate.getValue();
+            if (!base.world().equals(world.getUID()) || moving.contains(projection.tower())
+                    || pendingBlastReads.contains(projection.tower()) || !world.isChunkLoaded(base.x() >> 4, base.z() >> 4)) continue;
+            var target = new PaperBlastProvider.Target(projection.tower(), projection.revision(),
+                    base, projection.footprint());
+            // The registration captures on this exact callback. The async route can only
+            // publish its staged drop once the owner has returned from native explosion handling.
+            var proof = protection.observeBlast(event, target);
+            if (proof == null || !pendingBlastReads.add(projection.tower())) continue;
+            long time = System.currentTimeMillis();
+            repository.tower(projection.tower()).whenComplete((found, failure) -> owner(() -> {
+                pendingBlastReads.remove(projection.tower());
+                if (failure == null) found.ifPresent(row ->
+                        beginBlast(base, projection, world, settings, row, proof, cancelled, time));
+            }));
+        }
+    }
+
+    private void beginBlast(Cell base, Placed projection, World world, CatalogService.Snapshot settings,
+                            TowerSnapshot row, PaperNamedProtection.BlastObservation proof, boolean cancelled,
+                            long time) {
+        var tower = row.state().tower();
+        var definition = settings.entries().get(tower.variantId());
+        if (placed.get(base) != projection || definition == null || !observed(base, row)
+                || !intact(world, row, null) || !proof.registrationCurrent().getAsBoolean()) return;
+        var exposed = blastComponents(row.state(), proof.hit());
+        if (exposed.isEmpty()) return;
+        var template = appearance.apply(tower.variantId());
+        if (template == null) return;
+        var config = definition.definition();
+        long cooling = config.repair() == null ? 0 : config.repair().coolingMillis();
+        var impact = new BlastImpact(proof.hit().explosion(), base.world(), exposed.keySet(), proof.hit().damage(),
+                proof.hit().multiplier(), proof.hit().respectProtection(), tower.form() == Form.EXPANDED, time, cooling);
+        if (!impact.matches(row.state())) return;
+        var work = acquireHealth(base, row, settings);
+        if (work == null) return;
+        var policy = new StructureLifecycle.Policy(settings.revision(), config.expansionPercent(),
+                config.expansionCooldownMillis(), time, false);
+        var effects = PaperStructureEffects.blast(new PaperStructureEffects.BlastAccess() {
+            @Override
+            public boolean allowed(StructureLifecycle.Request request, State before) {
+                return blastPhysical(work, settings, proof, before, false);
+            }
+
+            @Override
+            public boolean mayRestore(StructureLifecycle.Request request, State before) {
+                return blastPhysical(work, settings, proof, before, true);
+            }
+        }, template.item(), template.ground(), ground);
+        structures.blast(row, policy, impact, effects, (hit, before) -> {
+            if (!blastPhysical(work, settings, proof, before, false)) return null;
+            try {
+                var authority = proof.hit().authority();
+                var decisions = new HashMap<String, BlastImpact.Decision>();
+                exposed.forEach((id, component) -> {
+                    var decision = authority.protection(before, component);
+                    if (decision == null) decision = BlastImpact.Decision.UNKNOWN;
+                    if (cancelled && decision == BlastImpact.Decision.ALLOW) decision = BlastImpact.Decision.DENY;
+                    decisions.put(id, decision);
+                });
+                if (!proof.registrationCurrent().getAsBoolean()) return null;
+                var permit = CommitPermit.allOf(work.lifetime(), authority.permit());
+                return new BlastImpact.Observation(impact, decisions, true, true, permit);
+            } catch (RuntimeException unavailable) {
+                return null;
+            }
+        }).whenComplete((result, failure) -> owner(() -> finishBlast(work, result, failure)));
+    }
+
+    static Map<String, Component> blastComponents(State state, PaperBlastProvider.Hit proof) {
+        var matches = new HashMap<String, Component>();
+        for (var component : state.components()) {
+            boolean exposed = component.kind() == ComponentKind.BLOCK
+                    ? proof.exposedBlocks().contains(new Cell(component.world(), component.x(), component.y(), component.z()))
+                    : proof.exposedEntities().contains(component.entity());
+            if (exposed) matches.put(component.id(), component);
+        }
+        return matches.size() == proof.exposedBlocks().size() + proof.exposedEntities().size()
+                ? Map.copyOf(matches) : Map.of();
+    }
+
+    private boolean blastPhysical(HealthWork work, CatalogService.Snapshot settings,
+                                  PaperNamedProtection.BlastObservation proof, State before, boolean restoring) {
+        try {
+            return healthCurrent(work) && (restoring || catalog.isPublished(settings))
+                    && proof.registrationCurrent().getAsBoolean()
+                    && proof.hit().authority().mayMutate(before, restoring)
+                    && proof.registrationCurrent().getAsBoolean() && healthCurrent(work);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private void finishBlast(HealthWork work, StructureLifecycle.Result result, Throwable failure) {
+        UUID tower = work.projection().tower();
+        if (!healthWork.remove(tower, work)) return;
+        work.release(plugin);
+        if (failure != null || result.outcome() == StructureLifecycle.Outcome.QUARANTINED) {
+            plugin.getLogger().warning("Lantern blast transition requires review.");
+            return;
+        }
+        if (result.outcome() == StructureLifecycle.Outcome.STORAGE_HELD) reportNativeCapacity();
+        if (result.outcome() == StructureLifecycle.Outcome.COMMITTED) publish(work.base(), null);
+        finishMovement(changing, moving, work.footprint(), tower, () -> reconcileDeployed(work.base()));
+    }
+
     private static Cell cell(Block block) {
         return new Cell(block.getWorld().getUID(), block.getX(), block.getY(), block.getZ());
     }
@@ -1079,6 +1207,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         targetHealth.close();
         healthWork.values().forEach(work -> work.release(plugin));
         healthWork.clear();
+        pendingBlastReads.clear();
         structures.close();
         lighting.close();
         var pendingLights = List.copyOf(lightWork.values());

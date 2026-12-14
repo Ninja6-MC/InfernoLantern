@@ -193,7 +193,7 @@ them before awarding the lantern. Startup checks the policy associated with
 existing custody and holds when the configuration differs.
 
 Clean restart admission covers settled compact or expanded placement, a
-settled structure-break or expanded recovery drop, and a portable item in its
+settled structure-break, blast or expanded recovery drop, and a portable item in its
 exact recorded player slot. For a placed lantern, startup checks the
 reservations, recorded footprint and exact saved visual and helmet. The placer’s saved inventory must have no copy of that lantern. The
 startup uses the saved catalog configuration and rechecks the placed evidence
@@ -206,7 +206,8 @@ The recorded chunks must have no duplicate lantern. A drop that reaches its
 despawn event during startup stays held. Pickup uses the existing drop without
 restarting its lifetime, and can return it to verified portable custody.
 After gameplay is ready, normal expiry or permitted lethal heat damage
-journals a loss and consumes the drop. Heat handling checks the current
+journals a loss and consumes the drop. A later lethal blast can also consume a
+settled blast drop. Heat handling checks the current
 drop even if it moved into another loaded chunk in the same world. The
 award remains delivered. A later restart with that recorded loss stays on
 hold for review.
@@ -256,7 +257,7 @@ light write remains on hold for recovery evidence.
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
 | Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
-| Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. Combat, blasts and further piston integration remain pending. |
+| Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. Combat and further piston integration remain pending. Blasts require exact evidence from the configured named provider. |
 | Repair, health view and campaign awards | One Java campaign award and witnessed compact or expanded repair are available. Payment requires an exclusive slot lease. Live provider and client acceptance remain pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
