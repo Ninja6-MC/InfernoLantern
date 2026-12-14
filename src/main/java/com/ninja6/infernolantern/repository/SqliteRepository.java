@@ -461,7 +461,7 @@ public final class SqliteRepository {
             if(expected.revision()==0)update("INSERT INTO catalog_state VALUES(1,?,?,?)",revision,configuration.version(),configuration.content());
             else require(update("UPDATE catalog_state SET revision=?,payload_version=?,configuration=? WHERE singleton=1 AND revision=?",revision,configuration.version(),configuration.content(),expected.revision())==1,"Catalog CAS lost");
             if (portableWitness != null && !configuration.equals(current.configuration())) {
-                requireNativeHeadroom(NativePortableCustody.OPTIONAL_DB_BYTES);
+                NativePortableCustody.requireFileBudget(connection, NativePortableCustody.OPTIONAL_DB_BYTES);
             }
             return loadCatalog();
         },permit));
@@ -513,7 +513,7 @@ public final class SqliteRepository {
                         receipt.effects().content(), Phase.COMPLETE.name(), NativePortableCustody.SWITCH_EVIDENCE);
             }
             writeTower(state,next(expectedVersion),null,false,expectedVersion,null);
-            if (portableWitness != null) requireNativeHeadroom(NativePortableCustody.OPTIONAL_DB_BYTES);
+            if (portableWitness != null) NativePortableCustody.requireFileBudget(connection, NativePortableCustody.OPTIONAL_DB_BYTES);
             return new TowerSnapshot(state,next(expectedVersion),null);
         },permit));
     }
@@ -536,7 +536,7 @@ public final class SqliteRepository {
             invalidateObservations(t.id());
             require(update("UPDATE towers SET hp=?,repair_after=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",
                     changed.hp(),changed.repairAfter(),version,t.id(),expectedVersion)==1,"Damage CAS lost");
-            if (portableWitness != null) requireNativeHeadroom(NativePortableCustody.HEALTH_DB_BYTES);
+            if (portableWitness != null) NativePortableCustody.requireFileBudget(connection, NativePortableCustody.HEALTH_DB_BYTES);
             return new TowerSnapshot(state,version,null);
         },permit));
     }
@@ -570,11 +570,6 @@ public final class SqliteRepository {
                 SnapshotCodec.encode(after), next(tail.rowVersion()), intent.id(), tail.rowVersion()) == 1,
                 "Native damage receipt CAS lost");
         return true;
-    }
-
-    private void requireNativeHeadroom(long maximum) throws Exception {
-        require(NativePortableCustody.withinFileBudget(connection, maximum),
-                "Native journal capacity reached; reserved space remains for defeat and recovery");
     }
 
     public CompletableFuture<TowerSnapshot> createTower(Tower tower){Objects.requireNonNull(tower);return submit(()->transaction(()->{
@@ -763,8 +758,8 @@ public final class SqliteRepository {
         syncCells(intent.towerId(), List.of(tower.state(), intent.after()), intent.id());
         invalidateObservations(intent.towerId());
         require(update("UPDATE towers SET active_operation=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",intent.id(),next(intent.expectedRowVersion()),intent.towerId(),intent.expectedRowVersion())==1,"Intent CAS lost");
-        if (portableWitness != null && NativePortableCustody.optionalWrite(intent, tower.state())) {
-            requireNativeHeadroom(NativePortableCustody.OPTIONAL_DB_BYTES);
+        if (portableWitness != null) {
+            NativePortableCustody.requireFileBudget(connection, NativePortableCustody.admissionBudget(intent, tower.state()));
         }
         return loadOperation(intent.id());
     }

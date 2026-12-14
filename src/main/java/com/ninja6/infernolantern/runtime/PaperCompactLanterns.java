@@ -17,6 +17,7 @@ import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
 import com.ninja6.infernolantern.repair.RepairService;
 import com.ninja6.infernolantern.repository.CommitPermit;
+import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
@@ -136,6 +137,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
     private boolean closed;
+    private boolean capacityReported;
 
     public PaperCompactLanterns(JavaPlugin plugin, SqliteRepository repository, WorldScheduler scheduler,
                                 CatalogService catalog, OverrideSessions sessions, PaperGroundItems ground,
@@ -350,6 +352,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             plugin.getLogger().warning("Lantern health transition requires review.");
             return;
         }
+        if (defeat != null && defeat.outcome() == StructureLifecycle.Outcome.STORAGE_HELD) reportNativeCapacity();
         if (defeat != null && defeat.outcome() == StructureLifecycle.Outcome.COMMITTED) {
             publish(work.base(), new Placed(tower.id(), Form.COMPACT,
                     Math.incrementExact(tower.deploymentRevision()), Set.of(work.base())));
@@ -433,6 +436,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             if (failure != null || outcome == LightReconciler.Outcome.QUARANTINED) {
                 plugin.getLogger().warning("Lantern light reconciliation requires review.");
             }
+            if (outcome == LightReconciler.Outcome.STORAGE_HELD) reportNativeCapacity();
             work.release(plugin);
         }));
         return work.finished();
@@ -724,6 +728,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 reject(player);
                 return;
             }
+            if (result.outcome() == StructureLifecycle.Outcome.STORAGE_HELD) {
+                player.sendMessage(reportNativeCapacity());
+                finishMovement(changing, moving, footprint, tower.id(), () -> reconcileLight(cell));
+                return;
+            }
             if (result.outcome() != StructureLifecycle.Outcome.COMMITTED) {
                 releaseRejected(cell, footprint, tower.id(), player);
                 return;
@@ -898,6 +907,15 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         moving.remove(tower);
         // A reload or chunk admission during movement may have skipped this tower.
         reconcile.run();
+    }
+
+    private String reportNativeCapacity() {
+        String message = RepositoryException.NativeCapacity.MESSAGE;
+        if (!capacityReported) {
+            capacityReported = true;
+            plugin.getLogger().warning(message);
+        }
+        return message;
     }
 
     private static void reject(Player player) {

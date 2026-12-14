@@ -46,9 +46,12 @@ public final class NativePortableCustody {
     static final String HEALTH_CAPTURE = "Atomic native tower health update";
     static final String HEALTH_EVIDENCE = "Exact native tower health committed without world effects";
     // A journal operation can hold two MAX_PAYLOAD states and a MAX_PAYLOAD recipe.
-    // Reserve separate room for the last damage interval and the subsequent physical exits.
+    // Leave room first for damage and fresh exits, then for already admitted settlement
+    // and its exact review hold (two additional snapshots if activation is uncertain).
     static final long OPTIONAL_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 32L * MAX_PAYLOAD;
     static final long HEALTH_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 16L * MAX_PAYLOAD;
+    private static final long FRESH_EXIT_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 8L * MAX_PAYLOAD;
+    private static final long REVIEW_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 4L * MAX_PAYLOAD;
     private static final Set<String> EXPANDED_TRANSITIONS =
             Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT);
     private static final String NO_WRITE = "Dormant award identity retained";
@@ -186,14 +189,19 @@ public final class NativePortableCustody {
                         tower.expandAfter(), tower.repairAfter()), null, before.components()));
     }
 
-    static boolean optionalWrite(Intent intent, State before) {
+    static long admissionBudget(Intent intent, State before) {
         return switch (intent.kind()) {
-            case EXPAND, "structure-place", RepairPayment.KIND, CampaignDelivery.KIND -> true;
+            case EXPAND, "structure-place", RepairPayment.KIND, CampaignDelivery.KIND -> OPTIONAL_DB_BYTES;
             case LightReconciler.KIND -> intent.after().components().stream().anyMatch(component ->
                     component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState())
-                            && !before.components().contains(component));
-            default -> false;
+                            && !before.components().contains(component)) ? OPTIONAL_DB_BYTES : FRESH_EXIT_DB_BYTES;
+            case "structure-activation-review", LightReconciler.REVIEW_KIND -> REVIEW_DB_BYTES;
+            default -> FRESH_EXIT_DB_BYTES;
         };
+    }
+
+    static void requireFileBudget(Connection connection, long maximum) throws SQLException {
+        if (!withinFileBudget(connection, maximum)) throw new RepositoryException.NativeCapacity();
     }
 
     static boolean withinFileBudget(Connection connection, long maximum) throws SQLException {

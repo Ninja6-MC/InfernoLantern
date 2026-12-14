@@ -25,9 +25,12 @@ snapshot remains fixed, its last snapshot advances, and each hit still advances 
 tower row version. A switch, physical change, or cap change ends that interval.
 The native writer checks allocated SQLite pages, including pending WAL changes.
 New expansion, illumination, switch, repair, delivery and catalog writes have a
-224 MiB allowance. Damage can use up to 240 MiB. The remaining space below the
-256 MiB startup ceiling is reserved for physical exits, restoration and recovery.
-A write beyond its allowance rolls back before gaining physical authority.
+224 MiB allowance. Damage can use up to 240 MiB. Each fresh exit or restoration
+attempt must fit within 248 MiB, including retries whose earlier receipts were
+compensated. Matching completion, compensation and review of an admitted operation
+can use the reserve below the 256 MiB startup ceiling. A refused admission rolls
+back its journal writes and discards its unavailable stage. If the server reports a
+capacity hold, preserve the database and inspect the storage before retrying.
 
 Zero HP is durable before world compaction begins. Current capability checks suppress
 defence and lighting at zero. The system-effect adapter reuses the structure journal

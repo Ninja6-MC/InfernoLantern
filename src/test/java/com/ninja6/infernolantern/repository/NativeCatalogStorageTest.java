@@ -56,6 +56,77 @@ class NativeCatalogStorageTest {
         }
     }
 
+    @Test void compensatedExitsStopAtTheFreshLimitAndLeaveRoomForAnExactReview() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID id = UUID.randomUUID();
+        var position = new Position(world, 4, 70, 4, "north");
+        var base = new Component("cell.0", ComponentKind.BLOCK, world, 4, 70, 4,
+                "minecraft:air", "minecraft:iron_block", null, null);
+        var expanded = new State(new Tower(id, "test", 0, 100, Form.EXPANDED, 2, 3, UUID.randomUUID(),
+                position, true, true, 0, 500), null, java.util.List.of(base));
+        var compact = new State(new Tower(id, "test", 0, 100, Form.COMPACT, 2, 4, null,
+                position, true, true, 0, 500), null, java.util.List.of(base));
+        var exit = new Intent(UUID.randomUUID(), id, 5, 2, 3, STRUCTURE_DEFEAT, compact, new Document(1, "fixture"));
+        var review = new Intent(UUID.randomUUID(), id, 7, 2, 4, "structure-activation-review", compact,
+                new Document(1, "fixture"));
+        long exitBudget = NativePortableCustody.admissionBudget(exit, expanded);
+        long reviewBudget = NativePortableCustody.admissionBudget(review, compact);
+        assertEquals(248L * MAX_PAYLOAD, exitBudget);
+        assertEquals(252L * MAX_PAYLOAD, reviewBudget);
+        for (String kind : java.util.List.of(STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, "structure-break",
+                "item-pickup", "item-loss")) {
+            var attempt = new Intent(UUID.randomUUID(), id, 5, 2, 3, kind, compact, new Document(1, "fixture"));
+            assertEquals(exitBudget, NativePortableCustody.admissionBudget(attempt, expanded));
+        }
+
+        var file = data.resolve("compensated-exits.db");
+        try (var connection = PrivateSqlite.open(file); var sql = connection.createStatement()) {
+            sql.execute("PRAGMA journal_mode=WAL");
+            sql.execute("PRAGMA wal_autocheckpoint=0");
+            sql.execute("CREATE TABLE fixture (payload BLOB, phase TEXT NOT NULL)");
+            sql.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            long originalBytes = Files.size(file);
+            long scaledExit = originalBytes + (exitBudget - 224L * MAX_PAYLOAD) / 512;
+            long scaledReview = originalBytes + (reviewBudget - 224L * MAX_PAYLOAD) / 512;
+            long scaledStartup = originalBytes + (NativeReservationSnapshot.MAX_DATABASE_BYTES - 224L * MAX_PAYLOAD) / 512;
+            int compensated = 0;
+            for (int attempt = 0; attempt < 16; attempt++) {
+                sql.execute("BEGIN IMMEDIATE");
+                sql.execute("INSERT INTO fixture VALUES (zeroblob(8192), 'INTENT')");
+                try {
+                    NativePortableCustody.requireFileBudget(connection, scaledExit);
+                } catch (RepositoryException.NativeCapacity full) {
+                    sql.execute("ROLLBACK");
+                    break;
+                }
+                sql.execute("UPDATE fixture SET phase='ROLLED_BACK' WHERE phase='INTENT'");
+                sql.execute("COMMIT");
+                compensated++;
+            }
+            assertTrue(compensated >= 2 && compensated < 16);
+
+            for (int retry = 0; retry < 2; retry++) {
+                sql.execute("BEGIN IMMEDIATE");
+                sql.execute("INSERT INTO fixture VALUES (zeroblob(8192), 'INTENT')");
+                var hold = assertThrows(RepositoryException.NativeCapacity.class,
+                        () -> NativePortableCustody.requireFileBudget(connection, scaledExit));
+                assertTrue(hold.getMessage().contains("Preserve the database"));
+                sql.execute("ROLLBACK");
+            }
+            assertEquals(originalBytes, Files.size(file));
+            sql.execute("BEGIN IMMEDIATE");
+            sql.execute("INSERT INTO fixture VALUES (zeroblob(4096), 'RECONCILING')");
+            NativePortableCustody.requireFileBudget(connection, scaledReview);
+            sql.execute("COMMIT");
+            try (var count = sql.executeQuery("SELECT count(*) FROM fixture WHERE phase='ROLLED_BACK'")) {
+                assertTrue(count.next());
+                assertEquals(compensated, count.getInt(1));
+            }
+            sql.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            assertTrue(Files.size(file) <= scaledStartup);
+        }
+    }
+
     @Test void nativeStoreHasOneOwnerAndRefusesLegacyOpen() throws Exception {
         var file = data.resolve("lanterns.db");
         var nativeStore = get(SqliteRepository.openCatalogOnly(file, 8));
