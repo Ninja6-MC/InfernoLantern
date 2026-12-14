@@ -18,6 +18,7 @@ public final class CatalogCodec {
         return encode(version,2,out->writeDefinition(out,definition,version));
     }
     private static int version(Definition definition){
+        if(!definition.blast().equals(BlastPolicy.DEFAULT))return 4;
         if(!definition.fluids().equals(FluidPolicy.DEFAULT))return 3;
         return definition.repair()==null?1:2;
     }
@@ -27,7 +28,7 @@ public final class CatalogCodec {
     private interface Reader<T>{T read(DataInputStream in)throws IOException;}
     private static Document encode(int version,int kind,Writer writer){try{var bytes=new ByteArrayOutputStream();try(var out=new DataOutputStream(bytes)){out.writeInt(0x494C4330+version);out.writeByte(kind);writer.write(out);}return new Document(version,"catalog-v"+version+":"+Base64.getEncoder().encodeToString(bytes.toByteArray()));}catch(IOException impossible){throw new IllegalStateException(impossible);}}
     private static <T>T decode(Document document,int kind,Reader<T> reader){
-        try{int version=document.version();if((version<1||version>3)||!document.content().startsWith("catalog-v"+version+":"))throw new IOException("Unknown catalog payload");byte[] bytes=Base64.getDecoder().decode(document.content().substring(11));
+        try{int version=document.version();if((version<1||version>4)||!document.content().startsWith("catalog-v"+version+":"))throw new IOException("Unknown catalog payload");byte[] bytes=Base64.getDecoder().decode(document.content().substring(11));
             try(var in=new DataInputStream(new ByteArrayInputStream(bytes))){if(in.readInt()!=0x494C4330+version||in.readUnsignedByte()!=kind)throw new IOException("Catalog payload type");T result=reader.read(in);if(in.read()!=-1)throw new IOException("Trailing catalog data");return result;}
         }catch(IOException|RuntimeException invalid){throw new IllegalArgumentException("Invalid catalog payload; preserve definition",invalid);}
     }
@@ -51,6 +52,10 @@ public final class CatalogCodec {
             writeFluidRule(out,d.fluids().water());
             writeFluidRule(out,d.fluids().lava());
         }
+        if(version>=4){
+            out.writeDouble(d.blast().damageMultiplier());
+            out.writeBoolean(d.blast().respectProtection());
+        }
     }
     private static void writeFluidRule(DataOutputStream out,FluidRule rule)throws IOException {
         out.writeBoolean(rule.place());
@@ -73,7 +78,8 @@ public final class CatalogCodec {
             repair=new RepairPolicy(resources,cooling);
         }
         FluidPolicy fluids=version>=3?new FluidPolicy(readFluidRule(in),readFluidRule(in)):FluidPolicy.DEFAULT;
-        return new Definition(id,light,defence,defaultLight,defaultDefence,level,hp,threshold,cooldown,permission,geometry,worlds,repair,fluids);
+        BlastPolicy blast=version>=4?new BlastPolicy(in.readDouble(),in.readBoolean()):BlastPolicy.DEFAULT;
+        return new Definition(id,light,defence,defaultLight,defaultDefence,level,hp,threshold,cooldown,permission,geometry,worlds,repair,fluids,blast);
     }
     private static void selectors(DataOutputStream out,List<Selector> values)throws IOException{out.writeBoolean(values!=null);if(values!=null){out.writeInt(values.size());for(Selector value:values)string(out,value.encoded());}}
     private static List<Selector> selectors(DataInputStream in)throws IOException{if(!in.readBoolean())return null;int n=count(in,1024);var values=new ArrayList<Selector>();for(int i=0;i<n;i++){Selector value=Selector.parse(string(in,512));if(values.contains(value))throw new IOException("Duplicate selector");values.add(value);}return values;}

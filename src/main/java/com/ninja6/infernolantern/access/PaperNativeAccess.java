@@ -13,6 +13,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Tower;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
+import com.ninja6.infernolantern.structure.PaperBlastProvider;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
 import org.bukkit.entity.Player;
@@ -42,6 +43,15 @@ public final class PaperNativeAccess {
         /** Explicit authority for effects outside a player's interaction. */
         default boolean allowedAutonomous(Action action, State before, Position target, boolean restoring) {
             return false;
+        }
+
+        /**
+         * Current protection and independent authority for the stock blast transaction.
+         * The Paper callback proves exposure. Revoke the authority permit if the
+         * decisions or right to remove or restore this tower's owned effects change.
+         */
+        default PaperBlastProvider.Authority stockBlastAuthority(State before) {
+            return null;
         }
     }
 

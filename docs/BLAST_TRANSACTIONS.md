@@ -1,8 +1,8 @@
 # Lantern Blast Transactions
 
-The native Paper runtime can route exact blast evidence from the configured named
-protection plugin into the guarded damage-and-drop transaction. A server without
-a compatible evidence provider keeps its existing reserved-block guards.
+The native Paper runtime can route a witnessed stock block explosion or exact
+evidence from a named integration into the guarded damage-and-drop transaction.
+The reserved-block guards stay active when no usable proof is available.
 
 ## Exposure and protection
 
@@ -28,7 +28,7 @@ staging, applying, verifying and committing. A revocable permit carries the last
 authorization to the SQLite commit boundary. Restoration has its own current physical
 authority, and compensation can restore only exact changes owned by the operation.
 
-The runtime observes the final Paper block and entity explosion callbacks and passes
+For exact integrations, the runtime observes the final block and entity explosion callbacks and passes
 the exact event object and current tower projection to the single enabled
 `PaperBlastProvider` registered by the configured protection plugin. The provider
 must correlate the native invocation across its observations, name only the exposed
@@ -42,14 +42,50 @@ duplicate IDs and expires observations that could not start within five seconds.
 A cancelled event contributes a denial. The tower-only override may accept explicit
 denials only with independent authority to mutate the owned effects.
 
-The public pinned Paper events expose a mutable block list and an optional explosion
-source but no invocation identifier shared with damage callbacks or raw tower damage
-for a block-only hit. A filtered list cannot prove missing exposure. This integration
-does not infer damage from event yield or approximate an explosion from coordinates.
-A provider must supply the missing evidence from its pinned integration and its
-explicit damage policy. Its absence, duplicate registrations, or incomplete evidence
-leave the tower protected. The native guard removes only reserved cells from the
-vanilla block list and never changes global cancellation or unrelated effects.
+## Stock Paper
+
+A block-destroying `BlockExplodeEvent` or `EntityExplodeEvent` can supply one stock
+Paper observation per invocation. The runtime reads the initial block list at
+`LOWEST` and the list after other mutating handlers at `HIGHEST`, immediately
+before its reservation guard removes protected coordinates. The `MONITOR`
+handler verifies consistent cancellation and reservation filtering without
+editing the event. If listener ordering or registration changes obscure either
+boundary, the event supplies no stock proof. The stock path does not join
+separate damage callbacks, estimate damage from yield, or use blast proximity.
+
+A surviving final-list entry must match the current placed manifest and its
+physical block state. Unchanged terrain, empty clearance, entity-only
+exposure, and ambiguous observations leave the lantern unchanged. Filtered
+owned blocks count as denials when another owned block supplies a final-list
+witness. A cancelled callback contributes an explicit denial. The tower's
+override can accept these denials only while independent mutation authority
+remains current. The guard removes only reserved coordinates and never
+changes global cancellation.
+
+Stock Paper applies 1 base HP per qualifying blast regardless of how many
+components were affected. Optional variant settings in the native catalog:
+
+```yaml
+blast:
+  damage-multiplier: 1.0
+  respect-protection: true
+```
+
+A zero multiplier still permits the existing damage-and-drop transition with
+unchanged HP. Setting `respect-protection` to false enables the lantern-only
+override.
+
+A server with no named protection provider can use stock evidence for a
+verified placed lantern. Normal player placement still requires a named
+`PhysicalAccess` service. For that deployment to use stock exposure, the
+configured service supplies current component decisions and separate
+remove/restore authority with a revocable permit through
+`PhysicalAccess.stockBlastAuthority`. Missing authority leaves the lantern
+unchanged. If the configured plugin registers exact blast evidence, the
+exact path is authoritative, including when its proof is unavailable or
+ambiguous. The built-in compact and expanded projections both have a physical
+iron base. The stock rule applies only if Paper includes a physical owned
+block in the final list after protection filters.
 
 ## Transaction and recovery
 
@@ -61,7 +97,7 @@ the world effects. A successful commit deducts the finite nonnegative configured
 multiplier times the applicable blast damage, clamped to zero. The new ground
 representation preserves identity and switch preferences and advances generation and
 deployment revision. A permitted blast still drops the lantern when its resulting HP is
-positive or the multiplier is zero. The implementation makes no new balance choice.
+positive or the multiplier is zero.
 
 Expanded exit clears the controller and starts the full configured cooldown at the
 verified durable exit. Compact exit preserves its existing expansion timestamp.
@@ -94,11 +130,13 @@ startup on review hold, consistent with other intentional native ground losses.
 
 ## Verification
 
-Local tests exercise exact named registration, mixed protection, incomplete
-evidence, timer and HP calculation, replay, simultaneous defeat, and compact and
-expanded blast custody across compensated attempts, restart and pickup. Paper
-effects are tested against strict API doubles. Live evidence still needs an approved
-producer on the pinned server. Exercise provider filtering and cancellation,
-one loss or item per tower, an independent chained blast, cleanup of the physical
-base and visual, and incidental Wither spawn exposure. This path grants no direct
-boss combat support.
+Local tests exercise the stock exposure and protection rules, catalog
+compatibility, exact named registration, mixed protection, incomplete evidence,
+timer and HP calculation, replay, simultaneous defeat, and compact and expanded
+blast custody across compensated attempts, restart and pickup. Paper effects are
+tested against strict API doubles. On the pinned server, exercise final block
+filtering and cancellation, unknown authorization, the lantern-only override,
+unrelated blast effects, entity-only exposure, both forms, simultaneous lethal
+callbacks, chained blasts, and incidental Wither spawn exposure. Verify clean
+pickup and restart, including removal of the base and visual with no collision
+artifacts. This path grants no direct boss combat support.

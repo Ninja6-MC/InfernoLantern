@@ -22,6 +22,7 @@ import org.bukkit.plugin.ServicesManager;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /** Resolves an exact service registration from the configured, enabled provider. */
@@ -29,6 +30,7 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     private final ServicesManager services;
     private final String pluginName;
     private volatile CommitPermit blastRegistration = new CommitPermit();
+    private volatile CommitPermit stockBlastRegistration = new CommitPermit();
     private volatile Plugin disablingBlastPlugin;
 
     public PaperNamedProtection(ServicesManager services, String pluginName) {
@@ -60,6 +62,38 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
 
     public record BlastObservation(PaperBlastProvider.Hit hit, BooleanSupplier registrationCurrent,
                                    CommitPermit registrationPermit) {}
+
+    /** A null authority function represents a server with no named protection provider. */
+    public record StockBlastAccess(Function<State, PaperBlastProvider.Authority> authority,
+                                   BooleanSupplier current, CommitPermit permit) {}
+
+    public StockBlastAccess stockBlastAccess() {
+        var permit = stockBlastRegistration;
+        try {
+            if (pluginName.isBlank()) return new StockBlastAccess(null,
+                    () -> permit == stockBlastRegistration, permit);
+            var registration = service(PaperNativeAccess.PhysicalAccess.class);
+            if (registration == null || !stockBlastCurrent(registration, permit)) return null;
+            return new StockBlastAccess(before -> registration.getProvider().stockBlastAuthority(before),
+                    () -> stockBlastCurrent(registration, permit), permit);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private boolean stockBlastCurrent(RegisteredServiceProvider<PaperNativeAccess.PhysicalAccess> registration,
+                                      CommitPermit permit) {
+        try {
+            if (permit != stockBlastRegistration || registration.getPlugin() == disablingBlastPlugin
+                    || registration != service(PaperNativeAccess.PhysicalAccess.class)) return false;
+            // A configured exact route remains authoritative even if it abstains
+            // for this event or its registration is ambiguous.
+            return services.getRegistrations(PaperBlastProvider.class).stream().noneMatch(candidate ->
+                    candidate.getPlugin().getName().equals(pluginName) && candidate.getPlugin().isEnabled());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
 
     public BlastObservation observeBlast(Event explosion, PaperBlastProvider.Target target) {
         try {
@@ -109,13 +143,20 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     }
 
     private void blastServiceChanged(RegisteredServiceProvider<?> registration) {
-        if (registration.getService() == PaperBlastProvider.class
-                && pluginName.equals(registration.getPlugin().getName())) revokeBlastRegistration();
+        if (!pluginName.equals(registration.getPlugin().getName())) return;
+        if (registration.getService() == PaperBlastProvider.class) revokeBlastRegistration();
+        if (registration.getService() == PaperNativeAccess.PhysicalAccess.class) revokeStockBlastRegistration();
     }
 
     private synchronized void revokeBlastRegistration() {
         blastRegistration.revoke();
         blastRegistration = new CommitPermit();
+        revokeStockBlastRegistration();
+    }
+
+    private synchronized void revokeStockBlastRegistration() {
+        stockBlastRegistration.revoke();
+        stockBlastRegistration = new CommitPermit();
     }
 
     public boolean paymentAvailable() {
