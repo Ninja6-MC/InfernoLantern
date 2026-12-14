@@ -39,6 +39,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -46,6 +47,33 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaperCompactLanternsTest {
+    @Test
+    void separateBlastObservationsWaitInOrderAndExpireWhileDuplicatesStaySuppressed() {
+        var queue = new NativeBlastQueue<String>();
+        var denied = UUID.randomUUID();
+        var allowed = UUID.randomUUID();
+        var stale = UUID.randomUUID();
+        long now = 42;
+        assertTrue(queue.offer(denied, "denied A", now));
+        assertEquals("denied A", queue.poll(now).evidence());
+
+        // While A is awaiting its result, a separate event remains queued.
+        assertTrue(queue.offer(allowed, "allowed B", now + 1));
+        assertFalse(queue.offer(denied, "duplicate A", now + 2));
+        assertFalse(queue.offer(allowed, "duplicate B", now + 3));
+        var retained = queue.poll(now + 4);
+        assertEquals("allowed B", retained.evidence());
+        assertFalse(retained.fresh(now + 1 + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)));
+        assertNull(queue.poll(now + 5));
+
+        assertTrue(queue.offer(stale, "waiting old proof", now + 6));
+        long expiry = now + 6 + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        assertNull(queue.poll(expiry));
+        assertTrue(queue.offer(UUID.randomUUID(), "fresh proof", expiry));
+        assertEquals("fresh proof", queue.poll(expiry).evidence());
+    }
+
+
     private static final Geometry GEOMETRY = new Geometry("test:compact", "test:expanded", 2, 2, 3, 0, 0, 0);
 
     @Test void repairControlAllowsOnlyAnUncancelledPlainLeftClick() {

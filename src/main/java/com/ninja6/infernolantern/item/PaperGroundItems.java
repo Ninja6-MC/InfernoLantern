@@ -314,7 +314,10 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         if (!Double.isFinite(damage) || damage <= 0) return;
         String cause = "damage-" + event.getCause().name();
         if (heatDamage(event.getCause())) {
-            if (!policy(token.get()).survivesFireAndLava()) applyHeatDamage(item, token.get(), damage, cause);
+            if (!policy(token.get()).survivesFireAndLava()) applyObservedDamage(item, token.get(), damage, cause);
+        } else if (event.getCause() == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION
+                || event.getCause() == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION) {
+            applyObservedDamage(item, token.get(), damage, cause);
         } else if (damage >= item.getHealth()) {
             lose(item, token.get(), cause);
         } else {
@@ -326,7 +329,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         return switch (cause) { case FIRE, FIRE_TICK, LAVA, HOT_FLOOR -> true; default -> false; };
     }
 
-    private void applyHeatDamage(Item item, ItemToken token, double damage, String cause) {
+    private void applyObservedDamage(Item item, ItemToken token, double damage, String cause) {
         UUID id = item.getUniqueId();
         if (!busy.add(id)) return;
         WorldScheduler.Anchor observed = anchor(item);
@@ -358,16 +361,16 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     private void lose(Item item, ItemToken token, String cause) {
         lose(item, token, cause, anchor(item), false);
     }
-    private void lose(Item item, ItemToken token, String cause, WorldScheduler.Anchor observed, boolean heatLoss) {
+    private void lose(Item item, ItemToken token, String cause, WorldScheduler.Anchor observed, boolean observedDamage) {
         UUID entityId = item.getUniqueId(); if (!busy.add(entityId)) return;
         byte[] bytes = item.getItemStack().serializeAsBytes();
         var request = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token, 1, entityId, observed, null, new Document(1, cause));
         var effects = checked(claim -> {
             if (!item.isValid() || !exact(item.getItemStack(), bytes)
-                    || heatLoss && !matchesGround(item, token, claim.operation().before(), observed)) return false;
+                    || observedDamage && !matchesGround(item, token, claim.operation().before(), observed)) return false;
             removeOwned(item); return !item.isValid();
         }, claim -> !item.isValid());
-        if (heatLoss) lifecycle.executeHeatLoss(request, effects).thenRun(() -> {
+        if (observedDamage) lifecycle.executeObservedDamageLoss(request, effects).thenRun(() -> {
             if (plugin.isEnabled()) Bukkit.getScheduler().runTask(plugin, () -> busy.remove(entityId));
         });
         else lifecycle.execute(request, effects).thenAccept(result -> scheduler.supply(observed, () -> { busy.remove(entityId); return true; }));

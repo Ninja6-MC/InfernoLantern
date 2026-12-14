@@ -2,11 +2,20 @@ package com.ninja6.infernolantern.access;
 
 import com.ninja6.infernolantern.repair.PaperRepairInventory;
 import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.structure.PaperBlastProvider;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.server.PluginDisableEvent;
+import org.bukkit.event.server.PluginEnableEvent;
+import org.bukkit.event.server.ServiceRegisterEvent;
+import org.bukkit.event.server.ServiceUnregisterEvent;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.ServicesManager;
 
@@ -16,9 +25,11 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /** Resolves an exact service registration from the configured, enabled provider. */
-public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAccess {
+public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAccess, Listener {
     private final ServicesManager services;
     private final String pluginName;
+    private volatile CommitPermit blastRegistration = new CommitPermit();
+    private volatile Plugin disablingBlastPlugin;
 
     public PaperNamedProtection(ServicesManager services, String pluginName) {
         this.services = Objects.requireNonNull(services);
@@ -47,18 +58,64 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
         }
     }
 
-    public record BlastObservation(PaperBlastProvider.Hit hit, BooleanSupplier registrationCurrent) {}
+    public record BlastObservation(PaperBlastProvider.Hit hit, BooleanSupplier registrationCurrent,
+                                   CommitPermit registrationPermit) {}
 
     public BlastObservation observeBlast(Event explosion, PaperBlastProvider.Target target) {
         try {
-            var registration = service(PaperBlastProvider.class);
+            var permit = blastRegistration;
+            var registration = currentBlastService();
             if (registration == null) return null;
             var hit = registration.getProvider().capture(explosion, target);
-            if (hit == null || registration != service(PaperBlastProvider.class)) return null;
-            return new BlastObservation(hit, () -> registration == service(PaperBlastProvider.class));
+            if (hit == null || permit != blastRegistration || registration != currentBlastService()) return null;
+            return new BlastObservation(hit,
+                    () -> permit == blastRegistration && registration == currentBlastService(), permit);
         } catch (RuntimeException unavailable) {
             return null;
         }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void blastServiceRegistered(ServiceRegisterEvent event) {
+        blastServiceChanged(event.getProvider());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void blastServiceUnregistered(ServiceUnregisterEvent event) {
+        blastServiceChanged(event.getProvider());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void blastPluginDisabling(PluginDisableEvent event) {
+        if (!pluginName.equals(event.getPlugin().getName())) return;
+        disablingBlastPlugin = event.getPlugin();
+        revokeBlastRegistration();
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void blastPluginEnabled(PluginEnableEvent event) {
+        if (!pluginName.equals(event.getPlugin().getName())) return;
+        revokeBlastRegistration();
+        disablingBlastPlugin = null;
+    }
+
+    private RegisteredServiceProvider<PaperBlastProvider> currentBlastService() {
+        try {
+            var registration = service(PaperBlastProvider.class);
+            return registration != null && registration.getPlugin() != disablingBlastPlugin ? registration : null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private void blastServiceChanged(RegisteredServiceProvider<?> registration) {
+        if (registration.getService() == PaperBlastProvider.class
+                && pluginName.equals(registration.getPlugin().getName())) revokeBlastRegistration();
+    }
+
+    private synchronized void revokeBlastRegistration() {
+        blastRegistration.revoke();
+        blastRegistration = new CommitPermit();
     }
 
     public boolean paymentAvailable() {

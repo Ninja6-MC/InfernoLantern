@@ -5,6 +5,8 @@ import com.ninja6.infernolantern.repository.*;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
@@ -180,19 +182,23 @@ class ItemLifecycleTest {
         assertEquals(ItemLifecycle.Outcome.QUARANTINED, drain(service.execute(request, successful)).outcome());
         assertEquals(1, physicalEffects.get());
     }
-    @Test void heatLossSchedulesInObservedChunkAndKeepsTheRecordedGroundAnchor() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "damage-LAVA", "damage-BLOCK_EXPLOSION", "damage-ENTITY_EXPLOSION"
+    })
+    void observedDamageLossSchedulesInObservedChunkAndKeepsTheRecordedGroundAnchor(String cause) throws Exception {
         assertEquals(ItemLifecycle.Outcome.COMMITTED,
                 drain(service.execute(request(ItemLifecycle.Action.DROP, token(1), entity), successful)).outcome());
         var observed = new WorldScheduler.Anchor(world, 1, 0);
         var loss = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token(2), 1, entity,
-                observed, null, new Document(1, "damage-LAVA"));
+                observed, null, new Document(1, cause));
         scheduler.anchors.clear();
-        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeHeatLoss(loss, successful)).outcome());
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
         assertEquals(List.of(observed, observed), scheduler.anchors);
         var receipt = await(repository.operation(loss.operation())).orElseThrow();
         assertEquals(anchor, RecoveryEnvelope.decode(receipt.intent().effects()).orElseThrow().anchor());
         assertEquals(Form.LOST, current().state().tower().form());
-        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeHeatLoss(loss, successful)).outcome());
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
         assertEquals(2, physicalEffects.get());
     }
     @Test void metadataAndStackBoundsFailClosed() {

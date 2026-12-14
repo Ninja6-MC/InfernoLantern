@@ -35,6 +35,10 @@ must correlate the native invocation across its observations, name only the expo
 owned blocks and entities, and supply the applicable damage and explicit variant
 multiplier and protection policy. A rechecked component decision and a revocable
 physical-authority permit are required for transaction admission and settlement.
+New registrations, removal, or disabling of the configured blast provider revoke
+proofs captured under the previous registration before they can commit. Distinct
+invocations wait in capture order for the same deployment. The bounded queue drops
+duplicate IDs and expires observations that could not start within five seconds.
 A cancelled event contributes a denial. The tower-only override may accept explicit
 denials only with independent authority to mutate the owned effects.
 
@@ -78,7 +82,9 @@ blast-aware matched-save observation.
 
 The owner stages the drop outside the still-solid base after the native explosion
 callback returns. Publication ends staging invulnerability. A later blast can
-damage or consume a published drop through the normal ground-item policy. A
+damage or consume a published drop through the normal ground-item policy. Damage
+uses the current loaded chunk of the exact tracked drop for removal and preserves
+its original delivery chunk in the journal. A
 verified blast-loss receipt retains the delivered award and places a subsequent
 startup on review hold, consistent with other intentional native ground losses.
 
