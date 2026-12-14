@@ -26,6 +26,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
+import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
@@ -102,6 +103,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private final JavaPlugin plugin;
     private final SqliteRepository repository;
+    private final WorldScheduler scheduler;
     private final CatalogService catalog;
     private final OverrideSessions sessions;
     private final PaperNativeAccess access;
@@ -147,6 +149,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 PaperRepairSlotProvider slots, Executor io) {
         this.plugin = Objects.requireNonNull(plugin);
         this.repository = Objects.requireNonNull(repository);
+        this.scheduler = Objects.requireNonNull(scheduler);
         this.catalog = Objects.requireNonNull(catalog);
         this.sessions = Objects.requireNonNull(sessions);
         this.ground = Objects.requireNonNull(ground);
@@ -277,27 +280,90 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (tower.form() != Form.EXPANDED || tower.hp() <= 0) {
             return CompletableFuture.failedFuture(new IllegalStateException("No ready native damage target"));
         }
+        var repair = repairView.confirming(row);
+        if (repair != null) return damageDuringRepair(settings, row, hit, source, repair);
+        if (!row.mutationReady()) return damageRejected();
         var work = acquireHealth(cell(tower.position()), row, settings);
-        if (work == null) return CompletableFuture.failedFuture(new IllegalStateException("Native damage target changed"));
+        if (work == null) return damageRejected();
         return health.damage(settings, row, hit, exact -> {
             if (!healthCurrent(work)) return null;
-            var admission = source.authorize(exact);
-            if (admission == null || !healthAllowed(work, exact.state(), PaperNativeAccess.Action.DAMAGE, false)
-                    || !intact(work.world(), exact, null)) return null;
+            var authorized = damageAdmission(work, exact, source.authorize(exact));
+            if (authorized == null) return null;
             repairView.invalidate(tower.id());
-            if (!healthCurrent(work) || !intact(work.world(), exact, null)) return null;
-            var permit = admission.permit();
-            return new TowerHealth.Admission(permit == null ? work.lifetime() : CommitPermit.allOf(permit, work.lifetime()));
+            return healthCurrent(work) && intact(work.world(), exact, null) ? authorized : null;
         }, UUID.randomUUID(), defeated -> defeatEffects(work, settings, defeated))
                 .whenComplete((result, failure) -> owner(() -> finishHealth(work, row,
                         result == null ? null : result.defeat(), null)));
+    }
+
+    private CompletableFuture<TowerHealth.DamageResult> damageDuringRepair(CatalogService.Snapshot settings,
+            TowerSnapshot requested, TowerHealth.Damage hit, TowerHealth.DamageAccess source, RepairService.Preview repair) {
+        var tower = requested.state().tower();
+        Cell base = cell(tower.position());
+        var anchor = new WorldScheduler.Anchor(base.world(), base.x() >> 4, base.z() >> 4);
+        long receivedAt = System.currentTimeMillis();
+        return repository.tower(tower.id()).thenCompose(found ->
+                scheduler.<CompletableFuture<TowerHealth.DamageResult>>supply(anchor, () -> {
+                    var current = found.orElse(null);
+                    var entry = settings.entries().get(tower.variantId());
+                    if (current == null || !repair.addresses(current) || entry == null
+                            || entry.status() != VariantStatus.ACTIVE) {
+                        return damageRejected();
+                    }
+                    var authorized = authorizeRepairHit(settings, requested, current, base, source);
+                    if (authorized == null) return damageRejected();
+                    var work = acquireHealth(base, current, settings);
+                    if (work == null) return damageRejected();
+                    var released = repair.interruptForDamage(current);
+                    repairView.invalidate(tower.id());
+                    return released.thenCompose(ready -> health.damageAt(settings, ready, hit,
+                            exact -> damageAdmission(work, exact, authorized), UUID.randomUUID(),
+                            defeated -> defeatEffects(work, settings, defeated), receivedAt))
+                            .whenComplete((result, failure) -> owner(() -> finishHealth(work, requested,
+                                    result == null ? null : result.defeat(), null)));
+                })).thenCompose(result -> result);
+    }
+
+    private TowerHealth.Admission authorizeRepairHit(CatalogService.Snapshot settings, TowerSnapshot requested,
+            TowerSnapshot current, Cell base, TowerHealth.DamageAccess source) {
+        var projection = placed.get(base);
+        var world = plugin.getServer().getWorld(base.world());
+        if (closed || !projected(base, current) || !catalog.isPublished(settings) || world == null) return null;
+        var admitted = source.authorize(requested);
+        if (admitted == null || !intact(world, current, null)
+                || !healthProtection(world, footprint(Set.of(base, above(base)), projection.footprint(), Set.of()),
+                        current.state(), PaperNativeAccess.Action.DAMAGE, false)) return null;
+        var permit = admitted.permit();
+        try {
+            if (permit != null) permit.requireValid();
+            return placed.get(base) == projection && intact(world, current, null) ? admitted : null;
+        } catch (RepositoryException.CommitRevoked revoked) {
+            return null;
+        }
+    }
+
+    private TowerHealth.Admission damageAdmission(HealthWork work, TowerSnapshot row, TowerHealth.Admission source) {
+        if (source == null || !healthAllowed(work, row.state(), PaperNativeAccess.Action.DAMAGE, false)
+                || !intact(work.world(), row, null)) return null;
+        CommitPermit permit = source.permit() == null ? work.lifetime()
+                : CommitPermit.allOf(source.permit(), work.lifetime());
+        try {
+            permit.requireValid();
+            return new TowerHealth.Admission(permit);
+        } catch (RepositoryException.CommitRevoked revoked) {
+            return null;
+        }
+    }
+
+    private static CompletableFuture<TowerHealth.DamageResult> damageRejected() {
+        return CompletableFuture.failedFuture(new RepositoryException.Conflict("Native damage target or access changed"));
     }
 
     private HealthWork acquireHealth(Cell base, TowerSnapshot row, CatalogService.Snapshot settings) {
         var tower = row.state().tower();
         var projection = placed.get(base);
         var world = plugin.getServer().getWorld(base.world());
-        if (closed || !observed(base, row) || !catalog.isPublished(settings) || world == null
+        if (closed || !projected(base, row) || !catalog.isPublished(settings) || world == null
                 || !available(world, tower.position()) || !world.getChunkAt(base.x() >> 4, base.z() >> 4).isEntitiesLoaded()
                 || lightWork.containsKey(tower.id()) || moving.contains(tower.id())) return null;
         var footprint = footprint(Set.of(base, above(base)), projection.footprint(), Set.of());
@@ -329,14 +395,18 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     private boolean healthAllowed(HealthWork work, State state, PaperNativeAccess.Action action, boolean restoring) {
-        if (!healthCurrent(work)) return false;
+        return healthCurrent(work) && healthProtection(work.world(), work.footprint(), state, action, restoring)
+                && healthCurrent(work);
+    }
+
+    private boolean healthProtection(World world, Set<Cell> footprint, State state,
+                                     PaperNativeAccess.Action action, boolean restoring) {
         Position base = state.tower().position();
-        for (Cell cell : work.footprint()) {
+        for (Cell cell : footprint) {
             var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
-            if (!available(work.world(), target)
-                    || !protection.allowedAutonomous(action, state, target, restoring)) return false;
+            if (!available(world, target) || !protection.allowedAutonomous(action, state, target, restoring)) return false;
         }
-        return healthCurrent(work);
+        return true;
     }
 
     private boolean healthCurrent(HealthWork work) {
@@ -636,9 +706,13 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     private boolean observed(Cell base, TowerSnapshot row) {
+        return row.mutationReady() && projected(base, row);
+    }
+
+    private boolean projected(Cell base, TowerSnapshot row) {
         var structure = placed.get(base);
         var tower = row.state().tower();
-        return structure != null && row.mutationReady() && tower.position() != null && base.equals(cell(tower.position()))
+        return structure != null && tower.position() != null && base.equals(cell(tower.position()))
                 && structure.tower().equals(tower.id()) && structure.form() == tower.form()
                 && structure.revision() == tower.deploymentRevision();
     }

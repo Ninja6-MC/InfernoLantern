@@ -141,6 +141,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private final Executor io;
     private final Map<UUID, Object> opening = new HashMap<>();
     private final Map<UUID, Menu> menus = new HashMap<>();
+    private final Map<UUID, RepairService.Preview> confirming = new HashMap<>();
     private boolean closed;
 
     PaperCompactRepairView(JavaPlugin plugin, SqliteRepository repository, CatalogService catalog,
@@ -301,9 +302,19 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         if (menu != null) revoke(menu);
     }
 
+    RepairService.Preview confirming(TowerSnapshot row) {
+        var preview = confirming.get(row.state().tower().id());
+        return preview != null && preview.addresses(row) ? preview : null;
+    }
+
     void invalidate(UUID tower) {
         for (Menu menu : List.copyOf(menus.values())) {
-            if (menu.controls.repair() && menu.row.state().tower().id().equals(tower)) dismiss(menu);
+            if (!menu.controls.repair() || !menu.row.state().tower().id().equals(tower)) continue;
+            revoke(menu);
+            menu.checking = true;
+            dispatch(() -> {
+                if (current(menu)) dismiss(menu);
+            });
         }
     }
 
@@ -362,10 +373,18 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             finishPayment(menu, RepairService.Outcome.REJECTED);
             return;
         }
+        UUID tower = menu.row.state().tower().id();
+        if (confirming.putIfAbsent(tower, preview) != null) {
+            preview.cancel();
+            finishPayment(menu, RepairService.Outcome.REJECTED);
+            return;
+        }
         menu.preview = preview;
         menu.pendingInventory = null;
-        preview.confirm().whenComplete((outcome, failure) -> dispatch(() ->
-                finishPayment(menu, failure == null ? outcome : RepairService.Outcome.QUARANTINED)));
+        preview.confirm().whenComplete((outcome, failure) -> dispatch(() -> {
+            confirming.remove(tower, preview);
+            finishPayment(menu, failure == null ? outcome : RepairService.Outcome.QUARANTINED);
+        }));
     }
 
     private void finishPayment(Menu menu, RepairService.Outcome outcome) {
@@ -537,6 +556,8 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         closed = true;
         opening.clear();
         menus.clear();
+        confirming.values().forEach(RepairService.Preview::cancel);
+        confirming.clear();
         HandlerList.unregisterAll(this);
     }
 }

@@ -113,9 +113,11 @@ of the saved expiry and the current hit's expiry. A deadline beyond the
 representable range saturates at that range's endpoint, so an authorized hit
 still settles. Once repair owns the tower,
 damage and attack-cooling changes cannot mutate that row until settlement.
-Native callers must deny a conflicting damage effect before admission or
-defer its exact authorized receipt until the same deployment can be
-revalidated. A stale revision or duplicate callback must not repeat a hit.
+When an authorized incoming hit addresses an in-flight repair, the native
+router revokes that confirmation and waits for the exact witnessed settlement
+or restoration. Damage and cooling use the resulting ready row and the
+original hit time. An unproved save or changed deployment keeps the hit
+uncommitted. A stale revision or duplicate callback cannot repeat a hit.
 The actual damaging-attack router supplies source and provider authorization
 and coordinates which hits happened. `recordRepairCooling` is the durable
 cooling boundary, not an instruction to refresh cooling for target

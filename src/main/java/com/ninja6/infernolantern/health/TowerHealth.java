@@ -56,6 +56,18 @@ public final class TowerHealth {
     public CompletableFuture<DamageResult> damage(CatalogService.Snapshot settings, TowerSnapshot observed,
                                                    Damage damage, DamageAccess access, UUID defeatOperation,
                                                    DefeatEffects effects) {
+        return damage(settings, observed, damage, access, defeatOperation, effects, this::now);
+    }
+
+    /** Apply an already witnessed hit after an exact repair resolution, with its original cooling clock. */
+    public CompletableFuture<DamageResult> damageAt(CatalogService.Snapshot settings, TowerSnapshot observed,
+            Damage damage, DamageAccess access, UUID defeatOperation, DefeatEffects effects, long receivedAt) {
+        if (receivedAt < 0) throw new IllegalArgumentException("Invalid damage time");
+        return damage(settings, observed, damage, access, defeatOperation, effects, () -> receivedAt);
+    }
+
+    private CompletableFuture<DamageResult> damage(CatalogService.Snapshot settings, TowerSnapshot observed,
+            Damage damage, DamageAccess access, UUID defeatOperation, DefeatEffects effects, LongSupplier hitTime) {
         Objects.requireNonNull(damage);
         Objects.requireNonNull(access);
         Objects.requireNonNull(defeatOperation);
@@ -73,7 +85,7 @@ public final class TowerHealth {
                 if (admission == null || !catalog.isPublished(settings)) return null;
                 var repair = entry.definition().repair();
                 long cooling = repair == null ? damage.repairCoolingMillis() : repair.coolingMillis();
-                return new AuthorizedDamage(admission, repairDeadline(now(), cooling));
+                return new AuthorizedDamage(admission, repairDeadline(hitTime.getAsLong(), cooling));
             }).thenCompose(authorized -> {
                 if (authorized == null) return denied();
                 return repository.damageTower(settings.revision(), tower.id(), observed.rowVersion(), tower.generation(),
