@@ -306,17 +306,58 @@ public final class NativePortableCustody {
                                             RecoveryEnvelope.Context recipe) throws Exception {
         var cause = recipe.original();
         return cause.version() == 1 && intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))
-                && groundLossPolicy(connection, before).filter(policy -> policy.permits(cause.content())).isPresent();
+                && groundLossPolicy(connection, before, intent.expectedRowVersion())
+                        .filter(policy -> policy.permits(cause.content())).isPresent();
     }
 
-    static Optional<GroundLossPolicy> groundLossPolicy(Connection connection, State before) throws Exception {
+    static Optional<GroundLossPolicy> groundLossPolicy(Connection connection, State before, long rowVersion)
+            throws Exception {
         var ground = before.ground();
         if (ground == null || !"active".equals(ground.status())) return Optional.empty();
         var breaking = SqliteRepository.loadOperation(connection, ground.deliveryOperation());
         if (breaking == null || breaking.phase() != Phase.COMPLETE || breaking.rowVersion() != 2
-                || !isGroundExit(breaking.intent().kind()) || !VERIFIED_STRUCTURE.equals(breaking.evidence())
-                || !before.equals(breaking.intent().after())) return Optional.empty();
+                || !isGroundExit(breaking.intent().kind()) || !VERIFIED_STRUCTURE.equals(breaking.evidence())) return Optional.empty();
+        var delivered = breaking.intent().after();
+        var context = RecoveryEnvelope.decode(breaking.intent().effects()).orElse(null);
+        if (!ground.equals(delivered.ground()) || !delivered.tower().id().equals(before.tower().id())
+                || context == null || !RecoveryEnvelope.supports(provisionalExit(breaking, context, true), context)
+                || !matchesGroundHistory(connection, breaking, before, rowVersion)) return Optional.empty();
         return Optional.of(isBlast(breaking.intent().kind()) ? GroundLossPolicy.NATIVE_BLAST : GroundLossPolicy.NATIVE_STRUCTURE);
+    }
+
+    /** The original delivery stays authoritative through proved HP-only migrations and untouched pickups. */
+    private static boolean matchesGroundHistory(Connection connection, Operation delivery, State current, long rowVersion)
+            throws Exception {
+        long version = Math.addExact(delivery.intent().expectedRowVersion(), 2);
+        State state = delivery.intent().after();
+        if (version >= rowVersion) return version == rowVersion && state.equals(current);
+        try (var query = connection.prepareStatement("""
+                SELECT id FROM operations WHERE tower_id=? AND expected_version>=? AND expected_version<?
+                ORDER BY expected_version
+                """)) {
+            query.setString(1, current.tower().id().toString());
+            query.setLong(2, version);
+            query.setLong(3, rowVersion);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    var operation = SqliteRepository.loadOperation(connection, uuid(rows, "id"));
+                    if (operation == null || operation.intent().expectedRowVersion() != version
+                            || !state.equals(operation.before())) return false;
+                    var intent = operation.intent();
+                    if (MAXIMUM_KIND.equals(intent.kind()) && operation.phase() == Phase.COMPLETE && operation.rowVersion() == 0
+                            && HEALTH_EVIDENCE.equals(operation.evidence()) && intent.effects().equals(new Document(1, HEALTH_CAPTURE))
+                            && validHealthChange(MAXIMUM_KIND, state, intent.after())) {
+                        state = intent.after();
+                        version = healthReceiptEnd(version, operation.rowVersion());
+                    } else if (ITEM_PICKUP.equals(intent.kind()) && operation.phase() == Phase.ROLLED_BACK && operation.rowVersion() == 2
+                            && PICKUP_ROLLBACK.equals(operation.evidence())) {
+                        verifyPickupAttempt(operation, PICKUP_ROLLBACK);
+                        version = Math.addExact(version, 2);
+                    } else return false;
+                }
+            }
+        }
+        return version == rowVersion && state.equals(current);
     }
 
     private static boolean isGroundExit(String kind) {

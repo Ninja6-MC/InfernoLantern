@@ -365,20 +365,38 @@ class NativePortableCustodyTest {
     }
 
     @Test
-    void laterBlastCanConsumeAnAlreadyPublishedBlastDropWithoutAnotherTower() throws Exception {
+    void laterBlastCanConsumeTheExactDropAfterMaximumHpMigrationWithoutAnotherTower() throws Exception {
         var file = directory.resolve("chained-blast.db");
         var position = new Position(WORLD, 4, 70, 4, "NORTH");
         var owner = new Owner();
         var repo = open(file, checkpoint -> fail("Empty store"));
-        try (var items = new ItemLifecycle(repo, owner)) {
+        try (var items = new ItemLifecycle(repo, owner);
+             var catalog = new CatalogService(repo, owner, definition -> {}, snapshot -> CompletableFuture.completedFuture(null))) {
             var delivered = awardForRepair(repo, 1, 500);
             UUID towerId = delivered.tower();
             completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
             finishRepair(repo, towerId, false, true);
             completeNativeStructure(repo, nativeBlastIntent(repo, get(repo.tower(towerId)).orElseThrow()));
+            var original = get(repo.groundDamage(towerId)).orElseThrow();
+            assertEquals(GroundLossPolicy.NATIVE_BLAST, original.policy());
+            var settings = variant();
+            settings.put("expansion-hp-percent", 1);
+            settings.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 500));
+            settings.put("maximum-hp", 0.5);
+            owner.drain(catalog.reload(config(Map.of("test", settings))));
+            var clamped = get(repo.groundDamage(towerId)).orElseThrow();
+            assertEquals(original.tower().state().ground(), clamped.tower().state().ground());
+            assertEquals(0.5, clamped.tower().state().tower().hp());
+
+            settings.put("maximum-hp", 200);
+            var publication = owner.drain(catalog.reload(config(Map.of("test", settings)))).snapshot();
             var custody = get(repo.groundDamage(towerId)).orElseThrow();
             assertEquals(GroundLossPolicy.NATIVE_BLAST, custody.policy());
             var ground = custody.tower().state();
+            assertEquals(original.tower().state().ground(), ground.ground());
+            assertEquals(0.5, ground.tower().hp());
+            assertEquals(200, ground.tower().maximumHp());
+            assertEquals(original.tower().rowVersion() + 2, custody.tower().rowVersion());
             var present = new AtomicBoolean(true);
             var loss = lossRequest(ground.tower(), ground.ground().entity(), anchor(position), "damage-ENTITY_EXPLOSION");
             var effects = new ItemLifecycle.Effects() {
@@ -392,13 +410,24 @@ class NativePortableCustodyTest {
                     return !present.get();
                 }
             };
+            try (var reader = SqliteTestConnections.open(file);
+                 var change = reader.prepareStatement("UPDATE operations SET evidence=? WHERE kind='catalog-maximum-hp' AND expected_version=?")) {
+                change.setString(1, "Unproved maximum HP change");
+                change.setLong(2, original.tower().rowVersion());
+                assertEquals(1, change.executeUpdate());
+                assertTrue(get(repo.groundDamage(towerId)).isEmpty());
+                assertEquals(ItemLifecycle.Outcome.REJECTED, owner.drain(items.execute(loss, effects)).outcome());
+                assertTrue(present.get());
+                change.setString(1, "Exact native tower health committed without world effects");
+                assertEquals(1, change.executeUpdate());
+            }
             assertEquals(ItemLifecycle.Outcome.COMMITTED, owner.drain(items.execute(loss, effects)).outcome());
             assertEquals(ItemLifecycle.Outcome.COMMITTED, owner.drain(items.execute(loss, effects)).outcome());
             var lost = get(repo.tower(towerId)).orElseThrow().state();
             assertEquals(Form.LOST, lost.tower().form());
             assertNull(lost.ground());
             assertFalse(present.get());
-            var award = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, 1, permit()));
+            var award = get(repo.recordCampaignAward("welcome", ACTOR, "test", 1, publication.revision(), permit()));
             assertEquals(AwardStatus.DELIVERED, award.award().status());
             assertEquals(List.of(towerId), get(repo.awardTowerIds(award.award().id(), null, 5)));
         } finally {

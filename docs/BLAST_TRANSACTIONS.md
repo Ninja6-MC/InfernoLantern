@@ -86,7 +86,9 @@ damage or consume a published drop through the normal ground-item policy. Damage
 uses the current loaded chunk of the exact tracked drop for removal and preserves
 its original delivery chunk in the journal. Distinct damage callbacks received
 during the same custody read apply in order to the exact published item. The
-first lethal hit admitted by the exact delivery receipt supplies the loss cause. A
+first lethal hit admitted by the exact delivery receipt supplies the loss cause.
+A maximum-HP reload preserves that delivery when the native migration records
+prove each intervening version and retain the exact ground representation. A
 verified blast-loss receipt retains the delivered award and places a subsequent
 startup on review hold, consistent with other intentional native ground losses.
 

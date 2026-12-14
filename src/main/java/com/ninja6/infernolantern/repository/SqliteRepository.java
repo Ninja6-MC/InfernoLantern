@@ -703,7 +703,8 @@ public final class SqliteRepository {
             if (portableWitness == null) {
                 return Optional.of(new GroundDamage(row, NativePortableCustody.GroundLossPolicy.GENERIC));
             }
-            return NativePortableCustody.groundLossPolicy(connection, row.state()).map(policy -> new GroundDamage(row, policy));
+            return NativePortableCustody.groundLossPolicy(connection, row.state(), row.rowVersion())
+                    .map(policy -> new GroundDamage(row, policy));
         }));
     }
 
