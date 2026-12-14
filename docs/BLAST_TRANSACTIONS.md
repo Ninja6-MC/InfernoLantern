@@ -84,7 +84,9 @@ The owner stages the drop outside the still-solid base after the native explosio
 callback returns. Publication ends staging invulnerability. A later blast can
 damage or consume a published drop through the normal ground-item policy. Damage
 uses the current loaded chunk of the exact tracked drop for removal and preserves
-its original delivery chunk in the journal. A
+its original delivery chunk in the journal. Distinct damage callbacks received
+during the same custody read apply in order to the exact published item. The
+first lethal hit supplies the loss cause. A
 verified blast-loss receipt retains the delivered award and places a subsequent
 startup on review hold, consistent with other intentional native ground losses.
 

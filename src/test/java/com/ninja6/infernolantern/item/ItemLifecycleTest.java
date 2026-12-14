@@ -182,6 +182,32 @@ class ItemLifecycleTest {
         assertEquals(ItemLifecycle.Outcome.QUARANTINED, drain(service.execute(request, successful)).outcome());
         assertEquals(1, physicalEffects.get());
     }
+    @Test
+    void independentLethalBlastSurvivesAnEarlierNonlethalBlastWhileTheReadIsPending() throws Exception {
+        assertEquals(ItemLifecycle.Outcome.COMMITTED,
+                drain(service.execute(request(ItemLifecycle.Action.DROP, token(1), entity), successful)).outcome());
+
+        var pending = new PaperGroundItems.DamageSequence(5);
+        pending.add(1, "damage-BLOCK_EXPLOSION", true);
+        assertNull(pending.lethal());
+        assertEquals(4, pending.remainingHealth());
+        pending.add(5, "damage-ENTITY_EXPLOSION", true);
+        pending.add(6, "damage-LAVA", true);
+
+        assertTrue(pending.matches(5));
+        assertFalse(pending.matches(4));
+        assertEquals(4, pending.remainingHealth());
+        assertEquals(new PaperGroundItems.LethalDamage("damage-ENTITY_EXPLOSION", true), pending.lethal());
+        var moved = new WorldScheduler.Anchor(world, 1, 0);
+        var loss = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token(2), 1, entity,
+                moved, null, new Document(1, pending.lethal().cause()));
+        scheduler.anchors.clear();
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
+        assertEquals(List.of(moved, moved), scheduler.anchors);
+        assertEquals(Form.LOST, current().state().tower().form());
+        assertEquals(2, physicalEffects.get());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "damage-LAVA", "damage-BLOCK_EXPLOSION", "damage-ENTITY_EXPLOSION"

@@ -30,6 +30,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     // Owner-thread only. Session IDs invalidate callbacks even if a player reconnects with the same UUID.
     private final Map<UUID, UUID> sessions = new HashMap<>();
     private final Set<UUID> busy = new HashSet<>(), internalRemovals = new HashSet<>();
+    private final Map<UUID, PendingDamage> damageReads = new HashMap<>();
     private final ArrayDeque<UUID> physics = new ArrayDeque<>();
     private final Set<UUID> known = new HashSet<>();
     private final BukkitTask pulse;
@@ -312,12 +313,14 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         var token = identity.read(item.getItemStack()); if (token.isEmpty()) return;
         double damage = event.getFinalDamage();
         if (!Double.isFinite(damage) || damage <= 0) return;
-        String cause = "damage-" + event.getCause().name();
-        if (heatDamage(event.getCause())) {
-            if (!policy(token.get()).survivesFireAndLava()) applyObservedDamage(item, token.get(), damage, cause);
-        } else if (event.getCause() == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION
-                || event.getCause() == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION) {
-            applyObservedDamage(item, token.get(), damage, cause);
+        var kind = event.getCause();
+        String cause = "damage-" + kind.name();
+        boolean heat = heatDamage(kind);
+        if (heat && policy(token.get()).survivesFireAndLava()) return;
+        boolean observedDamage = heat || kind == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION
+                || kind == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION;
+        if (observedDamage || damageReads.containsKey(item.getUniqueId())) {
+            queueDamage(item, token.get(), damage, cause, observedDamage);
         } else if (damage >= item.getHealth()) {
             lose(item, token.get(), cause);
         } else {
@@ -329,20 +332,63 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         return switch (cause) { case FIRE, FIRE_TICK, LAVA, HOT_FLOOR -> true; default -> false; };
     }
 
-    private void applyObservedDamage(Item item, ItemToken token, double damage, String cause) {
+    record LethalDamage(String cause, boolean observed) {}
+
+    /** Fold distinct owner callbacks in order without storing an unbounded list of small hits. */
+    static final class DamageSequence {
+        private final int startingHealth;
+        private int remainingHealth;
+        private LethalDamage lethal;
+
+        DamageSequence(int startingHealth) {
+            this.startingHealth = startingHealth;
+            this.remainingHealth = startingHealth;
+        }
+
+        void add(double damage, String cause, boolean observed) {
+            if (lethal != null) return;
+            if (damage >= remainingHealth) lethal = new LethalDamage(cause, observed);
+            else remainingHealth = Math.max(1, remainingHealth - (int) Math.ceil(damage));
+        }
+
+        boolean matches(int currentHealth) { return currentHealth == startingHealth; }
+        int remainingHealth() { return remainingHealth; }
+        LethalDamage lethal() { return lethal; }
+    }
+
+    private record PendingDamage(Item item, ItemToken token, UUID world, byte[] bytes, DamageSequence damage) {
+        boolean matches(Item source, ItemToken observed) {
+            return item == source && token.equals(observed) && world.equals(source.getWorld().getUID())
+                    && exact(source.getItemStack(), bytes);
+        }
+    }
+
+    private void queueDamage(Item item, ItemToken token, double damage, String cause, boolean observedDamage) {
         UUID id = item.getUniqueId();
+        var pending = damageReads.get(id);
+        if (pending != null) {
+            if (pending.matches(item, token)) pending.damage().add(damage, cause, observedDamage);
+            return;
+        }
         if (!busy.add(id)) return;
-        WorldScheduler.Anchor observed = anchor(item);
-        byte[] bytes = item.getItemStack().serializeAsBytes();
+        var request = new PendingDamage(item, token, item.getWorld().getUID(), item.getItemStack().serializeAsBytes(),
+                new DamageSequence(item.getHealth()));
+        request.damage().add(damage, cause, observedDamage);
+        damageReads.put(id, request);
         repository.tower(token.tower()).whenComplete((found, failure) -> {
             if (!plugin.isEnabled()) return;
             Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!damageReads.remove(id, request)) return;
                 busy.remove(id);
-                if (failure != null || found.filter(TowerSnapshot::mutationReady).filter(row ->
-                        matchesGround(item, token, row.state(), observed)).isEmpty() || !exact(item.getItemStack(), bytes)) return;
-                int health = item.getHealth();
-                if (damage >= health) lose(item, token, cause, observed, true);
-                else item.setHealth(Math.max(1, health - (int) Math.ceil(damage)));
+                if (closed || failure != null || !request.matches(item, token)
+                        || !request.damage().matches(item.getHealth())) return;
+                var current = anchor(item);
+                if (found.filter(TowerSnapshot::mutationReady).filter(row ->
+                        matchesGround(item, token, row.state(), current)).isEmpty()) return;
+                var sequence = request.damage();
+                if (item.getHealth() != sequence.remainingHealth()) item.setHealth(sequence.remainingHealth());
+                var lethal = sequence.lethal();
+                if (lethal != null) lose(item, token, lethal.cause(), current, lethal.observed());
             });
         });
     }
@@ -455,7 +501,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         if (Arrays.stream(event.getInventory().getMatrix()).anyMatch(identity::marked)) event.getInventory().setResult(null);
     }
     @Override public void close() {
-        closed = true; pulse.cancel(); HandlerList.unregisterAll(this); sessions.clear(); known.clear(); physics.clear();
+        closed = true; pulse.cancel(); HandlerList.unregisterAll(this); sessions.clear(); known.clear(); physics.clear(); damageReads.clear();
         // Pending intent remains durable; shutdown must not refund, respawn or infer loss.
     }
 }
