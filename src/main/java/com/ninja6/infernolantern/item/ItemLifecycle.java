@@ -33,7 +33,8 @@ public final class ItemLifecycle implements AutoCloseable {
         boolean verify(Claim claim);
     }
     public static final String REJECTION = "This tower copy is no longer valid or is already placed. Please contact an admin.";
-    private static final Set<String> HEAT_LOSS_CAUSES = Set.of("damage-FIRE", "damage-FIRE_TICK", "damage-LAVA", "damage-HOT_FLOOR");
+    private static final Set<String> OBSERVED_DAMAGE_LOSS_CAUSES = Set.of("damage-FIRE", "damage-FIRE_TICK",
+            "damage-LAVA", "damage-HOT_FLOOR", "damage-BLOCK_EXPLOSION", "damage-ENTITY_EXPLOSION");
     private final SqliteRepository repository;
     private final WorldScheduler scheduler;
     private final Set<UUID> admitted = ConcurrentHashMap.newKeySet();
@@ -45,23 +46,23 @@ public final class ItemLifecycle implements AutoCloseable {
         return execute(request, effects, false);
     }
 
-    /** Heat can move a drop across a chunk boundary without changing its journaled ground origin. */
-    CompletableFuture<Result> executeHeatLoss(Request request, Effects effects) {
+    /** Damage can reach a moving drop without changing its journaled ground origin. */
+    CompletableFuture<Result> executeObservedDamageLoss(Request request, Effects effects) {
         Objects.requireNonNull(request);
         if (request.action() != Action.LOSS || request.effects().version() != 1
-                || !HEAT_LOSS_CAUSES.contains(request.effects().content()))
-            throw new IllegalArgumentException("Heat loss evidence required");
+                || !OBSERVED_DAMAGE_LOSS_CAUSES.contains(request.effects().content()))
+            throw new IllegalArgumentException("Observed damage loss evidence required");
         return execute(request, effects, true);
     }
 
-    private CompletableFuture<Result> execute(Request request, Effects effects, boolean heatLoss) {
+    private CompletableFuture<Result> execute(Request request, Effects effects, boolean observedDamage) {
         Objects.requireNonNull(request); Objects.requireNonNull(effects);
         if (closed || !admitted.add(request.operation())) return CompletableFuture.completedFuture(new Result(Outcome.REJECTED, request.operation()));
         AtomicBoolean intentAttempted = new AtomicBoolean();
         // Existing receipts must never cause physical replay, including after reconnect/restart.
         return repository.operation(request.operation()).thenCompose(existing -> {
             if (existing.isPresent()) return CompletableFuture.completedFuture(new Result(
-                    existing.get().phase() == Phase.COMPLETE && sameReceipt(request, existing.get(), heatLoss)
+                    existing.get().phase() == Phase.COMPLETE && sameReceipt(request, existing.get(), observedDamage)
                             ? Outcome.COMMITTED : Outcome.QUARANTINED, request.operation()));
             return repository.tower(request.token().tower()).thenCompose(found -> {
                 if (closed || found.isEmpty() || !matches(request, found.get()))
@@ -70,7 +71,7 @@ public final class ItemLifecycle implements AutoCloseable {
                 Intent intent = new Intent(request.operation(), request.token().tower(), before.rowVersion(),
                         request.token().generation(), before.state().tower().deploymentRevision(),
                         "item-" + request.action().name().toLowerCase(Locale.ROOT), after,
-                        envelope(request, before.state(), heatLoss));
+                        envelope(request, before.state(), observedDamage));
                 intentAttempted.set(true);
                 return repository.beginIntent(intent).thenCompose(operation -> armPickup(request, operation))
                         .thenCompose(operation -> {
@@ -132,17 +133,17 @@ public final class ItemLifecycle implements AutoCloseable {
             @Override public boolean verify(Claim claim) { return false; }
         });
     }
-    private static boolean sameReceipt(Request r, Operation op, boolean heatLoss) {
+    private static boolean sameReceipt(Request r, Operation op, boolean observedDamage) {
         return op.intent().kind().equals("item-" + r.action().name().toLowerCase(Locale.ROOT))
                 && matches(r, new TowerSnapshot(op.before(), op.intent().expectedRowVersion(), null))
-                && ((!heatLoss && op.intent().effects().equals(r.effects()))
-                        || op.intent().effects().equals(envelope(r, op.before(), heatLoss)))
+                && ((!observedDamage && op.intent().effects().equals(r.effects()))
+                        || op.intent().effects().equals(envelope(r, op.before(), observedDamage)))
                 && after(r, op.before()).equals(op.intent().after());
     }
 
-    private static Document envelope(Request request, State before, boolean heatLoss) {
+    private static Document envelope(Request request, State before, boolean observedDamage) {
         var anchor = request.anchor();
-        if (heatLoss) {
+        if (observedDamage) {
             Ground ground = before.ground();
             anchor = new WorldScheduler.Anchor(ground.world(), ground.chunkX(), ground.chunkZ());
         }

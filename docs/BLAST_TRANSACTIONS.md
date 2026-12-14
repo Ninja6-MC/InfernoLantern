@@ -1,7 +1,8 @@
 # Lantern Blast Transactions
 
-Task #20 adds guarded damage-and-drop accounting and reusable world-owner effects.
-Production explosion event routing and provider validation remain pending.
+The native Paper runtime can route exact blast evidence from the configured named
+protection plugin into the guarded damage-and-drop transaction. A server without
+a compatible evidence provider keeps its existing reserved-block guards.
 
 ## Exposure and protection
 
@@ -27,12 +28,28 @@ staging, applying, verifying and committing. A revocable permit carries the last
 authorization to the SQLite commit boundary. Restoration has its own current physical
 authority, and compensation can restore only exact changes owned by the operation.
 
-The pinned Paper block and entity event surfaces are not used as an aggregated exposure
-producer here. A production router must prove stable same-explosion identity across
-relevant observations, establish trusted exposure even if a provider filters the block
-list, and prevent separate vanilla mutation of owned components that are handled by the
-lantern transaction. The typed caller boundary takes no Bukkit explosion events and
-cannot uncancel unrelated block, entity or player damage.
+The runtime observes the final Paper block and entity explosion callbacks and passes
+the exact event object and current tower projection to the single enabled
+`PaperBlastProvider` registered by the configured protection plugin. The provider
+must correlate the native invocation across its observations, name only the exposed
+owned blocks and entities, and supply the applicable damage and explicit variant
+multiplier and protection policy. A rechecked component decision and a revocable
+physical-authority permit are required for transaction admission and settlement.
+New registrations, removal, or disabling of the configured blast provider revoke
+proofs captured under the previous registration before they can commit. Distinct
+invocations wait in capture order for the same deployment. The bounded queue drops
+duplicate IDs and expires observations that could not start within five seconds.
+A cancelled event contributes a denial. The tower-only override may accept explicit
+denials only with independent authority to mutate the owned effects.
+
+The public pinned Paper events expose a mutable block list and an optional explosion
+source but no invocation identifier shared with damage callbacks or raw tower damage
+for a block-only hit. A filtered list cannot prove missing exposure. This integration
+does not infer damage from event yield or approximate an explosion from coordinates.
+A provider must supply the missing evidence from its pinned integration and its
+explicit damage policy. Its absence, duplicate registrations, or incomplete evidence
+leave the tower protected. The native guard removes only reserved cells from the
+vanilla block list and never changes global cancellation or unrelated effects.
 
 ## Transaction and recovery
 
@@ -63,15 +80,25 @@ proved, the full admitted cooldown starts at the verified recovery commit. Unkno
 physical outcomes remain pending. The default Paper recovery port still has no
 blast-aware matched-save observation.
 
-Publication ends staging invulnerability. A future native damage router can use the
-exact origin-drop check to withhold damage only from the event that delivered that
-entity. A distinct blast or replacement ground entity does not inherit the originating
-protection. Active items otherwise follow the existing ground damage policy.
+The owner stages the drop outside the still-solid base after the native explosion
+callback returns. Publication ends staging invulnerability. A later blast can
+damage or consume a published drop through the normal ground-item policy. Damage
+uses the current loaded chunk of the exact tracked drop for removal and preserves
+its original delivery chunk in the journal. Distinct damage callbacks received
+during the same custody read apply in order to the exact published item. The
+first lethal hit admitted by the exact delivery receipt supplies the loss cause.
+A maximum-HP reload preserves that delivery when the native migration records
+prove each intervening version and retain the exact ground representation. A
+verified blast-loss receipt retains the delivered award and places a subsequent
+startup on review hold, consistent with other intentional native ground losses.
 
 ## Verification
 
-Local tests exercise mixed protection, incomplete evidence, timer and HP calculation,
-replay, simultaneous defeat, matched-save recovery, and the actual Paper adapter
-against strict API doubles. Live Paper exposure, provider event precedence, chained
-blast damage, Java/Bedrock appearance, and incidental Wither spawn blast behavior still
-require separate acceptance. This path grants no direct boss combat support.
+Local tests exercise exact named registration, mixed protection, incomplete
+evidence, timer and HP calculation, replay, simultaneous defeat, and compact and
+expanded blast custody across compensated attempts, restart and pickup. Paper
+effects are tested against strict API doubles. Live evidence still needs an approved
+producer on the pinned server. Exercise provider filtering and cancellation,
+one loss or item per tower, an independent chained blast, cleanup of the physical
+base and visual, and incidental Wither spawn exposure. This path grants no direct
+boss combat support.

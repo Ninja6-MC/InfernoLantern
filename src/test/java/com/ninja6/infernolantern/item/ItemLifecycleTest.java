@@ -2,9 +2,12 @@ package com.ninja6.infernolantern.item;
 
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.*;
+import com.ninja6.infernolantern.repository.NativePortableCustody.GroundLossPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
@@ -180,19 +183,69 @@ class ItemLifecycleTest {
         assertEquals(ItemLifecycle.Outcome.QUARANTINED, drain(service.execute(request, successful)).outcome());
         assertEquals(1, physicalEffects.get());
     }
-    @Test void heatLossSchedulesInObservedChunkAndKeepsTheRecordedGroundAnchor() throws Exception {
+    @Test
+    void independentLethalBlastSurvivesAnEarlierNonlethalBlastWhileTheReadIsPending() throws Exception {
+        assertEquals(ItemLifecycle.Outcome.COMMITTED,
+                drain(service.execute(request(ItemLifecycle.Action.DROP, token(1), entity), successful)).outcome());
+
+        var pending = new PaperGroundItems.DamageSequence(5);
+        pending.add(1, "damage-BLOCK_EXPLOSION", true);
+        assertNull(pending.result(GroundLossPolicy.NATIVE_BLAST).lethal());
+        assertEquals(4, pending.result(GroundLossPolicy.NATIVE_BLAST).remainingHealth());
+        pending.add(5, "damage-ENTITY_EXPLOSION", true);
+        pending.add(6, "damage-LAVA", true);
+
+        assertTrue(pending.matches(5));
+        assertFalse(pending.matches(4));
+        var result = pending.result(GroundLossPolicy.NATIVE_BLAST);
+        assertEquals(4, result.remainingHealth());
+        assertEquals(new PaperGroundItems.LethalDamage("damage-ENTITY_EXPLOSION", true), result.lethal());
+        var moved = new WorldScheduler.Anchor(world, 1, 0);
+        var loss = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token(2), 1, entity,
+                moved, null, new Document(1, result.lethal().cause()));
+        scheduler.anchors.clear();
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
+        assertEquals(List.of(moved, moved), scheduler.anchors);
+        assertEquals(Form.LOST, current().state().tower().form());
+        assertEquals(2, physicalEffects.get());
+    }
+
+    @Test
+    void onlyTheExactDeliveryPolicyCanMakeQueuedDamageLethal() {
+        var pending = new PaperGroundItems.DamageSequence(5);
+        pending.add(4, "damage-BLOCK_EXPLOSION", true);
+        pending.add(1, "damage-CONTACT", false);
+        pending.add(5, "damage-ENTITY_EXPLOSION", true);
+        pending.add(5, "damage-LAVA", true);
+
+        assertEquals(new PaperGroundItems.DamageResult(1,
+                        new PaperGroundItems.LethalDamage("damage-CONTACT", false)),
+                pending.result(GroundLossPolicy.GENERIC));
+        assertEquals(new PaperGroundItems.DamageResult(1,
+                        new PaperGroundItems.LethalDamage("damage-LAVA", true)),
+                pending.result(GroundLossPolicy.NATIVE_STRUCTURE));
+        assertEquals(new PaperGroundItems.DamageResult(1,
+                        new PaperGroundItems.LethalDamage("damage-ENTITY_EXPLOSION", true)),
+                pending.result(GroundLossPolicy.NATIVE_BLAST));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "damage-LAVA", "damage-BLOCK_EXPLOSION", "damage-ENTITY_EXPLOSION"
+    })
+    void observedDamageLossSchedulesInObservedChunkAndKeepsTheRecordedGroundAnchor(String cause) throws Exception {
         assertEquals(ItemLifecycle.Outcome.COMMITTED,
                 drain(service.execute(request(ItemLifecycle.Action.DROP, token(1), entity), successful)).outcome());
         var observed = new WorldScheduler.Anchor(world, 1, 0);
         var loss = new ItemLifecycle.Request(UUID.randomUUID(), ItemLifecycle.Action.LOSS, token(2), 1, entity,
-                observed, null, new Document(1, "damage-LAVA"));
+                observed, null, new Document(1, cause));
         scheduler.anchors.clear();
-        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeHeatLoss(loss, successful)).outcome());
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
         assertEquals(List.of(observed, observed), scheduler.anchors);
         var receipt = await(repository.operation(loss.operation())).orElseThrow();
         assertEquals(anchor, RecoveryEnvelope.decode(receipt.intent().effects()).orElseThrow().anchor());
         assertEquals(Form.LOST, current().state().tower().form());
-        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeHeatLoss(loss, successful)).outcome());
+        assertEquals(ItemLifecycle.Outcome.COMMITTED, drain(service.executeObservedDamageLoss(loss, successful)).outcome());
         assertEquals(2, physicalEffects.get());
     }
     @Test void metadataAndStackBoundsFailClosed() {

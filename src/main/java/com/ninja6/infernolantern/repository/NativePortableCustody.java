@@ -5,6 +5,7 @@ import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.catalog.LightReconciler;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
+import com.ninja6.infernolantern.structure.BlastImpact;
 import com.ninja6.infernolantern.structure.StructureLifecycle;
 
 import java.io.IOException;
@@ -67,6 +68,8 @@ public final class NativePortableCustody {
     private static final String ITEM_LOSS = "item-loss";
     private static final Set<String> GROUND_LOSS_CAUSES = Set.of(
             "despawn", "damage-FIRE", "damage-FIRE_TICK", "damage-LAVA", "damage-HOT_FLOOR");
+    private static final Set<String> BLAST_GROUND_LOSS_CAUSES = Set.of(
+            "damage-BLOCK_EXPLOSION", "damage-ENTITY_EXPLOSION");
     private static final Set<String> NATIVE_PLACEMENT_TERRAIN = Set.of("minecraft:air", "minecraft:cave_air", "minecraft:void_air");
 
     private NativePortableCustody() {}
@@ -162,7 +165,10 @@ public final class NativePortableCustody {
         int step = (int) ((generation - 1) % COMPACT_CYCLE.size());
         boolean loss = step == COMPACT_CYCLE.size() - 1 && ITEM_LOSS.equals(intent.kind());
         boolean expandedTurn = EXPANDED_TRANSITIONS.contains(intent.kind());
-        if (before.tower().form() == Form.EXPANDED && !expandedTurn
+        if (isBlast(intent.kind())) {
+            if (step != 1 || blastKind(before.tower().form()) == null
+                    || !intent.kind().equals(blastKind(before.tower().form()))) return false;
+        } else if (before.tower().form() == Form.EXPANDED && !expandedTurn
                 || !expandedTurn && !loss && !COMPACT_CYCLE.get(step).equals(intent.kind())) return false;
         var recipe = RecoveryEnvelope.decode(intent.effects()).orElse(null);
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
@@ -284,21 +290,90 @@ public final class NativePortableCustody {
         }
     }
 
+    public enum GroundLossPolicy {
+        GENERIC, NATIVE_STRUCTURE, NATIVE_BLAST;
+
+        public boolean permits(String cause) {
+            return switch (this) {
+                case GENERIC -> cause.equals("despawn") || cause.matches("damage-[A-Z_]+");
+                case NATIVE_STRUCTURE -> GROUND_LOSS_CAUSES.contains(cause);
+                case NATIVE_BLAST -> GROUND_LOSS_CAUSES.contains(cause) || BLAST_GROUND_LOSS_CAUSES.contains(cause);
+            };
+        }
+    }
+
     private static boolean admitsGroundLoss(Connection connection, Intent intent, State before,
                                             RecoveryEnvelope.Context recipe) throws Exception {
-        var ground = before.ground();
         var cause = recipe.original();
-        if (!"active".equals(ground.status())
-                || cause.version() != 1 || !GROUND_LOSS_CAUSES.contains(cause.content())
-                || !intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))) return false;
+        return cause.version() == 1 && intent.effects().equals(RecoveryEnvelope.item(ITEM_LOSS, recipe.anchor(), cause))
+                && groundLossPolicy(connection, before, intent.expectedRowVersion())
+                        .filter(policy -> policy.permits(cause.content())).isPresent();
+    }
+
+    static Optional<GroundLossPolicy> groundLossPolicy(Connection connection, State before, long rowVersion)
+            throws Exception {
+        var ground = before.ground();
+        if (ground == null || !"active".equals(ground.status())) return Optional.empty();
         var breaking = SqliteRepository.loadOperation(connection, ground.deliveryOperation());
-        return breaking != null && breaking.phase() == Phase.COMPLETE && breaking.rowVersion() == 2
-                && isGroundExit(breaking.intent().kind()) && VERIFIED_STRUCTURE.equals(breaking.evidence())
-                && before.equals(breaking.intent().after());
+        if (breaking == null || breaking.phase() != Phase.COMPLETE || breaking.rowVersion() != 2
+                || !isGroundExit(breaking.intent().kind()) || !VERIFIED_STRUCTURE.equals(breaking.evidence())) return Optional.empty();
+        var delivered = breaking.intent().after();
+        var context = RecoveryEnvelope.decode(breaking.intent().effects()).orElse(null);
+        if (!ground.equals(delivered.ground()) || !delivered.tower().id().equals(before.tower().id())
+                || context == null || !RecoveryEnvelope.supports(provisionalExit(breaking, context, true), context)
+                || !matchesGroundHistory(connection, breaking, before, rowVersion)) return Optional.empty();
+        return Optional.of(isBlast(breaking.intent().kind()) ? GroundLossPolicy.NATIVE_BLAST : GroundLossPolicy.NATIVE_STRUCTURE);
+    }
+
+    /** The original delivery stays authoritative through proved HP-only migrations and untouched pickups. */
+    private static boolean matchesGroundHistory(Connection connection, Operation delivery, State current, long rowVersion)
+            throws Exception {
+        long version = Math.addExact(delivery.intent().expectedRowVersion(), 2);
+        State state = delivery.intent().after();
+        if (version >= rowVersion) return version == rowVersion && state.equals(current);
+        try (var query = connection.prepareStatement("""
+                SELECT id FROM operations WHERE tower_id=? AND expected_version>=? AND expected_version<?
+                ORDER BY expected_version
+                """)) {
+            query.setString(1, current.tower().id().toString());
+            query.setLong(2, version);
+            query.setLong(3, rowVersion);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    var operation = SqliteRepository.loadOperation(connection, uuid(rows, "id"));
+                    if (operation == null || operation.intent().expectedRowVersion() != version
+                            || !state.equals(operation.before())) return false;
+                    var intent = operation.intent();
+                    if (MAXIMUM_KIND.equals(intent.kind()) && operation.phase() == Phase.COMPLETE && operation.rowVersion() == 0
+                            && HEALTH_EVIDENCE.equals(operation.evidence()) && intent.effects().equals(new Document(1, HEALTH_CAPTURE))
+                            && validHealthChange(MAXIMUM_KIND, state, intent.after())) {
+                        state = intent.after();
+                        version = healthReceiptEnd(version, operation.rowVersion());
+                    } else if (ITEM_PICKUP.equals(intent.kind()) && operation.phase() == Phase.ROLLED_BACK && operation.rowVersion() == 2
+                            && PICKUP_ROLLBACK.equals(operation.evidence())) {
+                        verifyPickupAttempt(operation, PICKUP_ROLLBACK);
+                        version = Math.addExact(version, 2);
+                    } else return false;
+                }
+            }
+        }
+        return version == rowVersion && state.equals(current);
     }
 
     private static boolean isGroundExit(String kind) {
-        return "structure-break".equals(kind) || STRUCTURE_EXIT_RECOVER.equals(kind);
+        return "structure-break".equals(kind) || STRUCTURE_EXIT_RECOVER.equals(kind) || isBlast(kind);
+    }
+
+    private static boolean isBlast(String kind) {
+        return STRUCTURE_BLAST.equals(kind) || STRUCTURE_EXIT_BLAST.equals(kind);
+    }
+
+    private static String blastKind(Form form) {
+        return switch (form) {
+            case COMPACT -> STRUCTURE_BLAST;
+            case EXPANDED -> STRUCTURE_EXIT_BLAST;
+            default -> null;
+        };
     }
 
     private static boolean hasExpansionRoom(Connection connection) throws SQLException {
@@ -321,7 +396,7 @@ public final class NativePortableCustody {
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
                       WHERE kind NOT IN (?,?,?,?,?,?,?,?,?)
-                        AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?) OR (kind=? AND evidence=?))) LIMIT ?)
+                        AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?,?,?) OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, RepairPayment.KIND);
             query.setString(2, EXPAND);
@@ -334,9 +409,11 @@ public final class NativePortableCustody {
             query.setString(9, REPAIR_COOLING_KIND);
             query.setString(10, CampaignDelivery.KIND);
             query.setString(11, STRUCTURE_EXIT_RECOVER);
-            query.setString(12, ITEM_PICKUP);
-            query.setString(13, PICKUP_ROLLBACK);
-            query.setInt(14, MAX_PHYSICAL_HISTORY);
+            query.setString(12, STRUCTURE_BLAST);
+            query.setString(13, STRUCTURE_EXIT_BLAST);
+            query.setString(14, ITEM_PICKUP);
+            query.setString(15, PICKUP_ROLLBACK);
+            query.setInt(16, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -432,7 +509,7 @@ public final class NativePortableCustody {
         var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows, definition);
         if (pending) return Optional.empty();
 
-        if (!journal.expandedHistory().isEmpty()) {
+        if (!journal.expandedHistory().isEmpty() || journal.completed().stream().anyMatch(op -> isBlast(op.intent().kind()))) {
             return Optional.of(verifyExpandedHistory(connection, tower, journal, award));
         }
 
@@ -644,7 +721,8 @@ public final class NativePortableCustody {
                     require(placed != null && broken == null && placedState.components().equals(op.before().components()));
                     placedState = op.intent().after();
                 }
-                case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT, "structure-break" -> {
+                case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT,
+                        STRUCTURE_BLAST, STRUCTURE_EXIT_BLAST, "structure-break" -> {
                     require(placed != null && broken == null);
                     var visual = verifyStructureChange(op, placedState, placed.helmet());
                     require(addEntityIds(seenEntities, op.intent().after()));
@@ -716,37 +794,18 @@ public final class NativePortableCustody {
         boolean complete = op.phase() == Phase.COMPLETE;
         require((complete ? VERIFIED_STRUCTURE : COMPENSATED).equals(op.evidence()) && context.inventory() == null);
         String kind = op.intent().kind();
-        String action = switch (kind) {
-            case EXPAND -> "EXPAND";
-            case STRUCTURE_EXIT_COMPACT -> "COMPACT";
-            case STRUCTURE_EXIT_RECOVER -> "ADMIN_RECOVER";
-            case STRUCTURE_DEFEAT -> "DEFEAT";
-            case "structure-break" -> "BREAK";
-            default -> throw new IOException("Unsupported structure transition");
-        };
         require(RecoveryEnvelope.supports(provisionalExit(op, context, complete), context));
         String evidence = context.original().content();
         int separator = evidence.indexOf('\n');
         require(separator > 0);
         String request = evidence.substring(0, separator);
-        UUID actor = verifyStructureRequest(request, op.intent(), action, base);
-        var policy = STRUCTURE_POLICY.matcher(request.substring(request.indexOf(", policy=Policy[")));
-        require(policy.matches());
-        long duration = Long.parseLong(policy.group(2));
-        boolean override = Boolean.parseBoolean(policy.group(4));
-        if (EXPAND.equals(kind)) {
-            double percent = Double.parseDouble(policy.group(1));
-            require(actor.equals(after.tower().controller()) && Double.isFinite(percent) && percent > 0 && percent <= 100
-                    && StructureLifecycle.hasExpansionHealth(before.tower(), percent)
-                    && (override || Long.parseLong(policy.group(3)) >= before.tower().expandAfter()));
-        }
-        if (timedStructureExit(kind)) {
-            require(context.exitCooldownMillis() != null && context.exitCooldownMillis() == duration);
-            require(switch (kind) {
-                case STRUCTURE_EXIT_RECOVER -> override;
-                case STRUCTURE_DEFEAT -> !override && before.tower().hp() == 0 && "0".equals(policy.group(3));
-                default -> override || actor.equals(before.tower().controller());
-            });
+        int physicalStart = separator + 1;
+        if (isBlast(kind)) {
+            physicalStart = evidence.indexOf('\n', physicalStart) + 1;
+            require(physicalStart > separator);
+            verifyBlastRequest(op.intent(), context, request);
+        } else {
+            verifyNonBlastRequest(op, context, base, kind, request);
         }
 
         var priorBlocks = blocks(before);
@@ -783,7 +842,7 @@ public final class NativePortableCustody {
         String suffix = "];beforeVisuals=[" + oldVisual.entity() + ":" + oldHelmet + "];stagedVisuals="
                 + (newVisual == null ? "[];stagedGround=" + after.ground().entity()
                                     : "[" + newVisual.entity() + "];stagedGround=none");
-        String physical = evidence.substring(separator + 1);
+        String physical = evidence.substring(physicalStart);
         require(physical.startsWith(prefix) && physical.endsWith(suffix)
                 && physical.length() >= prefix.length() + suffix.length());
         String encoded = physical.substring(prefix.length(), physical.length() - suffix.length());
@@ -792,6 +851,55 @@ public final class NativePortableCustody {
             return null;
         }
         return decodeHelmet(encoded);
+    }
+
+    private static void verifyBlastRequest(Intent intent, RecoveryEnvelope.Context context, String request)
+            throws IOException {
+        String prefix = "blast-request:" + intent.id() + ":" + intent.towerId() + ":" + intent.expectedRowVersion()
+                + ":" + intent.expectedGeneration() + ":" + intent.expectedDeploymentRevision() + ":";
+        require(request.startsWith(prefix));
+        String[] policy = request.substring(prefix.length()).split(":", -1);
+        require(policy.length == 2);
+        for (String value : policy) {
+            long number = Long.parseLong(value);
+            require(number >= 0 && value.equals(Long.toString(number)));
+        }
+        require(context.exitCooldownMillis() == null
+                || context.exitCooldownMillis() == Long.parseLong(policy[1]));
+        require(BlastImpact.fromJournal(context.original().content()).operation(intent.towerId()).equals(intent.id()));
+    }
+
+    private static void verifyNonBlastRequest(Operation op, RecoveryEnvelope.Context context, Position base,
+                                              String kind, String request) throws IOException {
+        String action = switch (kind) {
+            case EXPAND -> "EXPAND";
+            case STRUCTURE_EXIT_COMPACT -> "COMPACT";
+            case STRUCTURE_EXIT_RECOVER -> "ADMIN_RECOVER";
+            case STRUCTURE_DEFEAT -> "DEFEAT";
+            case "structure-break" -> "BREAK";
+            default -> throw new IOException("Unsupported structure transition");
+        };
+        var before = op.before();
+        var after = op.intent().after();
+        UUID actor = verifyStructureRequest(request, op.intent(), action, base);
+        var policy = STRUCTURE_POLICY.matcher(request.substring(request.indexOf(", policy=Policy[")));
+        require(policy.matches());
+        long duration = Long.parseLong(policy.group(2));
+        boolean override = Boolean.parseBoolean(policy.group(4));
+        if (EXPAND.equals(kind)) {
+            double percent = Double.parseDouble(policy.group(1));
+            require(actor.equals(after.tower().controller()) && Double.isFinite(percent) && percent > 0 && percent <= 100
+                    && StructureLifecycle.hasExpansionHealth(before.tower(), percent)
+                    && (override || Long.parseLong(policy.group(3)) >= before.tower().expandAfter()));
+        }
+        if (timedStructureExit(kind)) {
+            require(context.exitCooldownMillis() != null && context.exitCooldownMillis() == duration);
+            require(switch (kind) {
+                case STRUCTURE_EXIT_RECOVER -> override;
+                case STRUCTURE_DEFEAT -> !override && before.tower().hp() == 0 && "0".equals(policy.group(3));
+                default -> override || actor.equals(before.tower().controller());
+            });
+        }
     }
 
     private static ResourceBytes decodeHelmet(String encoded) throws IOException {
@@ -955,6 +1063,8 @@ public final class NativePortableCustody {
         int expansionAttempts = 0;
         Operation activeExpansion = null;
         ResourceBytes activeHelmet = null;
+        ResourceBytes compactHelmet = null;
+        Operation compactPlacement = null;
         State state = dormant;
         long expectedVersion = 0;
         try (var query = connection.prepareStatement("SELECT id,tower_id,kind,phase,expected_version,expected_generation,"
@@ -1027,6 +1137,32 @@ public final class NativePortableCustody {
                         }
                         continue;
                     }
+                    if (isBlast(actualKind)) {
+                        var op = readOperation(connection, rows, timedStructureExit(actualKind) ? 3 : 2, expectedVersion);
+                        boolean complete = op.phase() == Phase.COMPLETE;
+                        boolean expanded = state.tower().form() == Form.EXPANDED;
+                        require(step == 1 && actualKind.equals(blastKind(state.tower().form()))
+                                && state.equals(op.before()) && expanded == (activeExpansion != null)
+                                && (complete && receiptVersion == 2
+                                    || op.phase() == Phase.ROLLED_BACK && (receiptVersion == 2 || receiptVersion == 3)));
+                        var helmet = expanded ? activeHelmet : compactHelmet;
+                        if (!expanded && helmet == null && compactPlacement != null) {
+                            helmet = verifySettledPlacement(compactPlacement).helmet();
+                        }
+                        require(helmet != null);
+                        verifyStructureChange(op, state, helmet);
+                        if (complete) {
+                            require(index + rollbacks.size() < MAX_PHYSICAL_HISTORY);
+                            operations.add(op);
+                            state = op.intent().after();
+                            activeExpansion = null;
+                            activeHelmet = null;
+                            compactHelmet = null;
+                            compactPlacement = null;
+                        }
+                        expectedVersion = Math.addExact(expectedVersion, 2);
+                        continue;
+                    }
                     if (EXPANDED_TRANSITIONS.contains(actualKind)) {
                         boolean expanding = EXPAND.equals(actualKind);
                         var op = readOperation(connection, rows, expanding ? 2 : 3, expectedVersion);
@@ -1045,6 +1181,9 @@ public final class NativePortableCustody {
                             require(activeExpansion != null);
                             if (complete) {
                                 expandedHistory.add(op);
+                                if (op.intent().after().tower().form() == Form.COMPACT) {
+                                    compactHelmet = verifyStructureChange(op, state, activeHelmet);
+                                }
                                 if (STRUCTURE_EXIT_RECOVER.equals(actualKind)) {
                                     require(index + rollbacks.size() < MAX_PHYSICAL_HISTORY);
                                     operations.add(op);
@@ -1103,6 +1242,10 @@ public final class NativePortableCustody {
                     } else {
                         if (armedPickupReceipt) verifyPickupAttempt(op, PICKUP_COMPLETE);
                         operations.add(op);
+                        if ("structure-place".equals(kind)) {
+                            compactPlacement = op;
+                            compactHelmet = null;
+                        }
                         state = op.intent().after();
                     }
                     expectedVersion = Math.addExact(expectedVersion, pickupIntent ? 1 : 2);
