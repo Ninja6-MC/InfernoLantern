@@ -9,6 +9,7 @@ import com.ninja6.infernolantern.award.PaperAwardSaveFence;
 import com.ninja6.infernolantern.award.PaperAwardSaveWitness;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.catalog.CatalogService;
+import com.ninja6.infernolantern.health.TowerHealth;
 import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperGroundItems;
@@ -16,6 +17,7 @@ import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.pack.PackPlan;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
+import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
@@ -141,6 +143,12 @@ public final class PaperNativeGameplay implements AutoCloseable {
 
     public void catalogChanged() {
         if (ready()) compact.catalogChanged();
+    }
+
+    CompletableFuture<TowerHealth.DamageResult> damage(CatalogService.Snapshot settings, TowerSnapshot row,
+                                                       TowerHealth.Damage hit, TowerHealth.DamageAccess source) {
+        if (!ready()) return CompletableFuture.failedFuture(new IllegalStateException("Native gameplay is unavailable"));
+        return compact.damage(settings, row, hit, source);
     }
 
     public boolean ready() { return ready && !closed; }

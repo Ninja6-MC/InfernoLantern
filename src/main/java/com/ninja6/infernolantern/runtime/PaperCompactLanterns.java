@@ -9,12 +9,15 @@ import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.catalog.LightReconciler;
 import com.ninja6.infernolantern.catalog.PaperLightEffects;
 import com.ninja6.infernolantern.catalog.PaperWorldRef;
+import com.ninja6.infernolantern.health.TargetHealth;
+import com.ninja6.infernolantern.health.TowerHealth;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.repair.PaperRepairSlotProvider;
 import com.ninja6.infernolantern.repair.RepairService;
 import com.ninja6.infernolantern.repository.CommitPermit;
+import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
@@ -104,6 +107,16 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final PaperNativeAccess access;
     private final StructureLifecycle structures;
     private final LightReconciler lighting;
+    private final TowerHealth health;
+    private final PaperTargetHealth targetHealth;
+    private record HealthWork(Placed projection, Set<Cell> footprint, World world, Cell base,
+                              boolean ticket, CommitPermit lifetime, long catalogRevision) {
+        void release(JavaPlugin plugin) {
+            lifetime.revoke();
+            if (ticket) world.removePluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin);
+        }
+    }
+    private final Map<UUID, HealthWork> healthWork = new HashMap<>();
     private record LightWork(CompletableFuture<Void> finished, World world, Cell base, boolean ticket) {
         void release(JavaPlugin plugin) {
             if (ticket) world.removePluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin);
@@ -124,6 +137,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
     private boolean closed;
+    private boolean capacityReported;
 
     public PaperCompactLanterns(JavaPlugin plugin, SqliteRepository repository, WorldScheduler scheduler,
                                 CatalogService catalog, OverrideSessions sessions, PaperGroundItems ground,
@@ -142,6 +156,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         this.access = new PaperNativeAccess(sessions, catalog, plugin.getLogger());
         this.structures = new StructureLifecycle(repository, scheduler);
         this.lighting = new LightReconciler(repository, scheduler);
+        this.health = new TowerHealth(repository, catalog, scheduler, structures, System::currentTimeMillis);
+        this.targetHealth = new PaperTargetHealth(plugin, repository, new TargetHealth(repository, scheduler),
+                this::healthTarget, (target, row) -> observed(target.base(), row)
+                        && !moving.contains(target.tower()) && intact(plugin.getServer().getWorld(target.base().world()), row, null)
+                        && javaReady.test(target.viewer(), row.state().tower().variantId()));
         this.repairView = new PaperCompactRepairView(plugin, repository, catalog, sessions, ground.identity(),
                 this::canInspectRepair, this::canTransition, this::transition, this::authorizeRepair,
                 new PaperCompactRepairView.Switches() {
@@ -186,7 +205,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         manager.registerEvents(pistons, plugin);
         manager.registerEvents(repairView, plugin);
         started = true;
-        if (resumed != null) owner(() -> reconcileLight(cell(resumed.tower().position())));
+        targetHealth.start();
+        if (resumed != null) owner(() -> reconcileDeployed(cell(resumed.tower().position())));
     }
 
     @EventHandler
@@ -207,15 +227,166 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     public void catalogChanged() {
         requireOwner();
-        for (Cell base : List.copyOf(placed.keySet())) reconcileLight(base);
+        for (Cell base : List.copyOf(placed.keySet())) reconcileDeployed(base);
     }
 
     private void reconcileChunk(Chunk chunk) {
         UUID world = chunk.getWorld().getUID();
         int x = chunk.getX(), z = chunk.getZ();
         for (Cell base : List.copyOf(placed.keySet())) {
-            if (base.world().equals(world) && base.x() >> 4 == x && base.z() >> 4 == z) reconcileLight(base);
+            if (base.world().equals(world) && base.x() >> 4 == x && base.z() >> 4 == z) reconcileDeployed(base);
         }
+    }
+
+    private void reconcileDeployed(Cell base) {
+        requireOwner();
+        var projection = placed.get(base);
+        if (projection == null || projection.form() != Form.EXPANDED || moving.contains(projection.tower())) return;
+        var light = lightWork.get(projection.tower());
+        if (light != null) {
+            light.finished().thenRun(() -> owner(() -> reconcileDeployed(base)));
+            return;
+        }
+        repository.tower(projection.tower()).thenAccept(found -> owner(() -> {
+            var row = found.orElse(null);
+            if (row == null || placed.get(base) != projection || !observed(base, row)
+                    || moving.contains(projection.tower())) return;
+            var settings = catalog.current().orElse(null);
+            if (settings != null && row.state().tower().hp() == 0) {
+                var runningLight = lightWork.get(projection.tower());
+                if (runningLight != null) {
+                    runningLight.finished().thenRun(() -> owner(() -> reconcileDeployed(base)));
+                    return;
+                }
+                var work = acquireHealth(base, row, settings);
+                if (work != null) {
+                    health.compactDefeated(settings, row, UUID.randomUUID(), defeated -> defeatEffects(work, settings, defeated))
+                            .whenComplete((result, failure) -> owner(() -> finishHealth(work, row, result, failure)));
+                    return;
+                }
+            }
+            reconcileLight(base);
+        }));
+    }
+
+    /** The source adapter supplies a current, exact non-blast hit and its revocable authorization. */
+    CompletableFuture<TowerHealth.DamageResult> damage(CatalogService.Snapshot settings, TowerSnapshot row,
+                                                        TowerHealth.Damage hit, TowerHealth.DamageAccess source) {
+        requireOwner();
+        var tower = row.state().tower();
+        if (tower.form() != Form.EXPANDED || tower.hp() <= 0) {
+            return CompletableFuture.failedFuture(new IllegalStateException("No ready native damage target"));
+        }
+        var work = acquireHealth(cell(tower.position()), row, settings);
+        if (work == null) return CompletableFuture.failedFuture(new IllegalStateException("Native damage target changed"));
+        return health.damage(settings, row, hit, exact -> {
+            if (!healthCurrent(work)) return null;
+            var admission = source.authorize(exact);
+            if (admission == null || !healthAllowed(work, exact.state(), PaperNativeAccess.Action.DAMAGE, false)
+                    || !intact(work.world(), exact, null)) return null;
+            var permit = admission.permit();
+            return new TowerHealth.Admission(permit == null ? work.lifetime() : CommitPermit.allOf(permit, work.lifetime()));
+        }, UUID.randomUUID(), defeated -> defeatEffects(work, settings, defeated))
+                .whenComplete((result, failure) -> owner(() -> finishHealth(work, row,
+                        result == null ? null : result.defeat(), null)));
+    }
+
+    private HealthWork acquireHealth(Cell base, TowerSnapshot row, CatalogService.Snapshot settings) {
+        var tower = row.state().tower();
+        var projection = placed.get(base);
+        var world = plugin.getServer().getWorld(base.world());
+        if (closed || !observed(base, row) || !catalog.isPublished(settings) || world == null
+                || !available(world, tower.position()) || !world.getChunkAt(base.x() >> 4, base.z() >> 4).isEntitiesLoaded()
+                || lightWork.containsKey(tower.id()) || moving.contains(tower.id())) return null;
+        var footprint = footprint(Set.of(base, above(base)), projection.footprint(), Set.of());
+        if (conflict(footprint, Set.of(), projection)) return null;
+        boolean ticket = world.addPluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin);
+        var work = new HealthWork(projection, footprint, world, base, ticket, new CommitPermit(), settings.revision());
+        moving.add(tower.id());
+        changing.addAll(footprint);
+        healthWork.put(tower.id(), work);
+        return work;
+    }
+
+    private StructureLifecycle.WorldEffects defeatEffects(HealthWork work, CatalogService.Snapshot settings,
+                                                          TowerSnapshot defeated) {
+        if (!catalog.isPublished(settings) || !intact(work.world(), defeated, null)) return null;
+        var tower = defeated.state().tower();
+        var entry = settings.entries().get(tower.variantId());
+        var template = appearance.apply(tower.variantId());
+        if (entry == null || template == null) return null;
+        return new PaperStructureEffects(new PaperStructureEffects.DefeatAccess() {
+            @Override public boolean allowed(StructureLifecycle.Request request, State state, boolean restoring) {
+                return healthAllowed(work, state, PaperNativeAccess.Action.DEFEAT, restoring);
+            }
+
+            @Override public CommitPermit commitPermit() {
+                return work.lifetime();
+            }
+        }, layout(tower.position(), entry.definition().geometry(), template.item(), false), false);
+    }
+
+    private boolean healthAllowed(HealthWork work, State state, PaperNativeAccess.Action action, boolean restoring) {
+        if (!healthCurrent(work)) return false;
+        Position base = state.tower().position();
+        for (Cell cell : work.footprint()) {
+            var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
+            if (!available(work.world(), target)
+                    || !protection.allowedAutonomous(action, state, target, restoring)) return false;
+        }
+        return healthCurrent(work);
+    }
+
+    private boolean healthCurrent(HealthWork work) {
+        return !closed && healthWork.get(work.projection().tower()) == work && placed.get(work.base()) == work.projection()
+                && plugin.getServer().getWorld(work.base().world()) == work.world()
+                && work.world().isChunkLoaded(work.base().x() >> 4, work.base().z() >> 4)
+                && work.world().getChunkAt(work.base().x() >> 4, work.base().z() >> 4).isEntitiesLoaded();
+    }
+
+    private void finishHealth(HealthWork work, TowerSnapshot observed, StructureLifecycle.Result defeat, Throwable failure) {
+        var tower = observed.state().tower();
+        if (!healthWork.remove(tower.id(), work)) return;
+        work.release(plugin);
+        if (failure != null || defeat != null && defeat.outcome() == StructureLifecycle.Outcome.QUARANTINED) {
+            plugin.getLogger().warning("Lantern health transition requires review.");
+            return;
+        }
+        if (defeat != null && defeat.outcome() == StructureLifecycle.Outcome.STORAGE_HELD) reportNativeCapacity();
+        if (defeat != null && defeat.outcome() == StructureLifecycle.Outcome.COMMITTED) {
+            publish(work.base(), new Placed(tower.id(), Form.COMPACT,
+                    Math.incrementExact(tower.deploymentRevision()), Set.of(work.base())));
+        }
+        finishMovement(changing, moving, work.footprint(), tower.id(), () -> {
+            var settings = catalog.current().orElse(null);
+            if (settings != null && settings.revision() != work.catalogRevision()) reconcileDeployed(work.base());
+            else reconcileLight(work.base());
+        });
+    }
+
+    private PaperTargetHealth.Selection healthTarget(Player viewer) {
+        if (!viewer.isOnline() || placed.values().stream().noneMatch(value -> value.form() == Form.EXPANDED)) {
+            return null;
+        }
+        var world = viewer.getWorld();
+        var eye = viewer.getEyeLocation();
+        var direction = eye.getDirection();
+        double limit = PaperTargetHealth.RANGE * PaperTargetHealth.RANGE;
+        PaperTargetHealth.Selection selected = null;
+        Set<Cell> footprint = Set.of();
+        for (var entry : placed.entrySet()) {
+            var base = entry.getKey();
+            var structure = entry.getValue();
+            if (!base.world().equals(world.getUID()) || structure.form() != Form.EXPANDED
+                    || moving.contains(structure.tower())) continue;
+            double distance = PaperTargetHealth.intersection(eye.toVector(), direction, structure.footprint(), limit);
+            if (distance > limit) continue;
+            limit = distance;
+            footprint = structure.footprint();
+            selected = new PaperTargetHealth.Selection(viewer, base, structure.tower(), structure.revision());
+        }
+        return selected != null && PaperTargetHealth.visible(world, eye, direction, Math.sqrt(limit), footprint)
+                ? selected : null;
     }
 
     private CompletableFuture<Void> reconcileLightOnOwner(Cell base) {
@@ -265,6 +436,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             if (failure != null || outcome == LightReconciler.Outcome.QUARANTINED) {
                 plugin.getLogger().warning("Lantern light reconciliation requires review.");
             }
+            if (outcome == LightReconciler.Outcome.STORAGE_HELD) reportNativeCapacity();
             work.release(plugin);
         }));
         return work.finished();
@@ -303,6 +475,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     private static boolean intact(World world, TowerSnapshot row, Component expectedLight) {
+        if (world == null) return false;
         var tower = row.state().tower();
         for (var component : row.state().components()) {
             var target = new Position(component.world(), component.x(), component.y(), component.z(), tower.position().orientation());
@@ -555,6 +728,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 reject(player);
                 return;
             }
+            if (result.outcome() == StructureLifecycle.Outcome.STORAGE_HELD) {
+                player.sendMessage(reportNativeCapacity());
+                finishMovement(changing, moving, footprint, tower.id(), () -> reconcileLight(cell));
+                return;
+            }
             if (result.outcome() != StructureLifecycle.Outcome.COMMITTED) {
                 releaseRejected(cell, footprint, tower.id(), player);
                 return;
@@ -731,6 +909,15 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         reconcile.run();
     }
 
+    private String reportNativeCapacity() {
+        String message = RepositoryException.NativeCapacity.MESSAGE;
+        if (!capacityReported) {
+            capacityReported = true;
+            plugin.getLogger().warning(message);
+        }
+        return message;
+    }
+
     private static void reject(Player player) {
         if (player.isOnline()) player.sendMessage(ItemLifecycle.REJECTION);
     }
@@ -807,6 +994,9 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         requireOwner();
         closed = true;
         repairView.close();
+        targetHealth.close();
+        healthWork.values().forEach(work -> work.release(plugin));
+        healthWork.clear();
         structures.close();
         lighting.close();
         var pendingLights = List.copyOf(lightWork.values());

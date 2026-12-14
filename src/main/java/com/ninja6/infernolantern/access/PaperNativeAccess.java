@@ -26,7 +26,7 @@ import java.util.function.Supplier;
 
 /** Binds current native access to the owner callbacks of a single catalog and repository owner. */
 public final class PaperNativeAccess {
-    public enum Action { PLACE, EXPAND, COMPACT, BREAK, ADMIN_RECOVER, LIGHT, DEFENCE, REPAIR }
+    public enum Action { PLACE, EXPAND, COMPACT, BREAK, ADMIN_RECOVER, LIGHT, DEFENCE, REPAIR, DAMAGE, DEFEAT }
     public enum Decision {
         DENIED, OVERRIDE_REQUIRED, COOLDOWN_ACTIVE, ALLOWED, COOLDOWN, CONTROLLER, EXPANDED_RECOVERY;
 
@@ -95,6 +95,7 @@ public final class PaperNativeAccess {
             case ADMIN_RECOVER -> tower.form() == Form.EXPANDED ? Decision.EXPANDED_RECOVERY : Decision.DENIED;
             case LIGHT -> definition.lightAvailable() && tower.hp() > 0 ? controller(actor, tower) : Decision.DENIED;
             case DEFENCE -> definition.defenceAvailable() && tower.hp() > 0 ? controller(actor, tower) : Decision.DENIED;
+            case DAMAGE, DEFEAT -> Decision.DENIED;
             case REPAIR -> {
                 if (now < tower.repairAfter()) yield Decision.DENIED;
                 yield tower.form() == Form.COMPACT ? Decision.ALLOWED : controller(actor, tower);

@@ -13,7 +13,7 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 /** Journaled structure transitions. World/player saves are independent of database commits. */
 public final class StructureLifecycle implements AutoCloseable {
     public enum Action { PLACE, EXPAND, COMPACT, BREAK, ADMIN_RECOVER, DEFEAT, BLAST }
-    public enum Outcome { COMMITTED, REJECTED, ROLLED_BACK, QUARANTINED }
+    public enum Outcome { COMMITTED, REJECTED, STORAGE_HELD, ROLLED_BACK, QUARANTINED }
     public record Result(Outcome outcome,UUID operation) {}
     /** Managed variants require the current catalog revision; unmanaged legacy policies keep their own revision. */
     public record Policy(long revision,double expansionPercent,long cooldownMillis,long now,boolean explicitOverride) {
@@ -130,12 +130,16 @@ public final class StructureLifecycle implements AutoCloseable {
                                 +(request.impact()==null?"":request.impact().encode()+"\n")+original.content());
                         Document recovery=recoveryEvidence(request,payload,context);
                         intent=new Intent(request.operation(),request.tower(),before.rowVersion(),request.generation(),request.revision(),kind(request),after,recovery);
-                    } catch(RuntimeException invalid){return discard(request,effects,prepared);}
+                    } catch(RuntimeException invalid){return discard(request,effects,prepared,Outcome.REJECTED);}
                     return repository.beginStructureIntent(intent,request.policy().revision()).handle((operation,failure)->{
                         if(failure==null)return run(new Claim(request,operation,prepared),effects,policyCurrent);
                         // A known CAS conflict rolled back admission. An unknown I/O outcome may have persisted.
                         Throwable cause=unwrap(failure);
-                        if(cause instanceof RepositoryException.Conflict)return discard(request,effects,prepared);
+                        if (cause instanceof RepositoryException.Conflict && cause.getSuppressed().length == 0) {
+                            Outcome outcome = cause instanceof RepositoryException.NativeCapacity
+                                    ? Outcome.STORAGE_HELD : Outcome.REJECTED;
+                            return discard(request,effects,prepared,outcome);
+                        }
                         return done(Outcome.QUARANTINED,request.operation());
                     }).thenCompose(f->f);
                 });
@@ -158,8 +162,8 @@ public final class StructureLifecycle implements AutoCloseable {
     private CompletableFuture<Boolean> variantReady(Request r,String variant){
         return repository.variant(variant).thenApply(found->found.isPresent()&&((r.action()!=Action.PLACE&&r.action()!=Action.EXPAND)||found.get().status()==VariantStatus.ACTIVE));
     }
-    private CompletableFuture<Result> discard(Request r,WorldEffects effects,Preparation prepared){
-        return scheduler.supply(r.anchor(),()->{effects.discard(r,prepared);return new Result(Outcome.REJECTED,r.operation());})
+    private CompletableFuture<Result> discard(Request r,WorldEffects effects,Preparation prepared,Outcome outcome){
+        return scheduler.supply(r.anchor(),()->{effects.discard(r,prepared);return new Result(outcome,r.operation());})
                 .exceptionally(failure->new Result(Outcome.QUARANTINED,r.operation()));
     }
     private CompletableFuture<Result> run(Claim claim,WorldEffects effects,CurrentAccess policyCurrent){

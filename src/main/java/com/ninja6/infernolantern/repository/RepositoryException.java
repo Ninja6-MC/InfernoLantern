@@ -25,7 +25,16 @@ public class RepositoryException extends RuntimeException {
 
         public Reason reason() { return reason; }
     }
-    public static final class Conflict extends RepositoryException {
+    public static class Conflict extends RepositoryException {
         public Conflict(String message) { super(message); }
+    }
+    /** A native write exceeded the storage ceiling for its admission category and was refused. */
+    public static final class NativeCapacity extends Conflict {
+        public static final String MESSAGE =
+                "Lantern journal capacity reached. Preserve the database and review storage before retrying.";
+
+        public NativeCapacity() {
+            super(MESSAGE);
+        }
     }
 }

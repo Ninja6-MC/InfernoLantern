@@ -41,7 +41,19 @@ public final class NativePortableCustody {
     static final String SWITCH_KIND = "catalog-switch";
     static final Document SWITCH_CAPTURE = new Document(1, "Atomic native player preference update");
     static final String SWITCH_EVIDENCE = "Exact native player preference committed without world effects";
-    private static final Set<String> EXPANDED_TRANSITIONS = Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER);
+    static final String DAMAGE_KIND = "catalog-damage";
+    static final String MAXIMUM_KIND = "catalog-maximum-hp";
+    static final String HEALTH_CAPTURE = "Atomic native tower health update";
+    static final String HEALTH_EVIDENCE = "Exact native tower health committed without world effects";
+    // A journal operation can hold two MAX_PAYLOAD states and a MAX_PAYLOAD recipe.
+    // Leave room first for damage and fresh exits, then for already admitted settlement
+    // and its exact review hold (two additional snapshots if activation is uncertain).
+    static final long OPTIONAL_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 32L * MAX_PAYLOAD;
+    static final long HEALTH_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 16L * MAX_PAYLOAD;
+    private static final long FRESH_EXIT_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 8L * MAX_PAYLOAD;
+    private static final long REVIEW_DB_BYTES = NativeReservationSnapshot.MAX_DATABASE_BYTES - 4L * MAX_PAYLOAD;
+    private static final Set<String> EXPANDED_TRANSITIONS =
+            Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT);
     private static final String NO_WRITE = "Dormant award identity retained";
     private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
@@ -162,7 +174,6 @@ public final class NativePortableCustody {
     /** Keep the original custody recipe interpretable under a changed capability policy. */
     static boolean compatibleCatalog(Definition original, Definition changed) {
         return changed == null || original.geometry().equals(changed.geometry())
-                && original.maximumHp() == changed.maximumHp()
                 && original.defaultLight() == changed.defaultLight()
                 && original.defaultDefence() == changed.defaultDefence();
     }
@@ -176,6 +187,49 @@ public final class NativePortableCustody {
                         tower.maximumHp(), tower.form(), tower.generation(), tower.deploymentRevision(),
                         tower.controller(), tower.position(), after.light(), after.defence(),
                         tower.expandAfter(), tower.repairAfter()), null, before.components()));
+    }
+
+    static long admissionBudget(Intent intent, State before) {
+        return switch (intent.kind()) {
+            case EXPAND, "structure-place", RepairPayment.KIND, CampaignDelivery.KIND -> OPTIONAL_DB_BYTES;
+            case LightReconciler.KIND -> intent.after().components().stream().anyMatch(component ->
+                    component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState())
+                            && !before.components().contains(component)) ? OPTIONAL_DB_BYTES : FRESH_EXIT_DB_BYTES;
+            case "structure-activation-review", LightReconciler.REVIEW_KIND -> REVIEW_DB_BYTES;
+            default -> FRESH_EXIT_DB_BYTES;
+        };
+    }
+
+    static void requireFileBudget(Connection connection, long maximum) throws SQLException {
+        if (!withinFileBudget(connection, maximum)) throw new RepositoryException.NativeCapacity();
+    }
+
+    static boolean withinFileBudget(Connection connection, long maximum) throws SQLException {
+        // The writer sees allocated logical pages even while they are still in WAL.
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()")) {
+            return rows.next() && rows.getLong(1) <= maximum;
+        }
+    }
+
+    static long healthReceiptEnd(long expectedVersion, long receiptVersion) {
+        return Math.addExact(Math.addExact(expectedVersion, receiptVersion), 1);
+    }
+
+    static boolean validHealthChange(String kind, State before, State after) {
+        Tower t = before.tower();
+        Tower changed = after.tower();
+        if (DAMAGE_KIND.equals(kind)) {
+            if (t.form() != Form.EXPANDED || t.hp() <= 0 || changed.hp() > t.hp()
+                    || changed.maximumHp() != t.maximumHp() || changed.repairAfter() < t.repairAfter()) return false;
+        } else {
+            if (!MAXIMUM_KIND.equals(kind) || (t.form() == Form.LOST && t.generation() != 0)
+                    || changed.maximumHp() == t.maximumHp() || changed.hp() != Math.min(t.hp(), changed.maximumHp())
+                    || changed.repairAfter() != t.repairAfter()) return false;
+        }
+        return after.equals(new State(new Tower(t.id(), t.variantId(), changed.hp(), changed.maximumHp(),
+                t.form(), t.generation(), t.deploymentRevision(), t.controller(), t.position(), t.light(), t.defence(),
+                t.expandAfter(), changed.repairAfter()), before.ground(), before.components()));
     }
 
     private static boolean validLightAdjustment(Intent intent, State before, Definition definition) {
@@ -258,7 +312,7 @@ public final class NativePortableCustody {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
-                      WHERE kind NOT IN (?,?,?,?,?)
+                      WHERE kind NOT IN (?,?,?,?,?,?,?,?)
                         AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?) OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
             query.setString(1, RepairPayment.KIND);
@@ -266,11 +320,14 @@ public final class NativePortableCustody {
             query.setString(3, STRUCTURE_EXIT_COMPACT);
             query.setString(4, SWITCH_KIND);
             query.setString(5, LightReconciler.KIND);
-            query.setString(6, CampaignDelivery.KIND);
-            query.setString(7, STRUCTURE_EXIT_RECOVER);
-            query.setString(8, ITEM_PICKUP);
-            query.setString(9, PICKUP_ROLLBACK);
-            query.setInt(10, MAX_PHYSICAL_HISTORY);
+            query.setString(6, DAMAGE_KIND);
+            query.setString(7, MAXIMUM_KIND);
+            query.setString(8, STRUCTURE_DEFEAT);
+            query.setString(9, CampaignDelivery.KIND);
+            query.setString(10, STRUCTURE_EXIT_RECOVER);
+            query.setString(11, ITEM_PICKUP);
+            query.setString(12, PICKUP_ROLLBACK);
+            query.setInt(13, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -346,17 +403,32 @@ public final class NativePortableCustody {
                 && towerId.equals(CampaignDelivery.towerId(award.id(), 0)));
         verifyAwardLink(connection, award, towerId);
         var definition = verifyProgress(connection, award, pending ? 0 : 1, pending ? towerId : null);
-        var dormant = new State(new Tower(towerId, definition.id(), 0, definition.maximumHp(), Form.LOST,
+        double initialMaximum;
+        try (var query = connection.prepareStatement("""
+                SELECT before_state FROM operations
+                WHERE expected_version=0 AND kind=? AND typeof(before_state)='blob'
+                    AND length(before_state) BETWEEN 1 AND ? LIMIT 2
+                """)) {
+            query.setString(1, CampaignDelivery.KIND);
+            query.setInt(2, MAX_PAYLOAD);
+            try (var rows = query.executeQuery()) {
+                require(rows.next());
+                initialMaximum = SnapshotCodec.decode(rows.getBytes("before_state")).tower().maximumHp();
+                require(!rows.next());
+            }
+        }
+        require(tower.state().tower().form() == Form.LOST || tower.state().tower().maximumHp() == definition.maximumHp());
+        var dormant = new State(new Tower(towerId, definition.id(), 0, initialMaximum, Form.LOST,
                 0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
         var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows, definition);
         if (pending) return Optional.empty();
 
         if (!journal.expandedHistory().isEmpty()) {
-            return Optional.of(verifyExpandedHistory(connection, tower, journal, award, dormant));
+            return Optional.of(verifyExpandedHistory(connection, tower, journal, award));
         }
 
         var history = journal.completed();
-        var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
+        var delivery = verifyCampaignTransition(history.getFirst(), award, history.getFirst().before());
         require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
         int trailing = grounded ? 2 : compact ? 1 : 0;
         var cycles = verifyCycles(history.subList(0, history.size() - trailing), delivery);
@@ -494,6 +566,11 @@ public final class NativePortableCustody {
                 + ", rowVersion=" + intent.expectedRowVersion() + ", generation=" + intent.expectedGeneration()
                 + ", revision=" + intent.expectedDeploymentRevision() + ", actor=";
         String separator = ", session=";
+        if ("DEFEAT".equals(action)) {
+            require(request.startsWith(prefix + "null, session=null, action=DEFEAT, base=" + base + ", policy=Policy[")
+                    && request.endsWith("]]"));
+            return null;
+        }
         int actorEnd = prefix.length() + 36;
         int sessionStart = actorEnd + separator.length();
         int sessionEnd = sessionStart + 36;
@@ -529,9 +606,9 @@ public final class NativePortableCustody {
     }
 
     private static Checkpoint verifyExpandedHistory(Connection connection, TowerSnapshot tower, History journal,
-                                                    Award award, State dormant) throws Exception {
+                                                    Award award) throws Exception {
         var history = journal.completed();
-        var delivery = verifyCampaignTransition(history.getFirst(), award, dormant);
+        var delivery = verifyCampaignTransition(history.getFirst(), award, history.getFirst().before());
         require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
         var ordered = new ArrayList<>(history.subList(1, history.size()));
         for (var operation : journal.expandedHistory()) {
@@ -558,7 +635,7 @@ public final class NativePortableCustody {
                     require(placed != null && broken == null && placedState.components().equals(op.before().components()));
                     placedState = op.intent().after();
                 }
-                case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, "structure-break" -> {
+                case EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT, "structure-break" -> {
                     require(placed != null && broken == null);
                     var visual = verifyStructureChange(op, placedState, placed.helmet());
                     require(addEntityIds(seenEntities, op.intent().after()));
@@ -634,6 +711,7 @@ public final class NativePortableCustody {
             case EXPAND -> "EXPAND";
             case STRUCTURE_EXIT_COMPACT -> "COMPACT";
             case STRUCTURE_EXIT_RECOVER -> "ADMIN_RECOVER";
+            case STRUCTURE_DEFEAT -> "DEFEAT";
             case "structure-break" -> "BREAK";
             default -> throw new IOException("Unsupported structure transition");
         };
@@ -655,8 +733,11 @@ public final class NativePortableCustody {
         }
         if (timedStructureExit(kind)) {
             require(context.exitCooldownMillis() != null && context.exitCooldownMillis() == duration);
-            require(STRUCTURE_EXIT_RECOVER.equals(kind) ? override
-                    : override || actor.equals(before.tower().controller()));
+            require(switch (kind) {
+                case STRUCTURE_EXIT_RECOVER -> override;
+                case STRUCTURE_DEFEAT -> !override && before.tower().hp() == 0 && "0".equals(policy.group(3));
+                default -> override || actor.equals(before.tower().controller());
+            });
         }
 
         var priorBlocks = blocks(before);
@@ -897,6 +978,19 @@ public final class NativePortableCustody {
                         continue;
                     }
                     String actualKind = text(rows, "kind");
+                    if (DAMAGE_KIND.equals(actualKind) || MAXIMUM_KIND.equals(actualKind)) {
+                        var op = readOperation(connection, rows, 1, expectedVersion);
+                        boolean damage = DAMAGE_KIND.equals(actualKind);
+                        require(state.equals(op.before()) && op.phase() == Phase.COMPLETE
+                                && op.rowVersion() == receiptVersion && HEALTH_EVIDENCE.equals(op.evidence())
+                                && op.intent().towerId().equals(tower.state().tower().id())
+                                && (damage ? activeExpansion != null : receiptVersion == 0)
+                                && op.intent().effects().equals(new Document(1, HEALTH_CAPTURE))
+                                && validHealthChange(actualKind, state, op.intent().after()));
+                        state = op.intent().after();
+                        expectedVersion = healthReceiptEnd(expectedVersion, receiptVersion);
+                        continue;
+                    }
                     if (SWITCH_KIND.equals(actualKind) || LightReconciler.KIND.equals(actualKind)) {
                         var op = readOperation(connection, rows, 1, expectedVersion);
                         require(state.equals(op.before()) && op.rowVersion() == receiptVersion && activeExpansion != null
@@ -989,7 +1083,7 @@ public final class NativePortableCustody {
                     } else if (noWrite) {
                         // Verify the no-write prefix without retaining its rows in the physical history.
                         require(NO_WRITE.equals(op.evidence()));
-                        verifyCampaignTransition(op, award, dormant);
+                        verifyCampaignTransition(op, award, state);
                         cancellations++;
                     } else if (rolledBack) {
                         rollbacks.add(op);

@@ -16,7 +16,7 @@ public final class LightReconciler implements AutoCloseable {
     public static final Document CAPTURE = new Document(1,
             "Owner captured exact canonical light voxel and terrain; recovery requires administrative evidence");
 
-    public enum Outcome { COMMITTED, NO_CHANGE, REJECTED, ROLLED_BACK, QUARANTINED }
+    public enum Outcome { COMMITTED, NO_CHANGE, REJECTED, STORAGE_HELD, ROLLED_BACK, QUARANTINED }
     public record Request(UUID operation,UUID tower,long rowVersion,long deploymentRevision,CatalogService.Snapshot catalog) {
         public Request {Objects.requireNonNull(operation);Objects.requireNonNull(tower);Objects.requireNonNull(catalog);if(rowVersion<0||deploymentRevision<0)throw new IllegalArgumentException("Expected version");}
     }
@@ -55,7 +55,11 @@ public final class LightReconciler implements AutoCloseable {
                     return repository.beginCatalogIntent(intent,request.catalog().revision()).thenCompose(op->run(new Claim(request,row,op,prepared),effects,anchor));
                 });
             });});
-        }).exceptionally(failure->Outcome.QUARANTINED).whenComplete((result,failure)->busy.remove(request.operation()));
+        }).exceptionally(failure -> {
+            Throwable cause = unwrap(failure);
+            return cause instanceof RepositoryException.NativeCapacity && cause.getSuppressed().length == 0
+                    ? Outcome.STORAGE_HELD : Outcome.QUARANTINED;
+        }).whenComplete((result,failure)->busy.remove(request.operation()));
     }
     private CompletableFuture<Outcome> run(Claim claim,Effects effects,WorldScheduler.Anchor anchor){
         return current(claim).thenCompose(current->scheduler.supply(anchor,()->current&&!closed&&matchesDesired(claim,effects)&&effects.apply(claim)))

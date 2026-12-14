@@ -1,9 +1,9 @@
 # Tower Health and Defeat
 
-Task #16 supplies managed-catalog HP changes, an owner-authorized non-explosion damage
-service, journaled defeat compaction, and a private target-health view port. Native event
-routing, the display renderer, and Paper/Java/Bedrock acceptance are pending. The
-existing prototype keeps its separate fixture behavior.
+Task #16 supplies managed-catalog HP changes, a native owner-authorized non-explosion
+damage route, journaled defeat compaction, and a private target-health indicator.
+Approved source activation and damage balance are handled by the combat modules. The
+prototype keeps its separate fixture behavior.
 
 ## Damage and defeat
 
@@ -19,6 +19,18 @@ zero and extends the repair lock to the later of its saved expiry and this hit's
 expiry. Damage never spends either switch choice or an expansion cooldown.
 A deployed tower with positive HP continues to operate under its current capability
 rules even when its HP would be too low for a fresh expansion.
+
+Consecutive native hits on one deployment extend the same journal receipt. Its first
+snapshot remains fixed, its last snapshot advances, and each hit still advances the
+tower row version. A switch, physical change, or cap change ends that interval.
+The native writer checks allocated SQLite pages, including pending WAL changes.
+New expansion, illumination, switch, repair, delivery and catalog writes have a
+224 MiB allowance. Damage can use up to 240 MiB. Each fresh exit or restoration
+attempt must fit within 248 MiB, including retries whose earlier receipts were
+compensated. Matching completion, compensation and review of an admitted operation
+can use the reserve below the 256 MiB startup ceiling. A refused admission rolls
+back its journal writes and discards its unavailable stage. If the server reports a
+capacity hold, preserve the database and inspect the storage before retrying.
 
 Zero HP is durable before world compaction begins. Current capability checks suppress
 defence and lighting at zero. The system-effect adapter reuses the structure journal
@@ -36,9 +48,11 @@ observer can read that exact row and use `compactDefeated` with the current publ
 catalog, a fresh operation ID, and current physical permission. Only a successful exit
 starts the new cooldown. Pending or uncertain rows require #11 reconciliation before
 another transition. Physical restoration requires its own authorization and exact ownership.
-If a proved rollback restores an old emitting block, native light reconciliation must
-remove it when authorized. Approved startup and chunk-load wiring must re-evaluate
-zero-HP rows and stop stale service callbacks against the current row.
+If a proved rollback restores an old emitting block, native light reconciliation
+removes it when authorized. Native startup, chunk/entity load and catalog publication
+re-read the ready deployment and retry zero-HP compaction under current protection.
+The configured provider must explicitly authorize `DAMAGE` and `DEFEAT` through
+`allowedAutonomous`, including separate authorization for physical restoration.
 
 ## Expansion and transfer
 
@@ -77,11 +91,10 @@ boundary and current access/capability policies.
 The targeted indicator is private to the player currently targeting a deployed tower.
 `TargetHealth` verifies an exact ready deployment snapshot and acquires a bounded
 observation permit from the runtime repository owner. A target-row write, catalog
-publication, or repository shutdown invalidates queued samples. The owner-bound
-audience confirms the live viewer and exact current target component. Display admission
-rechecks the permit and renders only to that viewer. The audience must clear on target
-loss, disconnect or world change. The native target resolver, rendering style, and client
-behavior remain integration work.
+publication, or repository shutdown invalidates queued samples. On Paper the viewer aims
+at the current deployed footprint within five blocks and with an unobstructed ray through
+loaded chunks. Display admission rechecks the permit and the live viewer's exact target.
+The private boss bar clears on target loss, disconnect, world change, or shutdown.
 
 ## Verification
 
@@ -89,5 +102,9 @@ Local tests use temporary SQLite data, a controllable owner queue, and strict Pa
 doubles. They cover below-threshold operation, zero-HP compensation and retry after
 reopen, quarantine on unproved effects, protected light restoration, timer persistence,
 private targeting, and atomic cap changes including a forced publication failure.
-Native source, lifecycle, cross-client targeting, collision, and crash acceptance remain
-pending. Use a separately authorized environment with matching stopped-state saves.
+Native custody tests cover the exact damage, cap changes and defeat receipts across
+restarts, including refusal to migrate while a physical operation is active. Live checks
+on the target Paper build cover the private indicator, all exit paths, cooldowns and
+transfer. Exercise native non-blast damage with the approved combat source when enabled
+by #19. Repeat the indicator and controls on Bedrock after mixed-client pack readiness
+in #23. Use a separately authorized environment with matching stopped-state saves.

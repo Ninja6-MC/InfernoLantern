@@ -460,6 +460,9 @@ public final class SqliteRepository {
             long revision=next(expected.revision());
             if(expected.revision()==0)update("INSERT INTO catalog_state VALUES(1,?,?,?)",revision,configuration.version(),configuration.content());
             else require(update("UPDATE catalog_state SET revision=?,payload_version=?,configuration=? WHERE singleton=1 AND revision=?",revision,configuration.version(),configuration.content(),expected.revision())==1,"Catalog CAS lost");
+            if (portableWitness != null && !configuration.equals(current.configuration())) {
+                NativePortableCustody.requireFileBudget(connection, NativePortableCustody.OPTIONAL_DB_BYTES);
+            }
             return loadCatalog();
         },permit));
     }
@@ -468,6 +471,21 @@ public final class SqliteRepository {
         require(!pendingRepresentation(id,false),"Pending maximum HP change needs resolution");
         try(var p=statement("SELECT 1 FROM towers WHERE variant_id=? AND form<>'LOST' AND (active_operation IS NOT NULL OR (maximum_hp<>? AND (row_version=9223372036854775807 OR id IN (SELECT next_tower FROM campaign_progress)))) LIMIT 1",id,maximum);var rows=p.executeQuery()){
             require(!rows.next(),"Maximum HP migration blocked by tower ownership or exhausted revision");
+        }
+        if (portableWitness != null) {
+            try (var query = statement("SELECT id FROM towers WHERE variant_id=? AND form<>'LOST' AND maximum_hp<>?", id, maximum);
+                 var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    TowerSnapshot old = loadTower(UUID.fromString(rows.getString(1)));
+                    require(!rows.next(), "Native maximum HP migration requires one tower");
+                    Tower t = old.state().tower();
+                    Tower migrated = new Tower(t.id(), t.variantId(), Math.min(t.hp(), maximum), maximum,
+                            t.form(), t.generation(), t.deploymentRevision(), t.controller(), t.position(),
+                            t.light(), t.defence(), t.expandAfter(), t.repairAfter());
+                    var state = new State(migrated, old.state().ground(), old.state().components());
+                    recordNativeMutation(old, state, NativePortableCustody.MAXIMUM_KIND);
+                }
+            }
         }
         update("UPDATE towers SET hp=MIN(hp,?),maximum_hp=?,row_version=row_version+1 WHERE variant_id=? AND form<>'LOST' AND maximum_hp<>?",maximum,maximum,id,maximum);
     }
@@ -494,7 +512,9 @@ public final class SqliteRepository {
                         SnapshotCodec.encode(old.state()), SnapshotCodec.encode(state), receipt.effects().version(),
                         receipt.effects().content(), Phase.COMPLETE.name(), NativePortableCustody.SWITCH_EVIDENCE);
             }
-            writeTower(state,next(expectedVersion),null,false,expectedVersion,null);return new TowerSnapshot(state,next(expectedVersion),null);
+            writeTower(state,next(expectedVersion),null,false,expectedVersion,null);
+            if (portableWitness != null) NativePortableCustody.requireFileBudget(connection, NativePortableCustody.OPTIONAL_DB_BYTES);
+            return new TowerSnapshot(state,next(expectedVersion),null);
         },permit));
     }
     /** Non-blast damage changes only the ready deployed row. A zero result remains authoritative even if compaction fails. */
@@ -512,12 +532,46 @@ public final class SqliteRepository {
             Tower changed=new Tower(t.id(),t.variantId(),Math.max(0,t.hp()-damage),t.maximumHp(),t.form(),t.generation(),t.deploymentRevision(),
                     t.controller(),t.position(),t.light(),t.defence(),t.expandAfter(),Math.max(t.repairAfter(),repairAfter));
             State state=new State(changed,null,old.state().components());long version=next(expectedVersion);
+            if (portableWitness != null) recordNativeMutation(old, state, NativePortableCustody.DAMAGE_KIND);
             invalidateObservations(t.id());
             require(update("UPDATE towers SET hp=?,repair_after=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",
                     changed.hp(),changed.repairAfter(),version,t.id(),expectedVersion)==1,"Damage CAS lost");
+            if (portableWitness != null) NativePortableCustody.requireFileBudget(connection, NativePortableCustody.HEALTH_DB_BYTES);
             return new TowerSnapshot(state,version,null);
         },permit));
     }
+    private void recordNativeMutation(TowerSnapshot old, State state, String kind) throws Exception {
+        Tower tower = old.state().tower();
+        require(NativePortableCustody.validHealthChange(kind, old.state(), state), "Invalid native health receipt");
+        if (NativePortableCustody.DAMAGE_KIND.equals(kind) && extendNativeDamageReceipt(old, state)) return;
+        update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)", UUID.randomUUID(), tower.id(),
+                old.rowVersion(), tower.generation(), tower.deploymentRevision(), kind,
+                SnapshotCodec.encode(old.state()), SnapshotCodec.encode(state), 1,
+                NativePortableCustody.HEALTH_CAPTURE, Phase.COMPLETE.name(), NativePortableCustody.HEALTH_EVIDENCE);
+    }
+
+    /** Extend only the contiguous damage interval at the current deployment's journal tail. */
+    private boolean extendNativeDamageReceipt(TowerSnapshot old, State after) throws Exception {
+        Operation tail;
+        try (var query = statement("""
+                SELECT id,kind FROM operations WHERE tower_id=? ORDER BY expected_version DESC LIMIT 1
+                """, old.state().tower().id()); var rows = query.executeQuery()) {
+            if (!rows.next() || !NativePortableCustody.DAMAGE_KIND.equals(rows.getString("kind"))) return false;
+            tail = loadOperation(UUID.fromString(rows.getString("id")));
+        }
+        var intent = tail.intent();
+        require(tail.phase() == Phase.COMPLETE && old.state().equals(intent.after())
+                        && old.rowVersion() == NativePortableCustody.healthReceiptEnd(intent.expectedRowVersion(), tail.rowVersion())
+                        && intent.effects().equals(new Document(1, NativePortableCustody.HEALTH_CAPTURE))
+                        && NativePortableCustody.HEALTH_EVIDENCE.equals(tail.evidence())
+                        && NativePortableCustody.validHealthChange(intent.kind(), tail.before(), after),
+                "Native damage receipt tail changed");
+        require(update("UPDATE operations SET after_state=?,row_version=? WHERE id=? AND phase='COMPLETE' AND row_version=?",
+                SnapshotCodec.encode(after), next(tail.rowVersion()), intent.id(), tail.rowVersion()) == 1,
+                "Native damage receipt CAS lost");
+        return true;
+    }
+
     public CompletableFuture<TowerSnapshot> createTower(Tower tower){Objects.requireNonNull(tower);return submit(()->transaction(()->{
         require(tower.form()==Form.PORTABLE,"Initial storage insertion must be portable");
         Variant definition=loadVariant(tower.variantId());require(definition!=null&&definition.status()==VariantStatus.ACTIVE,"Issuance requires an active variant");
@@ -704,6 +758,9 @@ public final class SqliteRepository {
         syncCells(intent.towerId(), List.of(tower.state(), intent.after()), intent.id());
         invalidateObservations(intent.towerId());
         require(update("UPDATE towers SET active_operation=?,row_version=? WHERE id=? AND row_version=? AND active_operation IS NULL",intent.id(),next(intent.expectedRowVersion()),intent.towerId(),intent.expectedRowVersion())==1,"Intent CAS lost");
+        if (portableWitness != null) {
+            NativePortableCustody.requireFileBudget(connection, NativePortableCustody.admissionBudget(intent, tower.state()));
+        }
         return loadOperation(intent.id());
     }
 
@@ -1328,6 +1385,7 @@ public final class SqliteRepository {
                 TowerSnapshot old=loadTower(proof.tower());
                 version=old.rowVersion();
                 if(!initial.equals(old.state())){
+                    if (portableWitness != null) recordNativeMutation(old, initial, NativePortableCustody.MAXIMUM_KIND);
                     version=next(version);
                     writeTower(initial,version,null,false,old.rowVersion(),null);
                 }
