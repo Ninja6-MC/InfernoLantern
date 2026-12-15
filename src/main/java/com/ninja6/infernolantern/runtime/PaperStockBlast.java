@@ -11,6 +11,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.structure.BlastImpact;
 import com.ninja6.infernolantern.structure.BlastImpact.Decision;
 import com.ninja6.infernolantern.structure.PaperBlastProvider;
+import com.ninja6.infernolantern.scheduling.PaperEventOrder;
 import org.bukkit.ExplosionResult;
 import org.bukkit.World;
 import org.bukkit.block.Block;
@@ -44,20 +45,10 @@ final class PaperStockBlast {
     static boolean hasFinalBlockEvidence(RegisteredListener[] listeners, Listener guard) {
         for (var listener : listeners) {
             if (listener.getPriority() == EventPriority.LOWEST && listener.getPlugin().isEnabled()) {
-                return listener.getListener() == guard && finalMutationListener(listeners, guard);
+                return listener.getListener() == guard && PaperEventOrder.finalMutationListener(listeners, guard);
             }
         }
         return false;
-    }
-
-    static boolean finalMutationListener(RegisteredListener[] listeners, Listener guard) {
-        boolean reachedGuard = false;
-        for (var listener : listeners) {
-            if (listener.getPriority() != EventPriority.HIGHEST || !listener.getPlugin().isEnabled()) continue;
-            if (listener.getListener() == guard) reachedGuard = true;
-            else if (reachedGuard) return false;
-        }
-        return reachedGuard;
     }
 
     static Map<Cell, String> reservedBlocks(World world, List<Block> blocks, Predicate<Cell> reserved) {

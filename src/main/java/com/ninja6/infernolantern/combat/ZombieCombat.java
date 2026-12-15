@@ -70,7 +70,13 @@ public final class ZombieCombat implements AutoCloseable {
     private final SqliteRepository repository;
     private final CatalogService catalog;
     private final WorldScheduler scheduler;
-    private final TowerHealth health;
+    @FunctionalInterface
+    public interface DamageRoute {
+        CompletableFuture<TowerHealth.DamageResult> apply(CatalogService.Snapshot settings, TowerSnapshot row,
+                TowerHealth.Damage hit, TowerHealth.DamageAccess access);
+    }
+
+    private final DamageRoute damageRoute;
     private final WorldPort world;
     private final Runnable requireOwner;
     private final LongSupplier clock;
@@ -138,10 +144,19 @@ public final class ZombieCombat implements AutoCloseable {
     public ZombieCombat(SqliteRepository repository, CatalogService catalog, WorldScheduler scheduler,
                         TowerHealth health, WorldPort world, Runnable requireOwner, LongSupplier clock,
                         int perTick, int candidates, int concurrency) {
+        this(repository, catalog, scheduler,
+                (settings, row, hit, access) -> health.damage(settings, row, hit, access,
+                        UUID.randomUUID(), world.defeatEffects()), world, requireOwner, clock,
+                perTick, candidates, concurrency);
+    }
+
+    public ZombieCombat(SqliteRepository repository, CatalogService catalog, WorldScheduler scheduler,
+                        DamageRoute damageRoute, WorldPort world, Runnable requireOwner, LongSupplier clock,
+                        int perTick, int candidates, int concurrency) {
         this.repository = Objects.requireNonNull(repository);
         this.catalog = Objects.requireNonNull(catalog);
         this.scheduler = Objects.requireNonNull(scheduler);
-        this.health = Objects.requireNonNull(health);
+        this.damageRoute = Objects.requireNonNull(damageRoute);
         this.world = Objects.requireNonNull(world);
         this.requireOwner = Objects.requireNonNull(requireOwner);
         this.clock = Objects.requireNonNull(clock);
@@ -170,6 +185,13 @@ public final class ZombieCombat implements AutoCloseable {
         Tower tower = expected.state().tower();
         Deployment current = deployments.get(tower.id());
         if (current != null && current.sameDeployment(tower)) forgetTower(tower.id());
+    }
+
+    /** The native projection uses the repository's deployment revision to remove an exact registration. */
+    public void untrack(UUID tower, long deploymentRevision) {
+        requireOwner.run();
+        Deployment current = deployments.get(tower);
+        if (current != null && current.tower.deploymentRevision() == deploymentRevision) forgetTower(tower);
     }
 
     private void forgetTower(UUID tower) {
@@ -348,11 +370,9 @@ public final class ZombieCombat implements AutoCloseable {
             if (!currentDamageAllowed(hit)) return;
             var configured = current.catalog.entries().get(current.tower.variantId()).definition().repair();
             long cooling = configured == null ? 0 : configured.coolingMillis();
-            var defeatEffects = world.defeatEffects();
-            if (current.activeMelee != hit) return;
-            submit(current, health.damage(current.catalog, current.row, new TowerHealth.Damage(hit.amount(), cooling),
-                    row -> currentDamageAllowed(hit) ? new TowerHealth.Admission(lease.permit) : null,
-                    UUID.randomUUID(), defeatEffects), (result, failure) ->
+            submit(current, damageRoute.apply(current.catalog, current.row, new TowerHealth.Damage(hit.amount(), cooling),
+                    row -> currentDamageAllowed(hit) ? new TowerHealth.Admission(lease.permit) : null),
+                    (result, failure) ->
                     finishMelee(hit, failure != null || result.settled().state().tower().hp() == 0));
             handedOff = true;
         } finally {

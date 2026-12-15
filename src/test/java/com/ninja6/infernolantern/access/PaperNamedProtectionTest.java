@@ -74,6 +74,30 @@ class PaperNamedProtectionTest {
     }
 
     @Test
+    void autonomousCombatAdmissionBindsItsExactRegistration() {
+        var registrations = new ArrayList<RegisteredServiceProvider<PhysicalAccess>>();
+        var services = (ServicesManager) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{ServicesManager.class}, (proxy, method, args) -> List.copyOf(registrations));
+        var protection = new PaperNamedProtection(services, "Selected");
+        var selected = registration(new PhysicalAccess() {
+            @Override public boolean allowed(Player actor, Action action, State state, Position target,
+                                             boolean restoring) {
+                return false;
+            }
+
+            @Override public boolean allowedAutonomous(Action action, State state, Position target, boolean restoring) {
+                return action == Action.DAMAGE;
+            }
+        }, "Selected", true);
+        registrations.add(selected);
+        var proof = protection.autonomousAccess();
+        assertTrue(proof.allowed(Action.DAMAGE, null, null, false));
+        registrations.add(registration(selected.getProvider(), "Selected", true));
+        assertFalse(proof.allowed(Action.DAMAGE, null, null, false));
+        assertNull(protection.autonomousAccess());
+    }
+
+    @Test
     void exactBlastProviderRegistrationMustStayCurrent() throws Exception {
         var registrations = new ArrayList<RegisteredServiceProvider<PaperBlastProvider>>();
         var services = (ServicesManager) Proxy.newProxyInstance(getClass().getClassLoader(),

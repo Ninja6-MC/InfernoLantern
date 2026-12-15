@@ -1,5 +1,7 @@
 package com.ninja6.infernolantern.catalog;
 
+import com.ninja6.infernolantern.combat.ZombieCombat;
+
 import java.util.*;
 
 /** Fully validated immutable settings for the catalog module; no implicit combat/repair balance. */
@@ -75,12 +77,21 @@ public final class CatalogConfig {
     public record Definition(String id,boolean lightAvailable,boolean defenceAvailable,boolean defaultLight,boolean defaultDefence,
                              int lightLevel,double maximumHp,double expansionPercent,long expansionCooldownMillis,String permission,
                              Geometry geometry,Map<Action,WorldRule> worlds,RepairPolicy repair,FluidPolicy fluids,
-                             BlastPolicy blast) {
+                             BlastPolicy blast,ZombieCombat.Settings zombieCombat) {
         public Definition {
             identifier(id);if(id.startsWith("prototype."))throw new IllegalArgumentException("Reserved fixture variant");
             if(lightLevel<0||lightLevel>15||!Double.isFinite(maximumHp)||maximumHp<=0||!Double.isFinite(expansionPercent)||expansionPercent<=0||expansionPercent>100||expansionCooldownMillis<0)throw new IllegalArgumentException("Variant numeric bounds");
             if(permission!=null){text(permission,256);if(!permission.matches("[a-z0-9][a-z0-9_.:-]{0,255}"))throw new IllegalArgumentException("Permission syntax");}
+            if (zombieCombat != null && (geometry.height() < 3 || zombieCombat.range() > 120)) {
+                throw new IllegalArgumentException("Zombie combat requires three vertical voxels and a range of at most 120 blocks");
+            }
             Objects.requireNonNull(geometry);Objects.requireNonNull(fluids);Objects.requireNonNull(blast);worlds=Map.copyOf(worlds);if(!worlds.keySet().equals(EnumSet.allOf(Action.class)))throw new IllegalArgumentException("Complete action policies required");
+        }
+        public Definition(String id,boolean lightAvailable,boolean defenceAvailable,boolean defaultLight,boolean defaultDefence,
+                          int lightLevel,double maximumHp,double expansionPercent,long expansionCooldownMillis,String permission,
+                          Geometry geometry,Map<Action,WorldRule> worlds,RepairPolicy repair,FluidPolicy fluids,BlastPolicy blast) {
+            this(id,lightAvailable,defenceAvailable,defaultLight,defaultDefence,lightLevel,maximumHp,expansionPercent,
+                    expansionCooldownMillis,permission,geometry,worlds,repair,fluids,blast,null);
         }
         public Definition(String id,boolean lightAvailable,boolean defenceAvailable,boolean defaultLight,boolean defaultDefence,
                           int lightLevel,double maximumHp,double expansionPercent,long expansionCooldownMillis,String permission,
@@ -114,7 +125,7 @@ public final class CatalogConfig {
         Map<String,?> variants=map(required(root,"variants"));var result=new TreeMap<String,Definition>();
         for(var entry:variants.entrySet()){
             String id=entry.getKey();Map<String,?> v=map(entry.getValue());
-            keys(v,"capabilities","player-switches","light-level","maximum-hp","expansion-hp-percent","expansion-cooldown-ms","permission","geometry","world-rules","repair","fluids","blast");
+            keys(v,"capabilities","player-switches","light-level","maximum-hp","expansion-hp-percent","expansion-cooldown-ms","permission","geometry","world-rules","repair","fluids","blast","zombie-combat");
             Map<String,?> c=map(optional(v,"capabilities"));keys(c,"light","defence");
             Map<String,?> switches=map(required(v,"player-switches"));keys(switches,"light","defence");
             boolean defaultLight=booleanValue(required(switches,"light")),defaultDefence=booleanValue(required(switches,"defence"));
@@ -122,9 +133,21 @@ public final class CatalogConfig {
             Geometry geometry=new Geometry(string(required(g,"compact-model")),string(required(g,"expanded-model")),integer(required(g,"width")),integer(required(g,"height")),integer(required(g,"depth")),integer(required(g,"light-x")),integer(required(g,"light-y")),integer(required(g,"light-z")));
             Map<String,?> rules=map(optional(v,"world-rules"));keys(rules,"place","expand","light","defence");var worlds=new EnumMap<Action,WorldRule>(Action.class);
             for(Action action:Action.values())worlds.put(action,rule(map(optional(rules,action.name().toLowerCase(Locale.ROOT)))));
-            result.put(id,new Definition(id,bool(c,"light",light),bool(c,"defence",defence),defaultLight,defaultDefence,integer(required(v,"light-level")),number(required(v,"maximum-hp")),v.containsKey("expansion-hp-percent")?number(v.get("expansion-hp-percent")):50,nonnegativeLong(required(v,"expansion-cooldown-ms")),v.containsKey("permission")?string(v.get("permission")):null,geometry,worlds,v.containsKey("repair")?repair(map(v.get("repair"))):null,fluids(map(optional(v,"fluids"))),blast(map(optional(v,"blast")))));
+            result.put(id,new Definition(id,bool(c,"light",light),bool(c,"defence",defence),defaultLight,defaultDefence,integer(required(v,"light-level")),number(required(v,"maximum-hp")),v.containsKey("expansion-hp-percent")?number(v.get("expansion-hp-percent")):50,nonnegativeLong(required(v,"expansion-cooldown-ms")),v.containsKey("permission")?string(v.get("permission")):null,geometry,worlds,v.containsKey("repair")?repair(map(v.get("repair"))):null,fluids(map(optional(v,"fluids"))),blast(map(optional(v,"blast"))),
+                    v.containsKey("zombie-combat") ? zombieCombat(map(v.get("zombie-combat"))) : null));
         }
         return new Candidate(light,defence,result);
+    }
+    private static ZombieCombat.Settings zombieCombat(Map<String,?> input) {
+        keys(input, "mode", "range", "damage", "interval-ticks");
+        var mode = switch (string(required(input, "mode"))) {
+            case "normal" -> ZombieCombat.Mode.NORMAL;
+            case "retaliation" -> ZombieCombat.Mode.RETALIATION;
+            case "priority" -> ZombieCombat.Mode.PRIORITY;
+            default -> throw new IllegalArgumentException("Unknown zombie combat mode");
+        };
+        return new ZombieCombat.Settings(mode, number(required(input, "range")),
+                number(required(input, "damage")), nonnegativeLong(required(input, "interval-ticks")));
     }
     private static BlastPolicy blast(Map<String,?> input) {
         keys(input,"damage-multiplier","respect-protection");

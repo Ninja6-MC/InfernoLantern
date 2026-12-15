@@ -3,6 +3,7 @@ package com.ninja6.infernolantern.combat;
 import com.ninja6.infernolantern.catalog.CatalogConfig.HeadFluid;
 import com.ninja6.infernolantern.catalog.CatalogConfig.WorldRef;
 import com.ninja6.infernolantern.health.TowerHealth;
+import com.ninja6.infernolantern.scheduling.PaperEventOrder;
 import io.papermc.paper.event.entity.EntityKnockbackEvent;
 import org.bukkit.*;
 import org.bukkit.block.data.Levelled;
@@ -15,6 +16,7 @@ import org.bukkit.event.entity.*;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
+import org.bukkit.plugin.RegisteredListener;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
@@ -48,7 +50,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
     }
 
     private record Spawned(Villager entity, UUID token, Location origin, double health) {}
-    private record Incoming(MeleeProof proof, double damage) {}
+    private record Incoming(MeleeProof proof, double damage, RegisteredListener[] order) {}
     private static final class Attack {
         final Spawned proxy;
         final Zombie zombie;
@@ -67,6 +69,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
     private final Access access;
     private final Map<UUID, Spawned> proxies = new HashMap<>();
     private final Map<EntityDamageEvent, Incoming> incoming = new WeakHashMap<>();
+    private final Map<EntityTargetLivingEntityEvent, UUID> admittedTargets = new WeakHashMap<>();
     private ZombieCombat combat;
     private BukkitTask ticks;
     private long tick;
@@ -108,6 +111,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
         } finally {
             HandlerList.unregisterAll(this);
             incoming.clear();
+            admittedTargets.clear();
         }
     }
 
@@ -296,8 +300,10 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
                 && event.getDamageSource().getDirectEntity() == melee.getDamager()) {
             Spawned pair = proxies.get(event.getEntity().getUniqueId());
             if (pair != null && event.getEntity() == pair.entity() && combat != null && !incoming.containsKey(event)) {
-                var proof = combat.captureMelee(pair.entity().getUniqueId(), melee.getDamager().getUniqueId());
-                incoming.put(event, proof == null ? null : new Incoming(proof, event.getFinalDamage()));
+                var order = event.getHandlers().getRegisteredListeners();
+                var proof = event.isCancelled() || !currentShield(order) ? null
+                        : combat.captureMelee(pair.entity().getUniqueId(), melee.getDamager().getUniqueId());
+                incoming.put(event, proof == null ? null : new Incoming(proof, event.getFinalDamage(), order));
             }
         }
         event.setDamage(0);
@@ -308,7 +314,10 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
         if (incoming.containsKey(event)) {
             Incoming melee = incoming.put(event, null);
             if (melee != null && !event.isCancelled() && event.getFinalDamage() == 0 && combat != null) {
-                combat.melee(melee.proof(), melee.damage());
+                var order = event.getHandlers().getRegisteredListeners();
+                if (Arrays.equals(melee.order(), order) && currentShield(order)) {
+                    combat.melee(melee.proof(), melee.damage());
+                }
             }
         }
         Attack attempt = attacking;
@@ -316,6 +325,11 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
                 && matchesBeam(attack, attempt.proxy.entity(), attempt.zombie)) {
             attempt.observed = attack;
         }
+    }
+
+    private boolean currentShield(RegisteredListener[] order) {
+        // A manually bound adapter has no server dispatch. A running adapter needs exact handler evidence.
+        return ticks == null || PaperEventOrder.finalMutationListener(order, this);
     }
 
     static boolean matchesBeam(EntityDamageByEntityEvent event, Villager proxy, Zombie zombie) {
@@ -341,17 +355,20 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
         Attack active = attacking;
         boolean acceptedBeam = active != null && active.zombie == event.getEntity() && active.proxy.entity() == event.getTarget()
                 && active.accepted();
-        if (combat == null || !ordinary(event.getEntity()) || !combat.permitsTarget(target, zombie, reason, acceptedBeam)) {
+        if (event.isCancelled() || combat == null || !ordinary(event.getEntity())
+                || !combat.permitsTarget(target, zombie, reason, acceptedBeam)) {
             event.setCancelled(true);
+        } else {
+            admittedTargets.put(event, target);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void targetObserved(EntityTargetLivingEntityEvent event) {
-        if (combat != null && ordinary(event.getEntity())) {
-            UUID target = managed(event.getTarget()) ? event.getTarget().getUniqueId() : null;
-            combat.targetChanged(event.getEntity().getUniqueId(), target);
-        }
+        UUID admitted = admittedTargets.remove(event);
+        if (event.isCancelled() || combat == null || !ordinary(event.getEntity())) return;
+        UUID selected = managed(event.getTarget()) ? event.getTarget().getUniqueId() : null;
+        combat.targetChanged(event.getEntity().getUniqueId(), Objects.equals(admitted, selected) ? selected : null);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)

@@ -2,6 +2,7 @@ package com.ninja6.infernolantern.access;
 
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.structure.BlastImpact.Decision;
@@ -34,8 +35,14 @@ final class PaperStockProtection implements PaperNativeAccess.PhysicalAccess {
 
     @Override public boolean allowedAutonomous(PaperNativeAccess.Action action, State before,
                                                Position target, boolean restoring) {
-        return action == PaperNativeAccess.Action.LIGHT && target != null
-                && available(server.getWorld(target.world()), target.world(), target.x(), target.y(), target.z());
+        if (target == null || !available(server.getWorld(target.world()), target.world(),
+                target.x(), target.y(), target.z())) return false;
+        return switch (action) {
+            case LIGHT -> true;
+            case DEFENCE, DAMAGE, DEFEAT -> before != null && before.tower().form() == Form.EXPANDED
+                    && before.tower().position().world().equals(target.world());
+            default -> false;
+        };
     }
 
     @Override public PaperBlastProvider.Authority stockBlastAuthority(State before) {

@@ -32,7 +32,7 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     private final String pluginName;
     private final PaperStockProtection stock;
     private volatile CommitPermit blastRegistration = new CommitPermit();
-    private volatile CommitPermit stockBlastRegistration = new CommitPermit();
+    private volatile CommitPermit physicalRegistration = new CommitPermit();
     private volatile Plugin disablingBlastPlugin;
 
     public PaperNamedProtection(ServicesManager services, String pluginName) {
@@ -76,6 +76,36 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
         }
     }
 
+    public record AutonomousAccess(PaperNativeAccess.PhysicalAccess authority, BooleanSupplier current,
+                                   CommitPermit registrationPermit) {
+        public boolean allowed(PaperNativeAccess.Action action, State state, Position target, boolean restoring) {
+            try {
+                return current.getAsBoolean() && authority.allowedAutonomous(action, state, target, restoring)
+                        && current.getAsBoolean();
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
+    }
+
+    public AutonomousAccess autonomousAccess() {
+        var permit = physicalRegistration;
+        try {
+            if (stock != null) return new AutonomousAccess(stock, () -> permit == physicalRegistration, permit);
+            var registration = service(PaperNativeAccess.PhysicalAccess.class);
+            if (registration == null || !physicalCurrent(registration, permit)) return null;
+            return new AutonomousAccess(registration.getProvider(), () -> physicalCurrent(registration, permit), permit);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private boolean physicalCurrent(RegisteredServiceProvider<PaperNativeAccess.PhysicalAccess> registration,
+                                    CommitPermit permit) {
+        return permit == physicalRegistration && registration.getPlugin() != disablingBlastPlugin
+                && registration == service(PaperNativeAccess.PhysicalAccess.class);
+    }
+
     public record BlastObservation(PaperBlastProvider.Hit hit, BooleanSupplier registrationCurrent,
                                    CommitPermit registrationPermit) {}
 
@@ -83,10 +113,10 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
                                    BooleanSupplier current, CommitPermit permit) {}
 
     public StockBlastAccess stockBlastAccess() {
-        var permit = stockBlastRegistration;
+        var permit = physicalRegistration;
         try {
             if (stock != null) return new StockBlastAccess(stock::stockBlastAuthority,
-                    () -> permit == stockBlastRegistration, permit);
+                    () -> permit == physicalRegistration, permit);
             var registration = service(PaperNativeAccess.PhysicalAccess.class);
             if (registration == null || !stockBlastCurrent(registration, permit)) return null;
             return new StockBlastAccess(before -> registration.getProvider().stockBlastAuthority(before),
@@ -99,8 +129,7 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     private boolean stockBlastCurrent(RegisteredServiceProvider<PaperNativeAccess.PhysicalAccess> registration,
                                       CommitPermit permit) {
         try {
-            if (permit != stockBlastRegistration || registration.getPlugin() == disablingBlastPlugin
-                    || registration != service(PaperNativeAccess.PhysicalAccess.class)) return false;
+            if (!physicalCurrent(registration, permit)) return false;
             // A configured exact route remains authoritative even if it abstains
             // for this event or its registration is ambiguous.
             return services.getRegistrations(PaperBlastProvider.class).stream().noneMatch(candidate ->
@@ -160,18 +189,18 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     private void blastServiceChanged(RegisteredServiceProvider<?> registration) {
         if (!pluginName.equals(registration.getPlugin().getName())) return;
         if (registration.getService() == PaperBlastProvider.class) revokeBlastRegistration();
-        if (registration.getService() == PaperNativeAccess.PhysicalAccess.class) revokeStockBlastRegistration();
+        if (registration.getService() == PaperNativeAccess.PhysicalAccess.class) revokePhysicalRegistration();
     }
 
     private synchronized void revokeBlastRegistration() {
         blastRegistration.revoke();
         blastRegistration = new CommitPermit();
-        revokeStockBlastRegistration();
+        revokePhysicalRegistration();
     }
 
-    private synchronized void revokeStockBlastRegistration() {
-        stockBlastRegistration.revoke();
-        stockBlastRegistration = new CommitPermit();
+    private synchronized void revokePhysicalRegistration() {
+        physicalRegistration.revoke();
+        physicalRegistration = new CommitPermit();
     }
 
     public boolean paymentAvailable() {

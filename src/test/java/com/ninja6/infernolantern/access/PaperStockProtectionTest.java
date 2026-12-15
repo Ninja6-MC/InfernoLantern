@@ -103,6 +103,25 @@ class PaperStockProtectionTest {
         assertFalse(authority.mayMutate(state, true));
     }
 
+    @Test void stockAutonomousCombatNeedsAnExpandedTowerAndCurrentWorldBounds() {
+        var block = new Component("base", ComponentKind.BLOCK, worldId, base.x(), base.y(), base.z(),
+                "minecraft:air", "minecraft:iron_block", null, null);
+        var controller = UUID.randomUUID();
+        var expanded = new Tower(UUID.randomUUID(), "fixture", 20, 100, Form.EXPANDED, 1, 2, controller, base,
+                true, true, 0, 0);
+        var compact = new Tower(expanded.id(), "fixture", 20, 100, Form.COMPACT, 1, 3, null, base,
+                true, true, 0, 0);
+        var stock = PaperNamedProtection.stockPaper(server).autonomousAccess();
+        for (var action : List.of(PaperNativeAccess.Action.DEFENCE, PaperNativeAccess.Action.DAMAGE,
+                PaperNativeAccess.Action.DEFEAT)) {
+            assertTrue(stock.allowed(action, new State(expanded, null, List.of(block)), base, false));
+            assertFalse(stock.allowed(action, new State(compact, null, List.of(block)), base, false));
+        }
+        withinBorder = false;
+        assertFalse(stock.allowed(PaperNativeAccess.Action.DAMAGE, new State(expanded, null, List.of(block)), base, false));
+        assertNull(new PaperNamedProtection(services, "Missing").autonomousAccess());
+    }
+
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
     }
