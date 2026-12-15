@@ -54,9 +54,11 @@ The owner loop rechecks current target permission and releases the owned target 
 lost. If another target is selected, that event revokes the lease while leaving the
 external target alone. The installed guard must be the last enabled mutating listener
 for target events. When a later mutator makes the order ambiguous, InfernoLantern makes
-its owned proxies untargetable before that listener runs and retires them. Unrelated
-targets and read-only observers remain available. Combat can retry the same deployment
-when the guard is last again.
+its owned proxies untargetable before that listener runs and retires them. The monitor
+also checks the final target against the exact admitted proxy. If a listener in Paper's
+dispatch snapshot supplies a different owned proxy, InfernoLantern retires that proxy
+without editing the event. Unrelated targets remain available, and combat can retry
+the same deployment when the guard is last again.
 
 ## Damage and repair
 

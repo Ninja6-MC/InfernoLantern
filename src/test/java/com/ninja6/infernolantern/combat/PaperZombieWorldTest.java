@@ -191,7 +191,7 @@ class PaperZombieWorldTest {
             assertEquals(proxyId, adapter.spawnProxy(row, UUID.randomUUID()));
             order.register(new RegisteredListener(late, (ignored, event) -> {}, EventPriority.HIGHEST, enabled, false));
             var zombie = entity(Zombie.class, EntityType.ZOMBIE, false);
-            var unrelated = entity(Villager.class, EntityType.VILLAGER, false);
+            var unrelated = entity(Zombie.class, EntityType.ZOMBIE, false);
             var target = new EntityTargetLivingEntityEvent(zombie, unrelated, TargetReason.CUSTOM);
             adapter.target(target);
             assertTrue(removed.get());
@@ -200,6 +200,21 @@ class PaperZombieWorldTest {
             assertNull(adapter.spawnProxy(row, UUID.randomUUID()));
             order.unregister(late);
             assertEquals(proxyId, adapter.spawnProxy(row, UUID.randomUUID()));
+
+            // A dispatcher can still invoke a listener from the older registered-listener snapshot.
+            removed.set(false);
+            invulnerable.set(false);
+            var lookalike = fake(Villager.class, (method, args) -> proxyId);
+            adapter.targetObserved(new EntityTargetLivingEntityEvent(zombie, lookalike, TargetReason.CUSTOM));
+            assertFalse(removed.get(), "A matching UUID on another object cannot retire the owned proxy");
+            var replacement = new EntityTargetLivingEntityEvent(zombie, unrelated, TargetReason.CUSTOM);
+            adapter.target(replacement);
+            replacement.setTarget(owned);
+            adapter.targetObserved(replacement);
+            assertTrue(removed.get());
+            assertTrue(invulnerable.get());
+            assertSame(owned, replacement.getTarget(), "The observer does not edit the event");
+            assertFalse(replacement.isCancelled());
         } finally {
             order.unregister(adapter);
             order.unregister(late);

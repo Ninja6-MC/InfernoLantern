@@ -70,7 +70,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
     private final Access access;
     private final Map<UUID, Spawned> proxies = new HashMap<>();
     private final Map<EntityDamageEvent, Incoming> incoming = new WeakHashMap<>();
-    private final Map<EntityTargetLivingEntityEvent, UUID> admittedTargets = new WeakHashMap<>();
+    private final Map<EntityTargetLivingEntityEvent, LivingEntity> admittedTargets = new WeakHashMap<>();
     private ZombieCombat combat;
     private BukkitTask ticks;
     private long tick;
@@ -374,33 +374,46 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
             retireProxiesForTargetOrder();
             return;
         }
-        if (!managed(event.getTarget())) return;
-        UUID target = event.getTarget().getUniqueId();
+        var selected = event.getTarget();
+        if (!managed(selected)) return;
+        UUID target = selected.getUniqueId();
         UUID zombie = event.getEntity().getUniqueId();
         boolean ownedPriority = priorityRequest == event;
         TargetReason reason = ownedPriority ? TargetReason.PRIORITY
                 : event.getReason() == EntityTargetEvent.TargetReason.TARGET_ATTACKED_ENTITY ? TargetReason.RETALIATION : TargetReason.OTHER;
         Attack active = attacking;
-        boolean acceptedBeam = active != null && active.zombie == event.getEntity() && active.proxy.entity() == event.getTarget()
+        boolean acceptedBeam = active != null && active.zombie == event.getEntity() && active.proxy.entity() == selected
                 && active.accepted();
         if (event.isCancelled() || combat == null || !ordinary(event.getEntity())
                 || !combat.permitsTarget(target, zombie, reason, acceptedBeam)) {
-            event.setCancelled(true);
+            if (event.getTarget() == selected) event.setCancelled(true);
         } else {
-            admittedTargets.put(event, target);
+            admittedTargets.put(event, selected);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void targetObserved(EntityTargetLivingEntityEvent event) {
-        UUID admitted = admittedTargets.remove(event);
-        UUID selected = managed(event.getTarget()) ? event.getTarget().getUniqueId() : null;
+        var admitted = admittedTargets.remove(event);
+        if (event.isCancelled()) return;
+        var selected = event.getTarget();
+        boolean exactAdmission = admitted != null && admitted == selected && managed(selected);
+        if (!exactAdmission && selected instanceof Villager villager) {
+            var proxy = proxies.get(villager.getUniqueId());
+            if (proxy != null && proxy.entity() == villager) {
+                // Paper dispatch can still run a registered-listener snapshot after the live list changed.
+                // Make only this proxy unavailable before Paper applies the final target.
+                villager.setInvulnerable(true);
+                releaseRetiredProxy(villager.getUniqueId(), proxy);
+            }
+        }
         if (priorityRequest == event) {
-            priorityAdmitted = !event.isCancelled() && admitted != null && admitted.equals(selected);
+            priorityAdmitted = exactAdmission;
             return;
         }
-        if (event.isCancelled() || combat == null || !ordinary(event.getEntity())) return;
-        combat.targetChanged(event.getEntity().getUniqueId(), Objects.equals(admitted, selected) ? selected : null);
+        if (combat != null && ordinary(event.getEntity())) {
+            combat.targetChanged(event.getEntity().getUniqueId(), exactAdmission ? selected.getUniqueId() : null);
+        }
     }
 
     private boolean targetGuardIsFinal() {
@@ -415,13 +428,16 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
             var exposed = List.copyOf(proxies.entrySet());
             // Native targeting rejects invulnerable living entities even if removal cannot run immediately.
             exposed.forEach(entry -> entry.getValue().entity().setInvulnerable(true));
-            for (var entry : exposed) {
-                if (combat != null) combat.suspendProxy(entry.getKey());
-                removeProxy(entry.getKey(), entry.getValue().token());
-            }
+            for (var entry : exposed) releaseRetiredProxy(entry.getKey(), entry.getValue());
         } finally {
             retiringProxies = false;
         }
+    }
+
+    private void releaseRetiredProxy(UUID id, Spawned proxy) {
+        if (proxies.get(id) != proxy) return;
+        if (combat != null) combat.suspendProxy(id);
+        removeProxy(id, proxy.token());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
