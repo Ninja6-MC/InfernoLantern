@@ -16,12 +16,19 @@ import org.bukkit.World;
 import org.bukkit.damage.DamageSource;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Zombie;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityTargetEvent.TargetReason;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginManager;
+import org.bukkit.plugin.RegisteredListener;
+import org.bukkit.scheduler.BukkitTask;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
@@ -29,6 +36,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -71,6 +80,131 @@ class PaperZombieWorldTest {
         assertTrue(PaperZombieWorld.ordinary(zombie));
         assertFalse(PaperZombieWorld.ordinary(entity(Zombie.class, EntityType.HUSK, false)));
         assertFalse(PaperZombieWorld.ordinary(entity(Zombie.class, EntityType.ZOMBIE, true)));
+    }
+
+    @Test void priorityDispatchVetoesBeforeTheSilentSetterAndRequiresItsActualTarget() throws Exception {
+        var proxy = entity(Villager.class, EntityType.VILLAGER, false);
+        var other = entity(Villager.class, EntityType.VILLAGER, false);
+        var current = new AtomicReference<LivingEntity>();
+        var listener = new AtomicReference<Consumer<EntityTargetLivingEntityEvent>>();
+        var assignments = new AtomicInteger();
+        var dispatches = new AtomicInteger();
+        var acceptSet = new AtomicBoolean(true);
+        var zombie = fake(Zombie.class, (method, args) -> switch (method) {
+            case "getTarget" -> current.get();
+            case "setTarget" -> {
+                assignments.incrementAndGet();
+                if (acceptSet.get()) current.set((LivingEntity) args[0]);
+                yield null;
+            }
+            default -> throw new AssertionError(method);
+        });
+        var manager = fake(PluginManager.class, (method, args) -> {
+            assertEquals("callEvent", method);
+            dispatches.incrementAndGet();
+            assertNull(current.get(), "Protectors see the request before native assignment");
+            listener.get().accept((EntityTargetLivingEntityEvent) args[0]);
+            return null;
+        });
+        var server = Bukkit.class.getDeclaredField("server");
+        server.setAccessible(true);
+        var previous = server.get(null);
+        server.set(null, fake(Server.class, (method, args) -> manager));
+        try {
+            listener.set(request -> request.setCancelled(true));
+            assertFalse(priority(zombie, proxy, () -> true));
+            listener.set(request -> request.setTarget(other));
+            assertFalse(priority(zombie, proxy, () -> true));
+            listener.set(request -> current.set(other));
+            assertFalse(priority(zombie, proxy, () -> true));
+            assertSame(other, current.get());
+            current.set(null);
+            listener.set(request -> {});
+            assertFalse(priority(zombie, proxy, () -> false));
+            assertEquals(0, assignments.get());
+
+            acceptSet.set(false);
+            assertFalse(priority(zombie, proxy, () -> true));
+            acceptSet.set(true);
+            assertTrue(priority(zombie, proxy, () -> true));
+            assertSame(proxy, current.get());
+            assertEquals(2, assignments.get());
+            assertEquals(6, dispatches.get());
+        } finally {
+            server.set(null, previous);
+        }
+    }
+
+    private static boolean priority(Zombie zombie, Villager proxy, java.util.function.BooleanSupplier current) {
+        var request = new EntityTargetLivingEntityEvent(zombie, proxy, TargetReason.CUSTOM);
+        return PaperZombieWorld.applyPriorityTarget(zombie, proxy, request, current);
+    }
+
+    @Test void lateTargetMutatorRetiresOnlyTheExposedProxyAndPreservesUnrelatedTargets() throws Exception {
+        var order = EntityTargetLivingEntityEvent.getHandlerList();
+        var adapter = new PaperZombieWorld(new DormantAccess() {
+            @Override public boolean proxyFits(TowerSnapshot row, Location origin) { return true; }
+        });
+        var late = new Listener() {};
+        var enabled = fake(Plugin.class, (method, args) -> true);
+        order.register(new RegisteredListener(adapter, (ignored, event) -> {}, EventPriority.HIGHEST, enabled, false));
+        var ticks = PaperZombieWorld.class.getDeclaredField("ticks");
+        ticks.setAccessible(true);
+        ticks.set(adapter, fake(BukkitTask.class, (method, args) -> null));
+        var invulnerable = new AtomicBoolean();
+        var removed = new AtomicBoolean();
+        UUID proxyId = UUID.randomUUID();
+        var owned = fake(Villager.class, (method, args) -> switch (method) {
+            case "getUniqueId" -> proxyId;
+            case "getHealth" -> 20.0;
+            case "setInvulnerable" -> {
+                invulnerable.set((boolean) args[0]);
+                yield null;
+            }
+            case "remove" -> {
+                assertTrue(invulnerable.get(), "The native target is unavailable before retirement");
+                removed.set(true);
+                yield null;
+            }
+            default -> throw new AssertionError(method);
+        });
+        var world = fake(World.class, (method, args) -> switch (method) {
+            case "isChunkLoaded" -> true;
+            case "spawn" -> owned;
+            default -> throw new AssertionError(method);
+        });
+        var server = Bukkit.class.getDeclaredField("server");
+        server.setAccessible(true);
+        var previous = server.get(null);
+        server.set(null, fake(Server.class, (method, args) -> switch (method) {
+            case "isPrimaryThread" -> true;
+            case "getWorld" -> world;
+            default -> throw new AssertionError(method);
+        }));
+        try {
+            var worldId = UUID.randomUUID();
+            var tower = new Tower(UUID.randomUUID(), "test", 5, 10, Form.EXPANDED, 1, 1, UUID.randomUUID(),
+                    new Position(worldId, 2, 70, 2, "north"), false, true, 0, 0);
+            var base = new Component("base", ComponentKind.BLOCK, worldId, 2, 70, 2,
+                    "minecraft:air", "minecraft:iron_block", null, null);
+            var row = new TowerSnapshot(new State(tower, null, List.of(base)), 1, null);
+            assertEquals(proxyId, adapter.spawnProxy(row, UUID.randomUUID()));
+            order.register(new RegisteredListener(late, (ignored, event) -> {}, EventPriority.HIGHEST, enabled, false));
+            var zombie = entity(Zombie.class, EntityType.ZOMBIE, false);
+            var unrelated = entity(Villager.class, EntityType.VILLAGER, false);
+            var target = new EntityTargetLivingEntityEvent(zombie, unrelated, TargetReason.CUSTOM);
+            adapter.target(target);
+            assertTrue(removed.get());
+            assertFalse(target.isCancelled());
+            assertSame(unrelated, target.getTarget());
+            assertNull(adapter.spawnProxy(row, UUID.randomUUID()));
+            order.unregister(late);
+            assertEquals(proxyId, adapter.spawnProxy(row, UUID.randomUUID()));
+        } finally {
+            order.unregister(adapter);
+            order.unregister(late);
+            server.set(null, previous);
+        }
     }
 
     @Test void unloadedOrOverBudgetLineOfSightCorridorIsRejectedWithoutLoading() {

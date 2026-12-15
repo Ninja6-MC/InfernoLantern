@@ -509,6 +509,16 @@ public final class ZombieCombat implements AutoCloseable {
         }
     }
 
+    /** Suspend the lease without dropping deployment registration when target ordering becomes ambiguous. */
+    void suspendProxy(UUID proxy) {
+        requireOwner.run();
+        Deployment deployment = proxies.get(proxy);
+        if (deployment != null) {
+            suspend(deployment);
+            closeObservation(deployment);
+        }
+    }
+
     public void proxyGone(UUID proxy) {
         requireOwner.run();
         Deployment deployment = proxies.get(proxy);

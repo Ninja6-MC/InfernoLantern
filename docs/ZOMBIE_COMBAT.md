@@ -44,7 +44,7 @@ work budget of 256 chunk checks. It loads no chunks.
 | --- | --- |
 | Normal | The zombie retains its ordinary target behavior. Acquisition of the combat proxy is denied. |
 | Retaliation | Permit native `TARGET_ATTACKED_ENTITY` following positive, uncancelled beam damage under the exact lease and current target permission. |
-| Priority | Permit an explicitly authorized target request for the selected zombie when it has no unrelated target. The Paper event can still deny the request. |
+| Priority | Dispatch a Paper target request before assigning the selected zombie's target. Honor cancellation and replacement, recheck current authority, and own the target only after the native setter confirms it. |
 
 Release an owned retaliation or priority target after 200 ticks without a valid native
 melee event. Repeated outgoing beam hits do not postpone that timeout. The released
@@ -52,7 +52,11 @@ zombie is excluded while still reachable, until the next timeout replaces that e
 or a fresh deployment registration begins. Release clears only the exact owned target.
 The owner loop rechecks current target permission and releases the owned target if it is
 lost. If another target is selected, that event revokes the lease while leaving the
-external target alone.
+external target alone. The installed guard must be the last enabled mutating listener
+for target events. When a later mutator makes the order ambiguous, InfernoLantern makes
+its owned proxies untargetable before that listener runs and retires them. Unrelated
+targets and read-only observers remain available. Combat can retry the same deployment
+when the guard is last again.
 
 ## Damage and repair
 
