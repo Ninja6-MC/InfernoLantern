@@ -8,6 +8,7 @@ import org.bukkit.block.data.type.Light;
 import java.util.*;
 import java.util.function.*;
 import static com.ninja6.infernolantern.catalog.LightReconciler.*;
+import static com.ninja6.infernolantern.repository.RepositoryRecords.openClearanceState;
 
 /** Exact owner-thread LIGHT block effects. Caller supplies fresh policy/world observations. */
 public final class PaperLightEffects implements Effects {
@@ -34,13 +35,36 @@ public final class PaperLightEffects implements Effects {
     @Override public Prepared prepare(TowerSnapshot row,Component cell,int level){
         owner();if(block!=null)throw new IllegalStateException("Light effects are one-shot");
         if(!row.mutationReady()||cell.kind()!=ComponentKind.BLOCK||!world.getUID().equals(cell.world())||cell.y()<world.getMinHeight()||cell.y()>=world.getMaxHeight()||!world.isChunkLoaded(cell.x()>>4,cell.z()>>4)||!world.getWorldBorder().isInside(new Location(world,cell.x()+0.5,cell.y()+0.5,cell.z()+0.5)))return null;
-        BlockData expected=parser.apply(cell.expectedState()),terrain=parser.apply(cell.originalState());Block candidate=world.getBlockAt(cell.x(),cell.y(),cell.z());
-        if(!same(candidate.getBlockData(),expected)||!supported(expected)||!supportedTerrain(terrain))return null;
+        BlockData expected = parser.apply(cell.expectedState());
+        BlockData terrain = parser.apply(cell.originalState());
+        Block candidate = world.getBlockAt(cell.x(), cell.y(), cell.z());
+        BlockData actual = candidate.getBlockData();
+        String baseline = cell.originalState();
+        if (!same(actual, expected)) {
+            // Only unowned clearance can acquire a fresh ambient baseline.
+            if (!cell.originalState().equals(cell.expectedState()) || !openClearanceState(baseline)
+                    || !supportedTerrain(actual)) return null;
+            if (level == 0) return new Prepared(cell, level, CAPTURE);
+            terrain = actual;
+            baseline = actual.getAsString();
+        } else if (!supported(expected) || !supportedTerrain(terrain)) return null;
+
         BlockData desired;
-        if(level==0)desired=terrain.clone();else{Light light=(Light)parser.apply("minecraft:light[level="+level+"]");light.setLevel(level);light.setWaterlogged(terrain.getMaterial()==Material.WATER);desired=light;}
-        original=cell;block=candidate;before=expected.clone();target=desired.clone();
-        after=new Component(cell.id(),cell.kind(),cell.world(),cell.x(),cell.y(),cell.z(),cell.originalState(),desired.getAsString(),null,null);
-        return new Prepared(after,level,CAPTURE);
+        if (level == 0) {
+            desired = terrain.clone();
+        } else {
+            Light light = (Light) parser.apply("minecraft:light[level=" + level + "]");
+            light.setLevel(level);
+            light.setWaterlogged(terrain.getMaterial() == Material.WATER);
+            desired = light;
+        }
+        original = cell;
+        block = candidate;
+        before = actual.clone();
+        target = desired.clone();
+        after = new Component(cell.id(), cell.kind(), cell.world(), cell.x(), cell.y(), cell.z(), baseline,
+                desired.getAsString(), null, null);
+        return new Prepared(after, level, capture(cell, after));
     }
     @Override public boolean apply(Claim claim){owner();if(!bound(claim)||!view(claim.before()).writeAuthorized()||!same(block.getBlockData(),before))return false;applied=true;block.setBlockData(target.clone(),false);return same(block.getBlockData(),target);}
     @Override public boolean verify(Claim claim){owner();return bound(claim)&&applied&&same(block.getBlockData(),target);}

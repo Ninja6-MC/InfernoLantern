@@ -32,6 +32,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -137,7 +140,7 @@ class PaperHeldReservationGuardTest {
     @Test void naturalFluidChangesRespectCurrentClearanceAndKeepUnrelatedMovesOut() {
         var held = Set.of(reserved, neighbor);
         var clearance = new HashSet<>(Set.of(reserved));
-        var guard = new PaperFluidGuard(held::contains, clearance::contains);
+        var guard = new PaperFluidGuard(held::contains, clearance::contains, cell -> false);
         var outside = new Cell(world, 6, 70, 4);
 
         var water = fluidBlock(outside, Material.WATER);
@@ -184,6 +187,78 @@ class PaperHeldReservationGuardTest {
         assertTrue(pending.isCancelled());
     }
 
+    @Test void exactTransientFluidVetoRetriesOnceAfterRelease() {
+        var owner = new HashSet<>(Set.of(reserved));
+        var temporary = new HashSet<>(Set.of(reserved));
+        var clearance = new HashSet<Cell>();
+        var loaded = new AtomicBoolean(true);
+        var liveTerrain = new AtomicReference<>(data(Material.WATER));
+        var ticks = new AtomicInteger();
+        var reads = new AtomicInteger();
+        var block = new AtomicReference<Block>();
+        var currentWorld = proxy(World.class, method -> switch (method) {
+            case "getUID" -> world;
+            case "isChunkLoaded" -> loaded.get();
+            case "getBlockAt" -> { reads.incrementAndGet(); yield block.get(); }
+            default -> throw new AssertionError(method);
+        });
+        block.set(proxy(Block.class, method -> switch (method) {
+            case "getBlockData" -> liveTerrain.get();
+            case "getWorld" -> currentWorld;
+            case "fluidTick" -> { ticks.incrementAndGet(); yield null; }
+            default -> coordinates(reserved, method);
+        }));
+        var guard = new PaperFluidGuard(owner::contains, clearance::contains, temporary::contains);
+        for (int i = 0; i < 2; i++) {
+            var drain = new FluidLevelChangeEvent(block.get(), data(Material.AIR));
+            guard.level(drain);
+            assertTrue(drain.isCancelled());
+        }
+        guard.retryReleased(id -> currentWorld);
+        assertEquals(0, reads.get());
+
+        temporary.clear();
+        clearance.add(reserved);
+        guard.retryReleased(id -> currentWorld);
+        guard.retryReleased(id -> currentWorld);
+        assertEquals(1, ticks.get());
+        assertEquals(1, reads.get());
+
+        // A now-owned cell, a changed fluid, an unloaded chunk and an unavailable world
+        // must not tick. Each discarded observation must stay discarded on later release.
+        for (int caseIndex = 0; caseIndex < 4; caseIndex++) {
+            temporary.add(reserved);
+            clearance.clear();
+            liveTerrain.set(data(Material.WATER));
+            var drain = new FluidLevelChangeEvent(block.get(), data(Material.AIR));
+            guard.level(drain);
+            assertTrue(drain.isCancelled());
+            temporary.clear();
+            if (caseIndex != 0) clearance.add(reserved);
+            if (caseIndex == 1) liveTerrain.set(data(Material.LAVA));
+            if (caseIndex == 2) loaded.set(false);
+            if (caseIndex == 3) guard.retryReleased(id -> null);
+            else guard.retryReleased(id -> currentWorld);
+            loaded.set(true);
+            clearance.add(reserved);
+            liveTerrain.set(data(Material.WATER));
+            guard.retryReleased(id -> currentWorld);
+            assertEquals(1, ticks.get());
+        }
+        assertEquals(2, reads.get());
+
+        temporary.add(reserved);
+        clearance.clear();
+        var vetoed = new FluidLevelChangeEvent(block.get(), data(Material.AIR));
+        vetoed.setCancelled(true);
+        guard.level(vetoed);
+        temporary.clear();
+        clearance.add(reserved);
+        guard.retryReleased(id -> currentWorld);
+        assertEquals(1, ticks.get());
+        assertEquals(2, reads.get());
+    }
+
     private static Block fluidBlock(Cell cell, Material material) {
         return proxy(Block.class, name -> name.equals("getBlockData") ? data(material) : coordinates(cell, name));
     }
@@ -192,6 +267,7 @@ class PaperHeldReservationGuardTest {
         var type = material == Material.WATER || material == Material.LAVA ? Levelled.class : BlockData.class;
         return proxy(type, method -> {
             if (method.equals("getMaterial")) return material;
+            if (method.equals("getAsString")) return material.getKey().toString();
             throw new AssertionError(method);
         });
     }

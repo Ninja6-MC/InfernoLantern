@@ -244,15 +244,15 @@ public final class NativePortableCustody {
 
     private static boolean validLightAdjustment(Intent intent, State before, Definition definition) {
         var after = intent.after();
-        if (before.tower().form() != Form.EXPANDED || !before.tower().equals(after.tower())
-                || !intent.effects().equals(LightReconciler.CAPTURE)) return false;
+        if (before.tower().form() != Form.EXPANDED || !before.tower().equals(after.tower())) return false;
         var snapshot = new TowerSnapshot(before, intent.expectedRowVersion(), null);
         var oldCell = LightReconciler.lightCell(snapshot, definition.geometry());
         var newCell = LightReconciler.lightCell(new TowerSnapshot(after, intent.expectedRowVersion(), null),
                 definition.geometry());
-        if (oldCell.equals(newCell) || !validLightBlock(oldCell) || !validLightBlock(newCell)
-                || !oldCell.equals(new Component(newCell.id(), newCell.kind(), newCell.world(), newCell.x(),
-                        newCell.y(), newCell.z(), newCell.originalState(), oldCell.expectedState(), null, null))) return false;
+        boolean recaptured = !oldCell.originalState().equals(newCell.originalState());
+        if (oldCell.equals(newCell) || !LightReconciler.permitsCellUpdate(oldCell, newCell)
+                || !intent.effects().equals(LightReconciler.capture(oldCell, newCell))
+                || !validLightBlock(newCell) || !recaptured && !validLightBlock(oldCell)) return false;
         var expected = new ArrayList<>(before.components());
         expected.replaceAll(component -> component.equals(oldCell) ? newCell : component);
         return after.components().equals(expected);
@@ -830,8 +830,7 @@ public final class NativePortableCustody {
                 var old = priorBlocks.get(entry.getKey());
                 if (!entry.getKey().equals(anchor)) {
                     require(next.originalState().equals(next.expectedState())
-                            && (NATIVE_PLACEMENT_TERRAIN.contains(next.originalState())
-                                || "minecraft:water[level=0]".equals(next.originalState())));
+                            && openClearanceState(next.originalState()));
                 }
                 captured.put(entry.getKey(), old != null && !old.originalState().equals(old.expectedState())
                         ? old.expectedState() : next.originalState());

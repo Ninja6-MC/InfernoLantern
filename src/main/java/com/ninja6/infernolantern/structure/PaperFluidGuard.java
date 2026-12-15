@@ -2,6 +2,7 @@ package com.ninja6.infernolantern.structure;
 
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Directional;
@@ -18,21 +19,31 @@ import org.bukkit.event.block.SpongeAbsorbEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /** Preserves owned and pending cells while allowing natural fluid updates in stable clearance. */
 public final class PaperFluidGuard implements Listener {
     private final Predicate<Cell> reserved;
     private final Predicate<Cell> fluidClearance;
+    private final Predicate<Cell> temporaryHold;
+    private final Map<Cell, HeldTick> heldTicks = new HashMap<>();
+
+    private record HeldTick(World world, String blockData) {}
 
     public PaperFluidGuard(Predicate<Cell> reserved) {
-        this(reserved, cell -> false);
+        this(reserved, cell -> false, cell -> false);
     }
 
-    public PaperFluidGuard(Predicate<Cell> reserved, Predicate<Cell> fluidClearance) {
+    public PaperFluidGuard(Predicate<Cell> reserved, Predicate<Cell> fluidClearance, Predicate<Cell> temporaryHold) {
         this.reserved = Objects.requireNonNull(reserved);
         this.fluidClearance = Objects.requireNonNull(fluidClearance);
+        this.temporaryHold = Objects.requireNonNull(temporaryHold);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -90,15 +101,36 @@ public final class PaperFluidGuard implements Listener {
     public void level(FluidLevelChangeEvent event) {
         Block block = event.getBlock();
         Cell cell = cell(block);
-        if (!reserved.test(cell)) return;
-        if (!fluidClearance.test(cell)) {
+        if (event.isCancelled() || !reserved.test(cell)) return;
+        boolean stable = fluidClearance.test(cell);
+        boolean held = !stable && temporaryHold.test(cell);
+        if (!stable && !held) {
             event.setCancelled(true);
             return;
         }
-        var present = fluid(block.getBlockData());
+        var original = block.getBlockData();
+        var present = fluid(original);
         var result = event.getNewData();
         var next = fluid(result);
-        if (present == null || !openTerrain(result) || next != null && next != present) event.setCancelled(true);
+        boolean ordinaryLevelChange = present != null && openTerrain(result) && (next == null || next == present);
+        if (held && ordinaryLevelChange) {
+            heldTicks.put(cell, new HeldTick(block.getWorld(), original.getAsString()));
+        }
+        if (held || !ordinaryLevelChange) event.setCancelled(true);
+    }
+
+    /** Retry only this guard's transient level vetoes, once per exact still-loaded fluid. */
+    public void retryReleased(Function<UUID, World> worlds) {
+        for (Cell cell : List.copyOf(heldTicks.keySet())) {
+            if (temporaryHold.test(cell)) continue;
+            var held = heldTicks.remove(cell);
+            if (held == null || reserved.test(cell) && !fluidClearance.test(cell)) continue;
+            var world = worlds.apply(cell.world());
+            if (world != held.world() || !world.isChunkLoaded(cell.x() >> 4, cell.z() >> 4)) continue;
+            var block = world.getBlockAt(cell.x(), cell.y(), cell.z());
+            var actual = block.getBlockData();
+            if (fluid(actual) != null && held.blockData().equals(actual.getAsString())) block.fluidTick();
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

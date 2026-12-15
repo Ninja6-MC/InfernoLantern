@@ -58,7 +58,12 @@ Natural flow and fluid-level changes can update a committed, unchanged clearance
 contains air or open fluid. That includes the attack-head voxel when it is unmodified. Owned blocks
 and cells involved in a transition or light write remain protected. Cross-fluid replacement,
 solid formations, direct bucket edits and piston movement remain guarded throughout the
-reservation.
+reservation. A drain vetoed by a temporary hold is retried once on release through Paper's
+ordinary fluid tick, if the exact fluid is still loaded and the cell can change.
+
+A light can capture current dry terrain or source water in a previously unmodified voxel.
+Its receipt records the exact terrain to restore. Flowing fluid and solid replacements are
+ineligible, and an existing owned light still requires its exact stored block.
 
 ## Piston movement and compact hits
 

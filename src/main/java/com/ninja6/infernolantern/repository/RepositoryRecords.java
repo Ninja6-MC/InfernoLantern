@@ -58,6 +58,16 @@ public final class RepositoryRecords {
     public record Ground(UUID entity, UUID world, int chunkX, int chunkZ, UUID deliveryOperation, String status) {
         public Ground { Objects.requireNonNull(entity); Objects.requireNonNull(world); Objects.requireNonNull(deliveryOperation); text(status, 64); }
     }
+    private static final java.util.regex.Pattern OPEN_FLUID =
+            java.util.regex.Pattern.compile("minecraft:(?:water|lava)\\[level=(?:[0-9]|1[0-5])\\]");
+
+    public static boolean openClearanceState(String state) {
+        return state != null && switch (state) {
+            case "minecraft:air", "minecraft:cave_air", "minecraft:void_air" -> true;
+            default -> OPEN_FLUID.matcher(state).matches();
+        };
+    }
+
     /** A declared occupied/clearance voxel, not necessarily a physically replaced block. */
     public record Cell(UUID world,int x,int y,int z) { public Cell { Objects.requireNonNull(world); } }
     public record Reservation(Cell cell,UUID tower,UUID operation) {

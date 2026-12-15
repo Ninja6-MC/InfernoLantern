@@ -168,7 +168,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final Map<Event, GuardedStockBlast> stockBlasts = new IdentityHashMap<>();
     private final Set<UUID> pendingBlastReads = new HashSet<>();
     private final Map<UUID, NativeBlastQueue<CapturedBlast>> pendingBlasts = new HashMap<>();
-    private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved, this::allowsFluidChanges);
+    private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved, this::allowsFluidChanges,
+            this::fluidTemporarilyHeld);
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
     private boolean closed;
@@ -689,6 +690,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             }
             if (outcome == LightReconciler.Outcome.STORAGE_HELD) reportNativeCapacity();
             work.release(plugin);
+            owner(() -> fluids.retryReleased(plugin.getServer()::getWorld));
             drainBlast(structure.tower());
         }));
         return work.finished();
@@ -703,7 +705,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var controller = plugin.getServer().getPlayer(tower.controller());
         boolean eligible = controller == null || controller.hasPermission("infernolantern.use")
                 && (definition.permission() == null || controller.hasPermission(definition.permission()));
-        boolean fluid = !cell.originalState().equals("minecraft:water[level=0]") || definition.fluids().water().expand();
+        var observedLight = expected == null ? cell : expected;
+        boolean water = unchangedBlock(observedLight)
+                ? integrity && world.getBlockAt(observedLight.x(), observedLight.y(), observedLight.z()).getType() == Material.WATER
+                : Bukkit.createBlockData(observedLight.originalState()).getMaterial() == Material.WATER;
+        boolean fluid = !water || definition.fluids().water().expand();
         var conditions = new CatalogService.Conditions(eligible, fluid, true, false, integrity);
         var worldRef = PaperWorldRef.capture(world);
         // Restoration needs its own permit even when today's policy disables lighting.
@@ -760,9 +766,13 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private boolean allowsFluidChanges(Cell cell) {
         requireOwner();
+        return fluidClearance.contains(cell) && !fluidTemporarilyHeld(cell);
+    }
+
+    private boolean fluidTemporarilyHeld(Cell cell) {
+        requireOwner();
         var projection = reserved.get(cell);
-        return projection != null && fluidClearance.contains(cell) && !changing.contains(cell)
-                && !lightWork.containsKey(projection.tower());
+        return changing.contains(cell) || projection != null && lightWork.containsKey(projection.tower());
     }
 
     /** Include both published structures and cells whose effects may still be changing. */
@@ -1223,6 +1233,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private void finishMovement(Set<Cell> footprint, UUID tower, Runnable reconcile) {
         finishMovement(changing, moving, footprint, tower, () -> {
+            owner(() -> fluids.retryReleased(plugin.getServer()::getWorld));
             drainBlast(tower);
             if (!pendingBlastReads.contains(tower)) {
                 reconcile.run();

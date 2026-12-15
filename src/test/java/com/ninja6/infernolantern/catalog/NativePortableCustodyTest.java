@@ -231,6 +231,48 @@ class NativePortableCustodyTest {
         }
     }
 
+    @Test void nativeFlowingClearanceAndRecapturedLightBaselineSurviveReopen() throws Exception {
+        var file = directory.resolve("ambient-light.db");
+        UUID towerId;
+        State expected;
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        try {
+            towerId = awardForRepair(repo, 1).tower();
+            var position = new Position(WORLD, 4, 70, 4, "NORTH");
+            completeNativeStructure(repo, nativePlacementIntent(repo, towerId, position, ACTIVE, ACTOR, 0));
+            finishRepair(repo, towerId, false, true);
+            completeNativeStructure(repo, expandedIntent(repo, towerId, "EXPAND", false, 1,
+                    "minecraft:water[level=4]"));
+            var row = get(repo.tower(towerId)).orElseThrow();
+            var cell = LightReconciler.lightCell(row, CatalogConfig.parse(config()).variants().get("test").geometry());
+            assertEquals("minecraft:water[level=4]", cell.originalState());
+            var next = new Component(cell.id(), cell.kind(), cell.world(), cell.x(), cell.y(), cell.z(),
+                    "minecraft:air", "minecraft:light[level=15,waterlogged=false]", null, null);
+            var components = row.state().components().stream().map(c -> c.equals(cell) ? next : c).toList();
+            expected = new State(row.state().tower(), null, components);
+            var tower = row.state().tower();
+            var legacyForgery = new Intent(UUID.randomUUID(), towerId, row.rowVersion(), tower.generation(),
+                    tower.deploymentRevision(), LightReconciler.KIND, expected, LightReconciler.CAPTURE);
+            assertThrows(ExecutionException.class, () -> get(repo.beginCatalogIntent(legacyForgery, 1)));
+
+            var capture = new Intent(UUID.randomUUID(), towerId, row.rowVersion(), tower.generation(),
+                    tower.deploymentRevision(), LightReconciler.KIND, expected, LightReconciler.capture(cell, next));
+            var begun = get(repo.beginCatalogIntent(capture, 1));
+            var applied = get(repo.advanceOperation(capture.id(), begun.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Owner verified the fixture light"));
+            get(repo.completeCatalogOperation(capture.id(), applied.rowVersion(), 1, LightReconciler.COMPLETE_EVIDENCE));
+        } finally {
+            get(repo.closeAsync());
+        }
+        var checkpoint = new CompletableFuture<NativePortableCustody.Checkpoint>();
+        var opened = open(file, checkpoint::complete);
+        try {
+            assertEquals(expected, get(checkpoint).tower().state());
+        } finally {
+            get(opened.closeAsync());
+        }
+    }
+
     private static Intent lightIntent(TowerSnapshot row, Component cell, String target) {
         var tower = row.state().tower();
         var replacement = new Component(cell.id(), cell.kind(), cell.world(), cell.x(), cell.y(), cell.z(),
@@ -611,6 +653,11 @@ class NativePortableCustodyTest {
 
     private static Intent expandedIntent(SqliteRepository repo, UUID towerId, String action, boolean corruptVisual,
                                          int threshold) throws Exception {
+        return expandedIntent(repo, towerId, action, corruptVisual, threshold, "minecraft:air");
+    }
+
+    private static Intent expandedIntent(SqliteRepository repo, UUID towerId, String action, boolean corruptVisual,
+                                         int threshold, String headTerrain) throws Exception {
         var before = get(repo.tower(towerId)).orElseThrow();
         var current = before.state().tower();
         var base = current.position();
@@ -638,9 +685,10 @@ class NativePortableCustodyTest {
         if (expand) {
             for (int offset = 1; offset <= 2; offset++) {
                 var clearance = new Cell(base.world(), base.x(), base.y() + offset, base.z());
+                String terrain = offset == 2 ? headTerrain : "minecraft:air";
                 expected.add(new Component("cell." + offset, ComponentKind.BLOCK, clearance.world(),
-                        clearance.x(), clearance.y(), clearance.z(), "minecraft:air", "minecraft:air", null, null));
-                captured.put(clearance, "minecraft:air");
+                        clearance.x(), clearance.y(), clearance.z(), terrain, terrain, null, null));
+                captured.put(clearance, terrain);
             }
         }
         var anchor = anchor(base);
