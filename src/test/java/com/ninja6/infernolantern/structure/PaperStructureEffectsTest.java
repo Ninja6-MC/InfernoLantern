@@ -41,6 +41,8 @@ class PaperStructureEffectsTest {
     boolean permission=true;Object previousServer;
     java.util.function.Consumer<Event> veto=event->{throw new AssertionError(event);};
     World world;Player player;Dropped dropped;ItemStack selected;
+    World actorWorld;
+    boolean playerOnline=true;
     final Set<Cell> writes=new HashSet<>();
     boolean adjacentChunksLoaded=true;
     interface Answer {Object get(Method method,Object[] args);}
@@ -132,8 +134,9 @@ class PaperStructureEffectsTest {
             case "isPrimaryThread"->true;case "getWorld"->world;case "createBlockData"->data((String)a[0]);
             case "getLogger"->Logger.getLogger("fixture");case "getPluginManager"->manager;default->throw unsupported(m);
         });
+        actorWorld=world;
         player=proxy(Player.class,(m,a)->switch(m.getName()){
-            case "isOnline"->true;case "getUniqueId"->actor;case "getWorld"->world;case "getInventory"->inventory;
+            case "isOnline"->playerOnline;case "getUniqueId"->actor;case "getWorld"->actorWorld;case "getInventory"->inventory;
             case "getServer"->server;default->throw unsupported(m);
         });
         field.set(null,server);blocks.put(new Cell(worldId,4,70,4),"minecraft:barrier");
@@ -407,8 +410,12 @@ class PaperStructureEffectsTest {
                 com.ninja6.infernolantern.item.ItemLifecycle.token(tower),GroundPolicy.DEFAULT);
         var compact = new PaperStructureEffects.Layout(
                 List.of(new PaperStructureEffects.Voxel(0,0,0,"minecraft:iron_block")),List.of());
-        for (String denial : List.of("can-build","place","place-can-build","allow")) {
+        for (String denial : List.of("can-build","place","place-can-build","teleport","disconnect","exception",
+                "external-edit","allow")) {
             selected = item;
+            actorWorld = world;
+            playerOnline = true;
+            liveSession.set(session);
             writes.clear();
             blocks.put(baseCell,"minecraft:air");
             var phases = new ArrayList<String>();
@@ -434,11 +441,33 @@ class PaperStructureEffectsTest {
                     assertFalse(placed.isCancelled());
                     if (denial.equals("place")) placed.setCancelled(true);
                     if (denial.equals("place-can-build")) placed.setBuild(false);
+                    if (denial.equals("teleport")) {
+                        actorWorld = proxy(World.class,(m,a)->{
+                            if (m.getName().equals("getUID")) return UUID.randomUUID();
+                            throw unsupported(m);
+                        });
+                        placed.setCancelled(true);
+                    }
+                    if (denial.equals("disconnect")) {
+                        playerOnline = false;
+                        liveSession.set(null);
+                    }
+                    if (denial.equals("exception")) throw new IllegalStateException("dispatch unavailable");
+                    if (denial.equals("external-edit")) {
+                        placed.getBlockPlaced().setBlockData(data("minecraft:stone"),false);
+                        placed.setCancelled(true);
+                    }
                 } else fail(event.toString());
             };
             var request = new Request(UUID.randomUUID(),towerId,2,2,1,actor,session,Action.PLACE,base,
                     new Policy(1,50,200,1000,false));
-            var effects = new PaperStructureEffects(player,liveSession::get,(r,s)->permission,compact,0,
+            var access = new PaperStructureEffects.Access() {
+                @Override public boolean allowed(Request candidate, State state) { return permission; }
+                @Override public boolean mayRestore(Request candidate, State state) {
+                    return playerOnline && actorWorld == world && session.equals(liveSession.get());
+                }
+            };
+            var effects = new PaperStructureEffects(player,liveSession::get,access,compact,0,
                     new BlastTemplate(),GroundPolicy.DEFAULT,drop->fail("Placement never drops an item"),false,support);
             var prepared = effects.prepare(request,portable);
             if (denial.equals("can-build")) {
@@ -463,10 +492,13 @@ class PaperStructureEffectsTest {
                 assertNull(selected);
                 assertEquals("minecraft:iron_block",blocks.get(baseCell));
             } else {
-                assertFalse(effects.apply(claim));
-                assertTrue(effects.rollback(claim));
-                assertSame(item,selected);
-                assertEquals("minecraft:air",blocks.get(baseCell));
+                if (denial.equals("exception")) assertThrows(IllegalStateException.class, () -> effects.apply(claim));
+                else assertFalse(effects.apply(claim),denial);
+                String expected = denial.equals("external-edit") ? "minecraft:stone" : "minecraft:air";
+                assertEquals(expected,blocks.get(baseCell),denial);
+                assertEquals(!denial.equals("external-edit"),effects.rollback(claim),denial);
+                assertSame(item,selected,denial);
+                assertEquals(expected,blocks.get(baseCell),denial);
             }
             assertEquals(List.of("can-build","place"),phases);
             assertEquals(Set.of(baseCell),writes);

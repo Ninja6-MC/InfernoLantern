@@ -84,6 +84,9 @@ public final class PaperStructureEffects implements WorldEffects {
     private byte[] source;
     private boolean consumed,applied;
     private Item stagedDrop;
+    private record PlacementProbe(World world, Cell cell, String original, String provisional) {}
+    private record RejectedPlacement(PlacementProbe probe, boolean restored) {}
+    private RejectedPlacement rejectedPlacement;
     /** One instance per request. All Bukkit values stay on the owner thread, never the SQL worker. */
     public PaperStructureEffects(Player player,Supplier<UUID> currentSession,Access access,Layout layout,int sourceSlot,
                                  ItemStack appearance,GroundPolicy groundPolicy,PaperGroundItems groundItems,boolean sourceWaterAllowed){
@@ -367,21 +370,56 @@ public final class PaperStructureEffects implements WorldEffects {
         var target=new LinkedHashMap<Cell,String>();
         for(Component c:before.state().components())if(c.kind()==ComponentKind.BLOCK&&ownsBlock(c))target.put(cell(c),c.originalState());
         for(Component c:preparation.manifest())if(c.kind()==ComponentKind.BLOCK)target.put(cell(c),c.expectedState());
-        Block placed=null;
-        BlockState replaced=null;
         if(stockPlacementSupport!=null){
             Cell base=cell(0,0,0);
-            placed=world().getBlockAt(base.x(),base.y(),base.z());
-            replaced=placed.getState();
+            if(!exactPlacementClaim(claim)||target.size()!=1||!target.containsKey(base))return false;
+            var probe=new PlacementProbe(world(),base,captured.get(base),target.get(base));
+            if(!stockPlacementAllowed(claim,probe))return false;
+        }else{
+            for(var entry:target.entrySet())if(!state(entry.getKey()).equals(entry.getValue())){
+                mutated.put(entry.getKey(),entry.getValue());write(entry.getKey(),entry.getValue());
+            }
         }
-        for(var entry:target.entrySet())if(!state(entry.getKey()).equals(entry.getValue())){mutated.put(entry.getKey(),entry.getValue());write(entry.getKey(),entry.getValue());}
-        if(placed!=null&&(!PaperStockPlacement.permits(player,placed,replaced,stockPlacementSupport,
-                player.getInventory().getItem(sourceSlot))||!validate(claim)
-                ||!state(cell(0,0,0)).equals(target.get(cell(0,0,0)))))return false;
         for(ArmorStand stand:oldVisuals){if(!oldVisualExact(stand,false))return false;quiesced.add(stand.getUniqueId());stand.getEquipment().setHelmet(null);}
         if(request.action()==Action.PLACE){if(!exactSource())return false;player.getInventory().setItem(sourceSlot,null);consumed=true;}
         applied=true;return true;
     }
+    private boolean exactPlacementClaim(Claim claim){
+        return request.action()==Action.PLACE&&request.equals(claim.request())&&claim.preparation()==preparation
+                &&request.operation().equals(claim.operation().intent().id())
+                &&before.state().equals(claim.operation().before());
+    }
+
+    private boolean stockPlacementAllowed(Claim claim,PlacementProbe probe){
+        Cell base=probe.cell();
+        Block placed=probe.world().getBlockAt(base.x(),base.y(),base.z());
+        BlockState replaced=placed.getState();
+        boolean allowed=false;
+        try{
+            mutated.put(base,probe.provisional());
+            write(base,probe.provisional());
+            allowed=PaperStockPlacement.permits(player,placed,replaced,stockPlacementSupport,
+                    player.getInventory().getItem(sourceSlot))&&validate(claim)&&exactSource()
+                    &&world()==probe.world()&&state(base).equals(probe.provisional());
+            return allowed;
+        }finally{
+            if(!allowed){
+                boolean restored=false;
+                try{
+                    // The journaled probe owns only this provisional block.
+                    // Undo it on the same owner turn before the actor's session
+                    // can interfere with generic rollback or another edit arrives.
+                    if(world()==probe.world()){
+                        if(state(base).equals(probe.provisional()))write(base,probe.original());
+                        restored=state(base).equals(probe.original());
+                    }
+                }finally{
+                    rejectedPlacement=new RejectedPlacement(probe,restored);
+                }
+            }
+        }
+    }
+
     @Override public boolean verify(Claim claim){
         owner();if(!applied||!validate(claim)||!stageExact()||(consumed&&!emptySource()))return false;
         for(var entry:mutated.entrySet())if(!state(entry.getKey()).equals(entry.getValue()))return false;
@@ -393,7 +431,9 @@ public final class PaperStructureEffects implements WorldEffects {
         return true;
     }
     @Override public boolean rollback(Claim claim){
-        owner();boolean restored=session(request);
+        owner();
+        if(rejectedPlacement!=null)return finishRejectedPlacement(claim);
+        boolean restored=session(request);
         boolean mayRestore=access.mayRestore(request,before.state());
         // Unrelated edits are never overwritten, even while compensating a partial operation.
         for(var entry:mutated.entrySet()){
@@ -407,6 +447,17 @@ public final class PaperStructureEffects implements WorldEffects {
         if(consumed){if(mayRestore&&session(request)&&emptySource()){player.getInventory().setItem(sourceSlot,ItemStack.deserializeBytes(source));consumed=false;}else restored=false;}
         return restored&&oldExact()&&(request.action()!=Action.PLACE||exactSource());
     }
+    private boolean finishRejectedPlacement(Claim claim){
+        var rejected=rejectedPlacement;
+        var probe=rejected.probe();
+        if(!exactPlacementClaim(claim)||consumed||world()!=probe.world())return false;
+        boolean restored=rejected.restored();
+        for(ArmorStand stand:stagedVisuals){
+            if(visualStage(stand))stand.remove();else restored=false;
+        }
+        return restored&&state(probe.cell()).equals(probe.original());
+    }
+
     @Override public void discard(Request r,Preparation prepared){
         owner();if(r!=request||prepared!=preparation)throw new IllegalStateException("Preparation identity changed");
         for(ArmorStand stand:stagedVisuals){if(!visualStage(stand))throw new IllegalStateException("Staged visual ownership changed");stand.remove();}
