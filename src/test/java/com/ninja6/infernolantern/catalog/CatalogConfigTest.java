@@ -89,6 +89,30 @@ class CatalogConfigTest {
             assertThrows(IllegalArgumentException.class,()->CatalogConfig.parse(config(Map.of("test",changed))));
         }
     }
+    @Test void blastPolicyDefaultsAndOverridesRoundTripAlongsideLegacyVariants(){
+        var defaultDefinition=CatalogConfig.parse(config()).variants().get("test");
+        assertEquals(new BlastPolicy(1,true),defaultDefinition.blast());
+        assertEquals(1,CatalogCodec.definition(defaultDefinition).version());
+
+        var configured=variant();
+        configured.put("blast",Map.of("damage-multiplier",2.5,"respect-protection",false));
+        var mixed=CatalogConfig.parse(config(Map.of("default",variant(),"custom",configured)));
+        var definition=mixed.variants().get("custom");
+        assertEquals(new BlastPolicy(2.5,false),definition.blast());
+        assertEquals(4,CatalogCodec.definition(definition).version());
+        assertEquals(definition,CatalogCodec.definition(CatalogCodec.definition(definition)));
+        assertEquals(mixed,CatalogCodec.candidate(CatalogCodec.candidate(mixed)));
+
+        for(Object invalid:List.of(-1,Double.POSITIVE_INFINITY,Double.NaN,"1")){
+            configured.put("blast",Map.of("damage-multiplier",invalid));
+            assertThrows(IllegalArgumentException.class,()->CatalogConfig.parse(config(Map.of("test",configured))));
+        }
+        configured.put("blast",Map.of("damage-multiplier",0));
+        assertEquals(new BlastPolicy(0,true),CatalogConfig.parse(config(Map.of("test",configured))).variants().get("test").blast());
+        configured.put("blast",Map.of("respect-protection","false"));
+        assertThrows(IllegalArgumentException.class,()->CatalogConfig.parse(config(Map.of("test",configured))));
+    }
+
     @Test void malformedPayloadCannotBecomeAuthority(){
         var candidate=CatalogConfig.parse(config());var doc=CatalogCodec.candidate(candidate);
         assertThrows(IllegalArgumentException.class,()->CatalogCodec.definition(doc));assertThrows(IllegalArgumentException.class,()->CatalogCodec.candidate(new com.ninja6.infernolantern.repository.RepositoryRecords.Document(1,doc.content()+"AA")));

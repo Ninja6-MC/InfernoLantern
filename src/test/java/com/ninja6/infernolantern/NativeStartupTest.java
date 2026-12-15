@@ -35,6 +35,19 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
 class NativeStartupTest {
+    @Test void stockProtectionRequiresAnExplicitModeAndLeavesNamedConfigurationsIntact() {
+        assertEquals("ExistingProvider", InfernoLanternPlugin.compactProtectionProvider(null, "ExistingProvider"));
+        assertEquals("ExistingProvider", InfernoLanternPlugin.compactProtectionProvider("named", "ExistingProvider"));
+        assertEquals("", InfernoLanternPlugin.compactProtectionProvider("stock-paper", ""));
+        assertEquals("", InfernoLanternPlugin.compactProtectionProvider("stock-paper", null));
+        assertThrows(IllegalArgumentException.class, () -> InfernoLanternPlugin.compactProtectionProvider(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> InfernoLanternPlugin.compactProtectionProvider("named", null));
+        assertThrows(IllegalArgumentException.class,
+                () -> InfernoLanternPlugin.compactProtectionProvider("stock-paper", "ExistingProvider"));
+        assertThrows(IllegalArgumentException.class,
+                () -> InfernoLanternPlugin.compactProtectionProvider("unknown", "ExistingProvider"));
+    }
+
     @Test void compactGroundPolicyDefaultsAndRejectsInvalidValues() {
         assertEquals(GroundPolicy.DEFAULT, InfernoLanternPlugin.parseCompactGroundPolicy(Map.of()));
         assertEquals(new GroundPolicy(false, true),

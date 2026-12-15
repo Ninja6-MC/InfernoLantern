@@ -32,6 +32,7 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import com.ninja6.infernolantern.structure.BlastImpact;
 import com.ninja6.infernolantern.structure.PaperBlastProvider;
+import com.ninja6.infernolantern.structure.PaperStockPlacement;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
@@ -45,6 +46,7 @@ import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Player;
+import org.bukkit.ExplosionResult;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -65,11 +67,13 @@ import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.plugin.RegisteredListener;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -138,8 +142,15 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final Map<Cell, Placed> reserved = new HashMap<>();
     private final Set<Cell> changing = new HashSet<>();
     private final Set<UUID> moving = new HashSet<>();
+    private record StockBlastCapture(RegisteredListener[] listeners, Map<Cell, String> initial,
+                                     PaperNamedProtection.StockBlastAccess access) {}
+    private record StockBlast(PaperStockBlast.Exposure exposure, PaperNamedProtection.StockBlastAccess access) {}
+    private record GuardedStockBlast(StockBlast stock, RegisteredListener[] listeners, boolean cancelled) {}
     private record CapturedBlast(Cell base, Placed projection, World world, CatalogService.Snapshot settings,
-                                 PaperNamedProtection.BlastObservation proof, boolean cancelled, long time) {}
+                                 PaperNamedProtection.BlastObservation proof, StockBlast stock,
+                                 boolean cancelled, long time) {}
+    private final Map<Event, StockBlastCapture> stockBlastCaptures = new IdentityHashMap<>();
+    private final Map<Event, GuardedStockBlast> stockBlasts = new IdentityHashMap<>();
     private final Set<UUID> pendingBlastReads = new HashSet<>();
     private final Map<UUID, NativeBlastQueue<CapturedBlast>> pendingBlasts = new HashMap<>();
     private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved);
@@ -588,7 +599,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         boolean denied = event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY;
         event.setCancelled(true);
         Block against = event.getClickedBlock();
-        if (closed || denied || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK
+        if (closed || denied || !stockEventSettled(event)
+                || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK
                 || event.getHand() != EquipmentSlot.HAND || against == null) return;
         Player player = event.getPlayer();
         var token = ground.identity().read(clicked);
@@ -615,7 +627,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private void inspectRepair(PlayerInteractEvent event) {
         Block clicked = event.getClickedBlock();
         if (closed || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK || clicked == null
-                || event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY) return;
+                || event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY
+                || !stockEventSettled(event)) return;
         Cell base = cell(clicked);
         Placed structure = placed.get(base);
         if (structure == null) return;
@@ -733,7 +746,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (closed || !reserved(cell)) return;
         event.setCancelled(true);
         Placed structure = placed.get(cell);
-        if (structure == null || changing.contains(cell)) return;
+        if (structure == null || changing.contains(cell) || !stockEventSettled(event)) return;
         Player player = event.getPlayer();
         var actor = sessions.capture(player);
         if (actor == null) return;
@@ -806,8 +819,13 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 return;
             }
             int slot = placing ? source.slot() : player.getInventory().getHeldItemSlot();
+            Block stockSupport = null;
+            if (placing && protection.usesStockPaper()) {
+                Cell support = source.support();
+                stockSupport = player.getWorld().getBlockAt(support.x(), support.y(), support.z());
+            }
             effects = new PaperStructureEffects(player, permit::currentSession, permit, layout, slot,
-                    template.item(), template.ground(), ground, false);
+                    template.item(), template.ground(), ground, false, stockSupport);
         } catch (RuntimeException unavailable) {
             releaseRejected(cell, initial, tower.id(), player);
             return;
@@ -1042,6 +1060,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void protectPlace(BlockPlaceEvent event) {
+        if (PaperStockPlacement.isProbe(event)) return;
         if (event instanceof BlockMultiPlaceEvent multi) {
             if (multi.getReplacedBlockStates().stream().anyMatch(state -> reserved(cell(state.getBlock()))))
                 event.setCancelled(true);
@@ -1058,29 +1077,74 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (PaperStructureEffects.markedVisual(event.getRightClicked())) event.setCancelled(true);
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void protectExplosion(EntityExplodeEvent event) {
-        event.blockList().removeIf(block -> reserved(cell(block)));
+    private boolean stockEventSettled(Event event) {
+        return !protection.usesStockPaper()
+                || PaperStockBlast.finalMutationListener(event.getHandlers().getRegisteredListeners(), this);
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void captureExplosion(EntityExplodeEvent event) {
+        captureExplosion(event, event.getLocation().getWorld(), event.getExplosionResult(), event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void captureExplosion(BlockExplodeEvent event) {
+        captureExplosion(event, event.getBlock().getWorld(), event.getExplosionResult(), event.blockList());
+    }
+
+    private void captureExplosion(Event event, World world, ExplosionResult result, List<Block> blocks) {
+        if (closed || world == null || reserved.isEmpty() || !PaperStockBlast.destroysBlocks(result)) return;
+        var listeners = event.getHandlers().getRegisteredListeners();
+        if (!PaperStockBlast.hasFinalBlockEvidence(listeners, this)) return;
+        var initial = PaperStockBlast.reservedBlocks(world, blocks, reserved::containsKey);
+        if (initial.isEmpty()) return;
+        var access = protection.stockBlastAccess();
+        if (access != null) stockBlastCaptures.put(event, new StockBlastCapture(listeners, initial, access));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void protectExplosion(EntityExplodeEvent event) {
+        protectExplosion(event, event.getLocation().getWorld(), event.blockList(), event.isCancelled());
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void protectExplosion(BlockExplodeEvent event) {
-        event.blockList().removeIf(block -> reserved(cell(block)));
+        protectExplosion(event, event.getBlock().getWorld(), event.blockList(), event.isCancelled());
+    }
+
+    private void protectExplosion(Event event, World world, List<Block> blocks, boolean cancelled) {
+        var capture = stockBlastCaptures.remove(event);
+        Map<Cell, String> exposed = Map.of();
+        try {
+            if (capture != null && world != null && capture.access().current().getAsBoolean()
+                    && Arrays.equals(capture.listeners(), event.getHandlers().getRegisteredListeners())) {
+                exposed = PaperStockBlast.reservedBlocks(world, blocks, reserved::containsKey);
+            }
+        } finally {
+            if (!cancelled) blocks.removeIf(block -> reserved(cell(block)));
+        }
+        if (exposed.isEmpty()) return;
+        var exposure = new PaperStockBlast.Exposure(UUID.randomUUID(), capture.initial(), exposed);
+        stockBlasts.put(event, new GuardedStockBlast(new StockBlast(exposure, capture.access()),
+                capture.listeners(), cancelled));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void observeExplosion(EntityExplodeEvent event) {
-        observeExplosion(event, event.getLocation().getWorld(), event.isCancelled());
+        observeExplosion(event, event.getLocation().getWorld(), event.blockList(), event.isCancelled());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void observeExplosion(BlockExplodeEvent event) {
-        observeExplosion(event, event.getBlock().getWorld(), event.isCancelled());
+        observeExplosion(event, event.getBlock().getWorld(), event.blockList(), event.isCancelled());
     }
 
-    private void observeExplosion(Event event, World world, boolean cancelled) {
+    private void observeExplosion(Event event, World world, List<Block> blocks, boolean cancelled) {
+        stockBlastCaptures.remove(event);
+        var guarded = stockBlasts.remove(event);
         if (closed || world == null) return;
         requireOwner();
+        var stock = confirmedStockBlast(event, world, blocks, cancelled, guarded);
         var settings = catalog.current().orElse(null);
         if (settings == null) return;
         for (var candidate : List.copyOf(placed.entrySet())) {
@@ -1092,11 +1156,23 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             // The observation belongs to this exact callback. World effects begin after
             // the owner returns from native handling and earlier observations settle.
             var proof = protection.observeBlast(event, target);
-            if (proof == null) continue;
-            var captured = new CapturedBlast(base, projection, world, settings, proof, cancelled, System.currentTimeMillis());
+            if (proof == null && (stock == null || stock.exposure().finalBlocks().keySet().stream()
+                    .noneMatch(projection.footprint()::contains))) continue;
+            var captured = new CapturedBlast(base, projection, world, settings, proof, stock, cancelled,
+                    System.currentTimeMillis());
             var queue = pendingBlasts.computeIfAbsent(projection.tower(), ignored -> new NativeBlastQueue<>());
-            if (queue.offer(proof.hit().explosion(), captured, System.nanoTime())) drainBlast(projection.tower());
+            UUID explosion = proof == null ? stock.exposure().id() : proof.hit().explosion();
+            if (queue.offer(explosion, captured, System.nanoTime())) drainBlast(projection.tower());
         }
+    }
+
+    private StockBlast confirmedStockBlast(Event event, World world, List<Block> blocks, boolean cancelled,
+                                           GuardedStockBlast guarded) {
+        if (guarded == null || cancelled != guarded.cancelled()
+                || !Arrays.equals(guarded.listeners(), event.getHandlers().getRegisteredListeners())) return null;
+        var remaining = PaperStockBlast.reservedBlocks(world, blocks, reserved::containsKey);
+        var expected = cancelled ? guarded.stock().exposure().finalBlocks() : Map.of();
+        return remaining.equals(expected) ? guarded.stock() : null;
     }
 
     private void drainBlast(UUID tower) {
@@ -1122,18 +1198,19 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var projection = captured.projection();
         var world = captured.world();
         var settings = captured.settings();
-        var proof = captured.proof();
         long time = captured.time();
         var tower = row.state().tower();
         var definition = settings.entries().get(tower.variantId());
         if (placed.get(base) != projection || plugin.getServer().getWorld(base.world()) != world
                 || definition == null || !catalog.isPublished(settings) || !observed(base, row)
-                || !proof.registrationCurrent().getAsBoolean() || !intact(world, row, null)) return false;
+                || !intact(world, row, null)) return false;
+        var config = definition.definition();
+        var proof = blastProof(captured, row.state(), config.blast());
+        if (proof == null || !proof.registrationCurrent().getAsBoolean()) return false;
         var exposed = blastComponents(row.state(), proof.hit());
         if (exposed.isEmpty()) return false;
         var template = appearance.apply(tower.variantId());
         if (template == null) return false;
-        var config = definition.definition();
         long cooling = config.repair() == null ? 0 : config.repair().coolingMillis();
         var impact = new BlastImpact(proof.hit().explosion(), base.world(), exposed.keySet(), proof.hit().damage(),
                 proof.hit().multiplier(), proof.hit().respectProtection(), tower.form() == Form.EXPANDED, time, cooling);
@@ -1172,6 +1249,24 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             }
         }).whenComplete((result, failure) -> owner(() -> finishBlast(work, result, failure)));
         return true;
+    }
+
+    private static PaperNamedProtection.BlastObservation blastProof(CapturedBlast captured, State state,
+                                                                      CatalogConfig.BlastPolicy policy) {
+        if (captured.proof() != null) return captured.proof();
+        // A stock observation never supplies entity exposure. An altered visual
+        // representation cannot be assumed to remain isolated from that blast.
+        for (var component : state.components()) {
+            if (component.kind() == ComponentKind.ENTITY
+                    && (!(captured.world().getEntity(component.entity()) instanceof org.bukkit.entity.ArmorStand stand)
+                    || !stand.isMarker() || !stand.isInvulnerable())) return null;
+        }
+        var stock = captured.stock();
+        try {
+            return PaperStockBlast.proof(stock.exposure(), stock.access(), state, policy);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 
     static Map<String, Component> blastComponents(State state, PaperBlastProvider.Hit proof) {
@@ -1240,6 +1335,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         targetHealth.close();
         healthWork.values().forEach(work -> work.release(plugin));
         healthWork.clear();
+        stockBlastCaptures.clear();
+        stockBlasts.clear();
         pendingBlastReads.clear();
         pendingBlasts.clear();
         structures.close();

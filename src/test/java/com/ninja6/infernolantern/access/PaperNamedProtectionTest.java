@@ -152,6 +152,61 @@ class PaperNamedProtectionTest {
         }
     }
 
+    @Test
+    void stockBlastRequiresCurrentPhysicalRegistrationAndCannotReplaceAnExactProvider() throws Exception {
+        var registrations = new ArrayList<RegisteredServiceProvider<?>>();
+        var services = (ServicesManager) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{ServicesManager.class}, (proxy, method, args) ->
+                        registrations.stream().filter(entry -> entry.getService() == args[0]).toList());
+        var protection = new PaperNamedProtection(services, "Selected");
+        var noNamedProvider = new PaperNamedProtection(services, "");
+        assertNull(protection.stockBlastAccess());
+        assertNull(noNamedProvider.stockBlastAccess());
+        var disabledProvider = registration((actor, action, before, target, restoring) -> true, "Selected", false);
+        registrations.add(disabledProvider);
+        assertFalse(protection.allowed(null, Action.PLACE, null, null, false));
+        assertNull(protection.stockBlastAccess());
+        registrations.remove(disabledProvider);
+        var physical = registration((actor, action, before, target, restoring) -> true, "Selected", true);
+        registrations.add(physical);
+        var stock = protection.stockBlastAccess();
+        assertTrue(stock.current().getAsBoolean());
+        assertNull(stock.authority().apply(null));
+
+        var server = Bukkit.class.getDeclaredField("server");
+        server.setAccessible(true);
+        Object previous = server.get(null);
+        var stub = (Server) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{Server.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("isPrimaryThread")) return true;
+                    throw new AssertionError(method.getName());
+                });
+        server.set(null, stub);
+        try {
+            var exact = registered(PaperBlastProvider.class, (event, target) -> null, "Selected", true);
+            registrations.add(exact);
+            protection.blastServiceRegistered(new ServiceRegisterEvent(exact));
+            assertNull(protection.stockBlastAccess());
+            assertFalse(stock.current().getAsBoolean());
+            assertThrows(RepositoryException.CommitRevoked.class, stock.permit()::requireValid);
+
+            var duplicate = registered(PaperBlastProvider.class, (event, target) -> null, "Selected", true);
+            registrations.add(duplicate);
+            assertNull(protection.stockBlastAccess());
+            registrations.remove(exact);
+            registrations.remove(duplicate);
+            protection.blastServiceUnregistered(new ServiceUnregisterEvent(exact));
+            var restored = protection.stockBlastAccess();
+            assertTrue(restored.current().getAsBoolean());
+            registrations.remove(physical);
+            protection.blastServiceUnregistered(new ServiceUnregisterEvent(physical));
+            assertFalse(restored.current().getAsBoolean());
+            assertThrows(RepositoryException.CommitRevoked.class, restored.permit()::requireValid);
+        } finally {
+            server.set(null, previous);
+        }
+    }
+
     private RegisteredServiceProvider<PhysicalAccess> registration(PhysicalAccess provider, String name, boolean enabled) {
         return registered(PhysicalAccess.class, provider, name, enabled);
     }

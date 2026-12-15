@@ -3,16 +3,22 @@ package com.ninja6.infernolantern.structure;
 import com.ninja6.infernolantern.catalog.CatalogConfig.FluidPolicy;
 import com.ninja6.infernolantern.catalog.CatalogConfig.FluidRule;
 import com.ninja6.infernolantern.item.GroundPolicy;
+import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import io.papermc.paper.persistence.PersistentDataContainerView;
 import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Levelled;
 import org.bukkit.block.data.Waterlogged;
 import org.bukkit.block.data.type.Piston;
 import org.bukkit.entity.*;
+import org.bukkit.event.Event;
+import org.bukkit.event.block.BlockCanBuildEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.plugin.PluginManager;
 import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.*;
@@ -34,7 +40,12 @@ class PaperStructureEffectsTest {
     final AtomicReference<UUID> liveSession=new AtomicReference<>(session);
     final Map<NamespacedKey,Object> tags=new HashMap<>();
     boolean permission=true;Object previousServer;
+    java.util.function.Consumer<Event> veto=event->{throw new AssertionError(event);};
     World world;Player player;Dropped dropped;ItemStack selected;
+    World actorWorld;
+    boolean playerOnline=true;
+    boolean sourceReadable=true;
+    int inventoryWrites;
     final Set<Cell> writes=new HashSet<>();
     boolean adjacentChunksLoaded=true;
     interface Answer {Object get(Method method,Object[] args);}
@@ -100,16 +111,41 @@ class PaperStructureEffectsTest {
                 assertTrue(adjacentChunksLoaded||(c.x()>>4)==0&&(c.z()>>4)==0,"Do not read an unloaded neighbor");
                 yield proxy(Block.class,(method,args)->switch(method.getName()){
                 case "getBlockData"->data(blocks.getOrDefault(c,"minecraft:air"));
+                case "getState"->{
+                    BlockData snapshot=data(blocks.getOrDefault(c,"minecraft:air"));
+                    yield proxy(BlockState.class,(stateMethod,stateArgs)->switch(stateMethod.getName()){
+                        case "getBlockData"->snapshot;
+                        default->throw unsupported(stateMethod);
+                    });
+                }
                 case "setBlockData"->{assertEquals(false,args[1]);writes.add(c);blocks.put(c,((BlockData)args[0]).getAsString());yield null;}
                 default->throw unsupported(method);
             });}
             default->throw unsupported(m);
         });
-        PlayerInventory inventory=proxy(PlayerInventory.class,(m,a)->switch(m.getName()){case "getSize"->41;case "getItem"->selected;default->throw unsupported(m);});
-        player=proxy(Player.class,(m,a)->switch(m.getName()){case "isOnline"->true;case "getUniqueId"->actor;case "getWorld"->world;case "getInventory"->inventory;default->throw unsupported(m);});
+        PlayerInventory inventory=proxy(PlayerInventory.class,(m,a)->switch(m.getName()){
+            case "getSize"->41;
+            case "getItem"->{
+                if(!sourceReadable)throw new IllegalStateException("Source inventory unavailable");
+                yield selected;
+            }
+            case "setItem"->{inventoryWrites++;selected=(ItemStack)a[1];yield null;}
+            default->throw unsupported(m);
+        });
+        PluginManager manager=proxy(PluginManager.class,(m,a)->{
+            if(m.getName().equals("callEvent")){veto.accept((Event)a[0]);return null;}
+            throw unsupported(m);
+        });
         Server server=proxy(Server.class,(m,a)->switch(m.getName()){
-            case "isPrimaryThread"->true;case "getWorld"->world;case "createBlockData"->data((String)a[0]);case "getLogger"->Logger.getLogger("fixture");default->throw unsupported(m);
-        });field.set(null,server);blocks.put(new Cell(worldId,4,70,4),"minecraft:barrier");
+            case "isPrimaryThread"->true;case "getWorld"->world;case "createBlockData"->data((String)a[0]);
+            case "getLogger"->Logger.getLogger("fixture");case "getPluginManager"->manager;default->throw unsupported(m);
+        });
+        actorWorld=world;
+        player=proxy(Player.class,(m,a)->switch(m.getName()){
+            case "isOnline"->playerOnline;case "getUniqueId"->actor;case "getWorld"->actorWorld;case "getInventory"->inventory;
+            case "getServer"->server;default->throw unsupported(m);
+        });
+        field.set(null,server);blocks.put(new Cell(worldId,4,70,4),"minecraft:barrier");
     }
     @AfterEach void reset()throws Exception{var field=Bukkit.class.getDeclaredField("server");field.setAccessible(true);field.set(null,previousServer);}
     TowerSnapshot before(){return new TowerSnapshot(new State(new Tower(towerId,"fixture",75,100,Form.COMPACT,2,1,null,base,true,false,0,44),null,List.of(new Component("base",ComponentKind.BLOCK,worldId,4,70,4,"minecraft:air","minecraft:barrier",null,null))),2,null);}
@@ -369,6 +405,161 @@ class PaperStructureEffectsTest {
         assertNotNull(effects(waterLayout(),expandOnly).prepare(request(),before()));
         assertTrue(writes.isEmpty());
     }
+    @Test void stockPlacementVetoesRunOnceWithRealBlockStatesAndRollbackTheExactAttempt() {
+        var baseCell = new Cell(worldId,4,70,4);
+        var neighbor = new Cell(worldId,5,70,4);
+        blocks.put(neighbor,"minecraft:stone");
+        var support = world.getBlockAt(3,70,4);
+        var tower = new Tower(towerId,"fixture",75,100,Form.PORTABLE,2,1,null,null,true,false,0,44);
+        var portable = new TowerSnapshot(new State(tower,null,List.of()),2,null);
+        var item = new PaperItemIdentity().create(new BlastTemplate(),
+                com.ninja6.infernolantern.item.ItemLifecycle.token(tower),GroundPolicy.DEFAULT);
+        var compact = new PaperStructureEffects.Layout(
+                List.of(new PaperStructureEffects.Voxel(0,0,0,"minecraft:iron_block")),List.of());
+        for (String denial : List.of("can-build","place","place-can-build","teleport","disconnect","exception",
+                "external-edit","allow")) {
+            selected = item;
+            actorWorld = world;
+            playerOnline = true;
+            liveSession.set(session);
+            writes.clear();
+            blocks.put(baseCell,"minecraft:air");
+            var phases = new ArrayList<String>();
+            veto = event -> {
+                if (event instanceof BlockCanBuildEvent check) {
+                    phases.add("can-build");
+                    assertEquals("minecraft:air",check.getBlock().getBlockData().getAsString());
+                    if (denial.equals("can-build")) check.setBuildable(false);
+                } else if (event instanceof BlockPlaceEvent placed) {
+                    phases.add("place");
+                    assertTrue(PaperStockPlacement.isProbe(placed));
+                    assertSame(player,placed.getPlayer());
+                    assertSame(support,placed.getBlockAgainst());
+                    assertTrue(new PaperItemIdentity().marked(placed.getItemInHand()));
+                    assertEquals("minecraft:iron_block",placed.getBlockPlaced().getBlockData().getAsString());
+                    assertEquals("minecraft:air",placed.getBlockReplacedState().getBlockData().getAsString());
+                    var unrelated = new BlockPlaceEvent(placed.getBlockPlaced(), placed.getBlockReplacedState(),
+                            support, placed.getItemInHand(), player, true, EquipmentSlot.HAND);
+                    assertFalse(PaperStockPlacement.isProbe(unrelated));
+                    new com.ninja6.infernolantern.item.PaperItemFreeze().place(unrelated);
+                    assertTrue(unrelated.isCancelled());
+                    new com.ninja6.infernolantern.item.PaperItemFreeze().place(placed);
+                    assertFalse(placed.isCancelled());
+                    if (denial.equals("place")) placed.setCancelled(true);
+                    if (denial.equals("place-can-build")) placed.setBuild(false);
+                    if (denial.equals("teleport")) {
+                        actorWorld = proxy(World.class,(m,a)->{
+                            if (m.getName().equals("getUID")) return UUID.randomUUID();
+                            throw unsupported(m);
+                        });
+                        placed.setCancelled(true);
+                    }
+                    if (denial.equals("disconnect")) {
+                        playerOnline = false;
+                        liveSession.set(null);
+                    }
+                    if (denial.equals("exception")) throw new IllegalStateException("dispatch unavailable");
+                    if (denial.equals("external-edit")) {
+                        placed.getBlockPlaced().setBlockData(data("minecraft:stone"),false);
+                        placed.setCancelled(true);
+                    }
+                } else fail(event.toString());
+            };
+            var request = new Request(UUID.randomUUID(),towerId,2,2,1,actor,session,Action.PLACE,base,
+                    new Policy(1,50,200,1000,false));
+            var access = new PaperStructureEffects.Access() {
+                @Override public boolean allowed(Request candidate, State state) { return permission; }
+                @Override public boolean mayRestore(Request candidate, State state) {
+                    return playerOnline && actorWorld == world && session.equals(liveSession.get());
+                }
+            };
+            var effects = new PaperStructureEffects(player,liveSession::get,access,compact,0,
+                    new BlastTemplate(),GroundPolicy.DEFAULT,drop->fail("Placement never drops an item"),false,support);
+            var prepared = effects.prepare(request,portable);
+            if (denial.equals("can-build")) {
+                assertNull(prepared);
+                assertEquals(List.of("can-build"),phases);
+                assertSame(item,selected);
+                assertTrue(writes.isEmpty());
+                continue;
+            }
+            assertNotNull(prepared);
+            var after = new State(new Tower(towerId,"fixture",75,100,Form.COMPACT,2,2,null,base,
+                    true,false,0,44),null,prepared.manifest());
+            var intent = new Intent(request.operation(),towerId,2,2,1,"structure-place",after,prepared.evidence());
+            var operation = new Operation(intent,portable.state(),Phase.INTENT,0,"fixture");
+            var claim = new Claim(request,operation,prepared);
+            if (denial.equals("allow")) {
+                assertTrue(effects.apply(claim));
+                assertTrue(effects.verify(claim));
+                permission=false;
+                assertFalse(effects.validate(claim));
+                permission=true;
+                assertNull(selected);
+                assertEquals("minecraft:iron_block",blocks.get(baseCell));
+            } else {
+                if (denial.equals("exception")) assertThrows(IllegalStateException.class, () -> effects.apply(claim));
+                else assertFalse(effects.apply(claim),denial);
+                String expected = denial.equals("external-edit") ? "minecraft:stone" : "minecraft:air";
+                assertEquals(expected,blocks.get(baseCell),denial);
+                assertEquals(!Set.of("external-edit","disconnect").contains(denial),effects.rollback(claim),denial);
+                assertSame(item,selected,denial);
+                assertEquals(expected,blocks.get(baseCell),denial);
+            }
+            assertEquals(List.of("can-build","place"),phases);
+            assertEquals(Set.of(baseCell),writes);
+            assertEquals("minecraft:stone",blocks.get(neighbor));
+        }
+    }
+
+    @Test void stockPlacementVetoHoldsLostReplacedOrUnobservableSourceWithoutRewritingIt(){
+        var baseCell=new Cell(worldId,4,70,4);
+        var support=world.getBlockAt(3,70,4);
+        var tower=new Tower(towerId,"fixture",75,100,Form.PORTABLE,2,1,null,null,true,false,0,44);
+        var portable=new TowerSnapshot(new State(tower,null,List.of()),2,null);
+        var token=new PaperItemIdentity().create(new BlastTemplate(),ItemLifecycle.token(tower),GroundPolicy.DEFAULT);
+        var replacement=new BlastTemplate();
+        var compact=new PaperStructureEffects.Layout(
+                List.of(new PaperStructureEffects.Voxel(0,0,0,"minecraft:iron_block")),List.of());
+        for(String change:List.of("clear","replace","unavailable","returned","later-clear")){
+            blocks.put(baseCell,"minecraft:air");
+            selected=token;
+            sourceReadable=true;
+            inventoryWrites=0;
+            veto=event->{
+                if(event instanceof BlockCanBuildEvent)return;
+                var placed=assertInstanceOf(BlockPlaceEvent.class,event);
+                switch(change){
+                    case "clear","returned"->selected=null;
+                    case "replace"->selected=replacement;
+                    case "unavailable"->sourceReadable=false;
+                    case "later-clear"->{}
+                    default->fail(change);
+                }
+                placed.setCancelled(true);
+            };
+            var request=new Request(UUID.randomUUID(),towerId,2,2,1,actor,session,Action.PLACE,base,
+                    new Policy(1,50,200,1000,false));
+            var effects=new PaperStructureEffects(player,liveSession::get,(r,s)->permission,compact,0,
+                    new BlastTemplate(),GroundPolicy.DEFAULT,drop->fail("Placement never drops an item"),false,support);
+            var prepared=effects.prepare(request,portable);
+            assertNotNull(prepared);
+            var after=new State(new Tower(towerId,"fixture",75,100,Form.COMPACT,2,2,null,base,
+                    true,false,0,44),null,prepared.manifest());
+            var intent=new Intent(request.operation(),towerId,2,2,1,"structure-place",after,prepared.evidence());
+            var claim=new Claim(request,new Operation(intent,portable.state(),Phase.INTENT,0,"fixture"),prepared);
+            assertFalse(effects.apply(claim),change);
+            assertEquals("minecraft:air",blocks.get(baseCell),change);
+            if(change.equals("returned"))selected=token;
+            if(change.equals("later-clear"))selected=null;
+            ItemStack observed=selected;
+            assertFalse(effects.rollback(claim),change);
+            assertEquals(0,inventoryWrites,change);
+            assertSame(observed,selected,change);
+            assertEquals("minecraft:air",blocks.get(baseCell),change);
+        }
+    }
+
     @Test void blastRestoresOwnedSourceWaterWithoutOverwritingChangedClearance(){
         var effects=new PaperStructureEffects(blastPhysical,new BlastTemplate(),new GroundPolicy(false,false),item->{});
         Cell baseCell=new Cell(worldId,4,70,4), clearance=new Cell(worldId,4,71,4);

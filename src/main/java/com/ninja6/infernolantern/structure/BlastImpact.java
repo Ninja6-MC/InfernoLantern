@@ -85,7 +85,8 @@ public record BlastImpact(UUID explosion, UUID world, Set<String> affected, doub
                 && before.components().stream().filter(BlastImpact::physicalComponent).map(Component::id).collect(Collectors.toSet()).containsAll(affected);
     }
 
-    private static boolean physicalComponent(Component component) {
+    /** Components that can independently prove exposure. */
+    public static boolean physicalComponent(Component component) {
         if (component.kind() == ComponentKind.ENTITY) return true;
         return !component.originalState().equals(component.expectedState()) && !AIR.contains(component.expectedState());
     }

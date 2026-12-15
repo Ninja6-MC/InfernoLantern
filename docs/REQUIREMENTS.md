@@ -579,8 +579,9 @@ When a permitted explosion affects a compact base or deployed tower, subtract it
 explosion damage from current HP, clamp the result to zero, remove placed components, and
 produce exactly one valid dropped tower item with the remaining HP. For example, 80 HP minus 30
 explosion damage produces a 50 HP item. The blast drops the tower even if HP remains above zero.
-Configure blast resistance or a non-negative explosion-damage multiplier per variant; exact
-defaults and exposure calculation remain undecided. Do not let damage resistance alone silently
+Configure a non-negative explosion-damage multiplier per variant. Stock Paper
+applies 1 base HP per blast with a final-list witness on an owned physical block.
+The multiplier defaults to 1.0. Entity-only or ambiguous stock exposure preserves the tower. Do not let damage resistance alone silently
 suppress the agreed blast-to-item transition.
 
 In deployed state, immediately stop combat and lighting and start the expansion cooldown. A
@@ -605,8 +606,8 @@ own blast handling ignores protection denial; this must not uncancel the world e
 change protection for unrelated blocks, entities, or players. The setting applies to creeper and
 incidental Wither blasts alike. An applicable denial on any affected component protects the whole
 lantern, including when an entity receives a different decision than a block. Require a complete
-same-explosion exposure proof and explicit decisions. Native exposure production and supported
-protection integrations still need acceptance.
+same-explosion exposure proof and explicit decisions. Stock Paper and supported protection
+integrations require live acceptance.
 
 This is an environmental rule, not direct boss combat support. Wither spawn explosions must not
 leave an intact tower that can be used as a Wither cage. Test actual blast exposure and any

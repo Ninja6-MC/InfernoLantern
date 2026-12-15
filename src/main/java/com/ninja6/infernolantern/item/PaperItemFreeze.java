@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.item;
 
+import com.ninja6.infernolantern.structure.PaperStockPlacement;
 import org.bukkit.event.*;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.*;
@@ -26,7 +27,9 @@ public final class PaperItemFreeze implements Listener {
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void despawn(ItemDespawnEvent e) { if(!nativeRoutes.getAsBoolean()&&identity.marked(e.getEntity().getItemStack()))e.setCancelled(true); }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void use(PlayerInteractEvent e) { if(!nativeRoutes.getAsBoolean()&&identity.marked(e.getItem()))e.setCancelled(true); }
-    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void place(BlockPlaceEvent e) { if(identity.marked(e.getItemInHand()))e.setCancelled(true); }
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void place(BlockPlaceEvent e) {
+        if(!PaperStockPlacement.isProbe(e)&&identity.marked(e.getItemInHand()))e.setCancelled(true);
+    }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void consume(PlayerItemConsumeEvent e) { if(identity.marked(e.getItem()))e.setCancelled(true); }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void death(PlayerDeathEvent e) {
         if(e.getKeepInventory())return;
