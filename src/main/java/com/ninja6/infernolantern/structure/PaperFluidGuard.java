@@ -3,7 +3,10 @@ package com.ninja6.infernolantern.structure;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Directional;
+import org.bukkit.block.data.Levelled;
+import org.bukkit.block.data.Waterlogged;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -18,12 +21,18 @@ import org.bukkit.event.player.PlayerBucketFillEvent;
 import java.util.Objects;
 import java.util.function.Predicate;
 
-/** Preserves the block state of currently reserved cells during Paper fluid events. */
+/** Preserves owned and pending cells while allowing natural fluid updates in stable clearance. */
 public final class PaperFluidGuard implements Listener {
     private final Predicate<Cell> reserved;
+    private final Predicate<Cell> fluidClearance;
 
     public PaperFluidGuard(Predicate<Cell> reserved) {
+        this(reserved, cell -> false);
+    }
+
+    public PaperFluidGuard(Predicate<Cell> reserved, Predicate<Cell> fluidClearance) {
         this.reserved = Objects.requireNonNull(reserved);
+        this.fluidClearance = Objects.requireNonNull(fluidClearance);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -58,12 +67,38 @@ public final class PaperFluidGuard implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void flow(BlockFromToEvent event) {
-        if (reserved(event.getToBlock())) event.setCancelled(true);
+        Block destination = event.getToBlock();
+        Cell cell = cell(destination);
+        if (!reserved.test(cell)) return;
+        if (!fluidClearance.test(cell)) {
+            event.setCancelled(true);
+            return;
+        }
+        var current = destination.getBlockData();
+        if (!openTerrain(current)) {
+            event.setCancelled(true);
+            return;
+        }
+        // BlockFromToEvent also carries dragon egg moves.
+        var source = event.getBlock().getBlockData();
+        var fluid = source instanceof Waterlogged wet && wet.isWaterlogged() ? Material.WATER : fluid(source);
+        var present = fluid(current);
+        if (fluid == null || present != null && present != fluid) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void level(FluidLevelChangeEvent event) {
-        if (reserved(event.getBlock())) event.setCancelled(true);
+        Block block = event.getBlock();
+        Cell cell = cell(block);
+        if (!reserved.test(cell)) return;
+        if (!fluidClearance.test(cell)) {
+            event.setCancelled(true);
+            return;
+        }
+        var present = fluid(block.getBlockData());
+        var result = event.getNewData();
+        var next = fluid(result);
+        if (present == null || !openTerrain(result) || next != null && next != present) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -80,6 +115,24 @@ public final class PaperFluidGuard implements Listener {
     }
 
     private boolean reserved(Block block) {
-        return reserved.test(new Cell(block.getWorld().getUID(), block.getX(), block.getY(), block.getZ()));
+        return reserved.test(cell(block));
+    }
+
+    private static Cell cell(Block block) {
+        return new Cell(block.getWorld().getUID(), block.getX(), block.getY(), block.getZ());
+    }
+
+    public static boolean openTerrain(BlockData data) {
+        return switch (data.getMaterial()) {
+            case AIR, CAVE_AIR, VOID_AIR -> true;
+            case WATER, LAVA -> data instanceof Levelled;
+            default -> false;
+        };
+    }
+
+    private static Material fluid(BlockData data) {
+        Material material = data.getMaterial();
+        return data instanceof Levelled && (material == Material.WATER || material == Material.LAVA)
+                ? material : null;
     }
 }

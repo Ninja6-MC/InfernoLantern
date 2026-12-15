@@ -57,7 +57,11 @@ Completed/rolled-back representations replace the pending union with their final
 
 Each `Layout` contains every voxel in its bounding volume, including cells whose replacement is null (unchanged clearance). Missing interior cells, duplicate voxels, visuals outside that volume and oversized manifests reject. COMPACT is one base voxel. The technical bound is the existing 4096-component snapshot limit, not a gameplay count cap. All before/after cells and visuals must be within the same already-loaded chunk and world/border/height bounds. Unsupported cross-chunk/cross-region geometry rejects without force loading; Folia support is not claimed.
 
-The adapter verifies the entire target volume and entity intersections before effects, then checks the captured states again at commit. Air is supported. Optional source-water support requires a zero-level water source and a waterloggable physical replacement, or an unchanged clearance cell. Flowing water, lava, solids (including waterlogged solids) and unsupported representations reject. Restoring original water state has local service coverage, not native fluid-physics acceptance; production fluid policy remains #21 work.
+The adapter verifies the entire target volume and entity intersections before effects, then
+checks the captured states again at commit. Allowed source and flowing fluids can stay in
+unchanged clearance. Physical replacement supports air or source water with a waterloggable
+block. The native iron base rejects fluid displacement. See [fluid placement and
+cleanup](FLUID_POLICIES.md) for policy and live verification scope.
 
 Prospective model visuals are empty, invisible, marker ArmorStands with gravity disabled and tower/revision/operation tags. Their actual UUIDs enter the intended manifest before any inventory consumption. Visible helmet bytes are applied only after completion. Old visuals are quiesced until completion; their exact snapshots can be restored during proved compensation. The adapter refuses changed tags, positions, staging properties or helmets rather than deleting/replacing unrelated entities. This is a visual effect port, not the later combat proxy/service.
 

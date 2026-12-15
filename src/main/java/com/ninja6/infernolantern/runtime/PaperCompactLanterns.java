@@ -45,10 +45,12 @@ import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Zombie;
@@ -153,6 +155,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final Map<Cell, Placed> placed = new HashMap<>();
     private final Map<Cell, Placed> reserved = new HashMap<>();
     private final Set<Cell> changing = new HashSet<>();
+    private final Set<Cell> fluidClearance = new HashSet<>();
     private final Set<UUID> moving = new HashSet<>();
     private record StockBlastCapture(RegisteredListener[] listeners, Map<Cell, String> initial,
                                      PaperNamedProtection.StockBlastAccess access) {}
@@ -165,7 +168,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final Map<Event, GuardedStockBlast> stockBlasts = new IdentityHashMap<>();
     private final Set<UUID> pendingBlastReads = new HashSet<>();
     private final Map<UUID, NativeBlastQueue<CapturedBlast>> pendingBlasts = new HashMap<>();
-    private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved);
+    private final PaperFluidGuard fluids = new PaperFluidGuard(this::reserved, this::allowsFluidChanges);
     private final PaperPistonGuard pistons = new PaperPistonGuard(this::reserved);
     private boolean started;
     private boolean closed;
@@ -256,6 +259,9 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             }
             publish(cell(tower.position()), new Placed(tower.id(), tower.form(), tower.deploymentRevision(),
                     blockCells(resumed)));
+            for (var component : resumed.components()) {
+                if (unchangedBlock(component)) fluidClearance.add(componentCell(component));
+            }
         }
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(this, plugin);
@@ -655,6 +661,9 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var work = new LightWork(new CompletableFuture<>(), world, base,
                 world.addPluginChunkTicket(base.x() >> 4, base.z() >> 4, plugin));
         lightWork.put(structure.tower(), work);
+        var effects = new PaperLightEffects(world,
+                (current, expected) -> lightView(base, structure, world, settings, current, expected),
+                (before, lightCell) -> authorizedLight(base, structure, world, before, lightCell, true));
         repository.tower(structure.tower()).thenCompose(found -> {
             var row = found.orElse(null);
             if (row == null || !row.mutationReady() || row.state().tower().form() != Form.EXPANDED) {
@@ -662,11 +671,19 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             }
             var request = new LightReconciler.Request(UUID.randomUUID(), structure.tower(), row.rowVersion(),
                     structure.revision(), settings);
-            return lighting.reconcile(request, new PaperLightEffects(world,
-                    (current, expected) -> lightView(base, structure, world, settings, current, expected),
-                    (before, lightCell) -> authorizedLight(base, structure, world, before, lightCell, true)));
+            return lighting.reconcile(request, effects);
         }).whenComplete((outcome, failure) -> owner(() -> {
             if (!lightWork.remove(structure.tower(), work)) return;
+            var component = effects.preparedComponent();
+            if (component != null && placed.get(base) == structure) {
+                var voxel = componentCell(component);
+                if (outcome == LightReconciler.Outcome.COMMITTED && unchangedBlock(component)) {
+                    fluidClearance.add(voxel);
+                } else if (failure != null || outcome == LightReconciler.Outcome.QUARANTINED
+                        || outcome == LightReconciler.Outcome.COMMITTED) {
+                    fluidClearance.remove(voxel);
+                }
+            }
             if (failure != null || outcome == LightReconciler.Outcome.QUARANTINED) {
                 plugin.getLogger().warning("Lantern light reconciliation requires review.");
             }
@@ -710,19 +727,42 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     private static boolean intact(World world, TowerSnapshot row, Component expectedLight) {
+        return intact(world, row, expectedLight, true);
+    }
+
+    private static boolean intact(World world, TowerSnapshot row, Component expectedLight, boolean checkClearance) {
         if (world == null) return false;
         var tower = row.state().tower();
         for (var component : row.state().components()) {
             var target = new Position(component.world(), component.x(), component.y(), component.z(), tower.position().orientation());
             if (!available(world, target)) return false;
             if (component.kind() == ComponentKind.BLOCK) {
-                String expected = expectedLight != null && expectedLight.id().equals(component.id())
-                        ? expectedLight.expectedState() : component.expectedState();
-                if (!expected.equals(world.getBlockAt(target.x(), target.y(), target.z()).getBlockData().getAsString())) return false;
+                Component expected = expectedLight != null && expectedLight.id().equals(component.id())
+                        ? expectedLight : component;
+                if (unchangedBlock(expected) && !checkClearance) continue;
+                if (!matchesTerrain(expected, world.getBlockAt(target.x(), target.y(), target.z()).getBlockData())) {
+                    return false;
+                }
             } else if (!PaperStructureEffects.componentOwned(world.getEntity(component.entity()), component.world(),
                     tower.id(), tower.deploymentRevision())) return false;
         }
         return true;
+    }
+
+    static boolean unchangedBlock(Component component) {
+        return component.kind() == ComponentKind.BLOCK && component.originalState().equals(component.expectedState());
+    }
+
+    static boolean matchesTerrain(Component component, BlockData actual) {
+        return unchangedBlock(component) ? PaperFluidGuard.openTerrain(actual)
+                : component.expectedState().equals(actual.getAsString());
+    }
+
+    private boolean allowsFluidChanges(Cell cell) {
+        requireOwner();
+        var projection = reserved.get(cell);
+        return projection != null && fluidClearance.contains(cell) && !changing.contains(cell)
+                && !lightWork.containsKey(projection.tower());
     }
 
     /** Include both published structures and cells whose effects may still be changing. */
@@ -864,7 +904,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (footprint.stream().anyMatch(conflicts)) return false;
         return access.structure(actor, settings, UUID.randomUUID(), row, action, tower.position(),
                 System.currentTimeMillis(), (player, kind, state, target, restoring) ->
-                        current.test(player) && terrainAllowed(player, kind, state, target, restoring, footprint, next, protection)
+                        current.test(player) && terrainAllowed(player, kind, state, target, restoring, footprint, next,
+                                entry.definition().fluids(), protection)
                                 && current.test(player) && footprint.stream().noneMatch(conflicts)).isPresent();
     }
 
@@ -942,6 +983,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var entry = settings.get().entries().get(variant);
         Position base = placing ? requested : tower.position();
         Set<Cell> next;
+        Set<Cell> nextClearance;
         Set<Cell> footprint;
         PaperStructureEffects effects;
         PaperNativeAccess.StructureAccess permit;
@@ -954,6 +996,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             var layout = layout(base, entry.definition().geometry(), template.item(), action == Action.EXPAND);
             boolean dropping = action == Action.BREAK || action == Action.ADMIN_RECOVER;
             next = dropping ? Set.of() : targetCells(base, layout.voxels());
+            nextClearance = dropping ? Set.of() : targetCells(base, layout.voxels().stream()
+                    .filter(voxel -> voxel.replacement() == null).toList());
             footprint = footprint(initial, previous == null ? Set.of() : previous.footprint(), next);
             if (conflict(footprint, initial, previous)) {
                 releaseRejected(cell, initial, tower.id(), player);
@@ -962,7 +1006,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             permit = access.structure(actor, settings.get(), UUID.randomUUID(), before, action, base,
                     System.currentTimeMillis(), (candidate, kind, state, target, restoring) ->
                             physical(candidate, kind, state, target, restoring, footprint, variant, source,
-                                    placing || dropping, next)).orElse(null);
+                                    placing || dropping, next, entry.definition().fluids())).orElse(null);
             if (permit == null || conflict(footprint, initial, previous)) {
                 releaseRejected(cell, initial, tower.id(), player);
                 return;
@@ -997,8 +1041,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 return;
             }
             if (next.isEmpty()) publish(cell, null);
-            else publish(cell, new Placed(tower.id(), action == Action.EXPAND ? Form.EXPANDED : Form.COMPACT,
-                    Math.incrementExact(tower.deploymentRevision()), Set.copyOf(next)));
+            else {
+                publish(cell, new Placed(tower.id(), action == Action.EXPAND ? Form.EXPANDED : Form.COMPACT,
+                        Math.incrementExact(tower.deploymentRevision()), Set.copyOf(next)));
+                fluidClearance.addAll(nextClearance);
+            }
             finishMovement(footprint, tower.id(), () -> reconcileLight(cell));
         }));
     }
@@ -1017,7 +1064,10 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
             zombieCombat.untrack(old.tower(), old.revision());
             if (structure == null || structure.form() != Form.EXPANDED) combatProjection.forget(old.tower());
             pendingBlasts.remove(old.tower());
-            for (Cell cell : old.footprint()) reserved.remove(cell, old);
+            for (Cell cell : old.footprint()) {
+                reserved.remove(cell, old);
+                fluidClearance.remove(cell);
+            }
             reserved.remove(above(base), old);
         }
         if (structure == null) return;
@@ -1028,16 +1078,19 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private boolean physical(Player player, PaperNativeAccess.Action action, State before, Position base,
                              boolean restoring, Set<Cell> footprint, String variant, Placement source,
-                             boolean needsClearDropSpace, Set<Cell> next) {
+                             boolean needsClearDropSpace, Set<Cell> next, CatalogConfig.FluidPolicy fluidPolicy) {
         if (closed || !reachable(player, base)
-                || !terrainAllowed(player, action, before, base, restoring, footprint, next, protection)) return false;
+                || !terrainAllowed(player, action, before, base, restoring, footprint, next, fluidPolicy, protection)) {
+            return false;
+        }
         return !closed && reachable(player, base) && (restoring
                 || (!needsClearDropSpace || clearDropSpace(player, base))
                         && javaReady.test(player, variant) && sourceAvailable(player, source));
     }
 
     private static boolean terrainAllowed(Player player, PaperNativeAccess.Action action, State before, Position base,
-            boolean restoring, Set<Cell> footprint, Set<Cell> next, PaperNativeAccess.PhysicalAccess protection) {
+            boolean restoring, Set<Cell> footprint, Set<Cell> next, CatalogConfig.FluidPolicy fluidPolicy,
+            PaperNativeAccess.PhysicalAccess protection) {
         for (Cell cell : footprint) {
             var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
             if ((cell.x() >> 4) != (base.x() >> 4) || (cell.z() >> 4) != (base.z() >> 4)
@@ -1045,15 +1098,20 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                     || !protection.allowed(player, action, before, target, restoring)) return false;
         }
         return restoring || action != PaperNativeAccess.Action.EXPAND
-                || expandableClearance(player.getWorld(), cell(base), next);
+                || expandableClearance(player.getWorld(), cell(base), next, fluidPolicy);
     }
 
-    private static boolean expandableClearance(World world, Cell base, Set<Cell> footprint) {
+    private static boolean expandableClearance(World world, Cell base, Set<Cell> footprint,
+                                               CatalogConfig.FluidPolicy policy) {
         for (Cell cell : footprint) {
             if (cell.equals(base)) continue;
             if (!world.getUID().equals(cell.world()) || !world.isChunkLoaded(cell.x() >> 4, cell.z() >> 4)) return false;
             var block = world.getBlockAt(cell.x(), cell.y(), cell.z());
-            if (!block.isEmpty() && !"minecraft:water[level=0]".equals(block.getBlockData().getAsString())) return false;
+            if (block.isEmpty()) continue;
+            var data = block.getBlockData();
+            if (!PaperFluidGuard.openTerrain(data)) return false;
+            if (data.getMaterial() == Material.WATER && !policy.water().expand()
+                    || data.getMaterial() == Material.LAVA && !policy.lava().expand()) return false;
         }
         return true;
     }
@@ -1357,7 +1415,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var definition = settings.entries().get(tower.variantId());
         if (placed.get(base) != projection || plugin.getServer().getWorld(base.world()) != world
                 || definition == null || !catalog.isPublished(settings) || !observed(base, row)
-                || !intact(world, row, null)) return false;
+                || !intact(world, row, null, false)) return false;
         var config = definition.definition();
         var proof = blastProof(captured, row.state(), config.blast());
         if (proof == null || !proof.registrationCurrent().getAsBoolean()) return false;
@@ -1472,11 +1530,15 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         return new Cell(cell.world(), cell.x(), Math.incrementExact(cell.y()), cell.z());
     }
 
+    private static Cell componentCell(Component component) {
+        return new Cell(component.world(), component.x(), component.y(), component.z());
+    }
+
     private static Set<Cell> blockCells(State state) {
         var cells = new HashSet<Cell>();
         for (var component : state.components()) {
             if (component.kind() == ComponentKind.BLOCK) {
-                cells.add(new Cell(component.world(), component.x(), component.y(), component.z()));
+                cells.add(componentCell(component));
             }
         }
         return Set.copyOf(cells);

@@ -411,6 +411,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         if (chunk == null || !chunk.isLoaded()) return false;
         var anchor = new Anchor(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
         var terrain = new LinkedHashMap<Cell, String>();
+        var clearance = new ArrayList<Component>();
         var removed = new HashSet<UUID>();
         String tower = (current == null ? footprints.getFirst().placed() : current).tower().id().toString();
         for (var footprint : footprints) {
@@ -436,8 +437,13 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             if (!anchor.equals(anchor(current))) return false;
             for (var component : current.components()) {
                 if (component.kind() == ComponentKind.BLOCK) {
-                    terrain.put(new Cell(component.world(), component.x(), component.y(), component.z()),
-                            component.expectedState());
+                    var cell = new Cell(component.world(), component.x(), component.y(), component.z());
+                    if (PaperCompactLanterns.unchangedBlock(component)) {
+                        terrain.remove(cell);
+                        clearance.add(component);
+                    } else {
+                        terrain.put(cell, component.expectedState());
+                    }
                 } else {
                     visual = component;
                 }
@@ -460,6 +466,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                             .get(ITEM_TOWER, PersistentDataType.STRING))) return false;
         }
         if ((visual != null || drop != null) && !found) return false;
+        for (var component : clearance) {
+            var actual = chunk.getBlock(component.x() & 15, component.y(), component.z() & 15).getBlockData();
+            if (!PaperCompactLanterns.matchesTerrain(component, actual)) return false;
+        }
         for (var entry : terrain.entrySet()) {
             Cell cell = entry.getKey();
             String actual = chunk.getBlock(cell.x() & 15, cell.y(), cell.z() & 15).getBlockData().getAsString();

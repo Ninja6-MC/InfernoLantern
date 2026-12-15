@@ -27,6 +27,9 @@ public final class PaperLightEffects implements Effects {
         this.world=Objects.requireNonNull(world);this.parser=Objects.requireNonNull(parser);this.ownerThread=Objects.requireNonNull(ownerThread);
         this.view=Objects.requireNonNull(view);this.restore=Objects.requireNonNull(restore);
     }
+    /** The prepared block projection. Publish it only after reconciliation commits. */
+    public Component preparedComponent() { return after; }
+
     @Override public View view(TowerSnapshot row){owner();return view.apply(row,applied?after:original);}
     @Override public Prepared prepare(TowerSnapshot row,Component cell,int level){
         owner();if(block!=null)throw new IllegalStateException("Light effects are one-shot");

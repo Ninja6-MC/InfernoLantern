@@ -8,7 +8,9 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Directional;
+import org.bukkit.block.data.Levelled;
 import org.bukkit.entity.Player;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockDispenseEvent;
@@ -26,6 +28,7 @@ import org.bukkit.util.Vector;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -129,6 +132,68 @@ class PaperHeldReservationGuardTest {
             guard.close();
         }
         assertFluidEvents(fluids, neighbor, false);
+    }
+
+    @Test void naturalFluidChangesRespectCurrentClearanceAndKeepUnrelatedMovesOut() {
+        var held = Set.of(reserved, neighbor);
+        var clearance = new HashSet<>(Set.of(reserved));
+        var guard = new PaperFluidGuard(held::contains, clearance::contains);
+        var outside = new Cell(world, 6, 70, 4);
+
+        var water = fluidBlock(outside, Material.WATER);
+        var lava = fluidBlock(outside, Material.LAVA);
+        for (var source : List.of(water, lava)) {
+            var flow = new BlockFromToEvent(source, fluidBlock(reserved, Material.AIR));
+            guard.flow(flow);
+            assertFalse(flow.isCancelled());
+
+            var heldFlow = new BlockFromToEvent(source, block(neighbor));
+            guard.flow(heldFlow);
+            assertTrue(heldFlow.isCancelled());
+        }
+
+        var dragonEgg = new BlockFromToEvent(fluidBlock(outside, Material.DRAGON_EGG),
+                fluidBlock(reserved, Material.AIR));
+        guard.flow(dragonEgg);
+        assertTrue(dragonEgg.isCancelled());
+
+        var conflict = new BlockFromToEvent(water, fluidBlock(reserved, Material.STONE));
+        guard.flow(conflict);
+        assertTrue(conflict.isCancelled());
+
+        var crossover = new BlockFromToEvent(lava, fluidBlock(reserved, Material.WATER));
+        guard.flow(crossover);
+        assertTrue(crossover.isCancelled());
+
+        var drained = new FluidLevelChangeEvent(fluidBlock(reserved, Material.WATER), data(Material.AIR));
+        guard.level(drained);
+        assertFalse(drained.isCancelled());
+        var replacement = new FluidLevelChangeEvent(fluidBlock(reserved, Material.WATER), data(Material.LAVA));
+        guard.level(replacement);
+        assertTrue(replacement.isCancelled());
+        var solid = new FluidLevelChangeEvent(fluidBlock(reserved, Material.WATER), data(Material.OBSIDIAN));
+        guard.level(solid);
+        assertTrue(solid.isCancelled());
+        var formed = new BlockFormEvent(fluidBlock(reserved, Material.WATER), state(reserved));
+        guard.form(formed);
+        assertTrue(formed.isCancelled());
+
+        clearance.clear();
+        var pending = new BlockFromToEvent(water, block(reserved));
+        guard.flow(pending);
+        assertTrue(pending.isCancelled());
+    }
+
+    private static Block fluidBlock(Cell cell, Material material) {
+        return proxy(Block.class, name -> name.equals("getBlockData") ? data(material) : coordinates(cell, name));
+    }
+
+    private static BlockData data(Material material) {
+        var type = material == Material.WATER || material == Material.LAVA ? Levelled.class : BlockData.class;
+        return proxy(type, method -> {
+            if (method.equals("getMaterial")) return material;
+            throw new AssertionError(method);
+        });
     }
 
     @Test void dispenserBucketsCheckTheFacingCellWhileOrdinaryItemsAreUnaffected() {
