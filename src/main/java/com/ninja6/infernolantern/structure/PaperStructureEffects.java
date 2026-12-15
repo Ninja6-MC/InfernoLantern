@@ -85,7 +85,7 @@ public final class PaperStructureEffects implements WorldEffects {
     private boolean consumed,applied;
     private Item stagedDrop;
     private record PlacementProbe(World world, Cell cell, String original, String provisional) {}
-    private record RejectedPlacement(PlacementProbe probe, boolean restored) {}
+    private record RejectedPlacement(PlacementProbe probe, boolean restored, boolean sourceRetained) {}
     private RejectedPlacement rejectedPlacement;
     /** One instance per request. All Bukkit values stay on the owner thread, never the SQL worker. */
     public PaperStructureEffects(Player player,Supplier<UUID> currentSession,Access access,Layout layout,int sourceSlot,
@@ -398,12 +398,13 @@ public final class PaperStructureEffects implements WorldEffects {
         try{
             mutated.put(base,probe.provisional());
             write(base,probe.provisional());
-            allowed=PaperStockPlacement.permits(player,placed,replaced,stockPlacementSupport,
-                    player.getInventory().getItem(sourceSlot))&&validate(claim)&&exactSource()
+            allowed=stockPlacementSourceExact()&&PaperStockPlacement.permits(player,placed,replaced,stockPlacementSupport,
+                    player.getInventory().getItem(sourceSlot))&&validate(claim)&&stockPlacementSourceExact()
                     &&world()==probe.world()&&state(base).equals(probe.provisional());
             return allowed;
         }finally{
             if(!allowed){
+                boolean sourceRetained=stockPlacementSourceExact();
                 boolean restored=false;
                 try{
                     // The journaled probe owns only this provisional block.
@@ -414,9 +415,23 @@ public final class PaperStructureEffects implements WorldEffects {
                         restored=state(base).equals(probe.original());
                     }
                 }finally{
-                    rejectedPlacement=new RejectedPlacement(probe,restored);
+                    rejectedPlacement=new RejectedPlacement(probe,restored,sourceRetained);
                 }
             }
+        }
+    }
+
+    private boolean stockPlacementSourceExact(){
+        // World movement alone says nothing about inventory. Only the same
+        // live connection can supply an authoritative observation of the slot.
+        try{
+            if(!player.isOnline()||!request.actor().equals(player.getUniqueId())
+                    ||!request.session().equals(currentSession.get()))return false;
+            ItemStack held=player.getInventory().getItem(sourceSlot);
+            return identity.read(held).filter(ItemLifecycle.token(before.state().tower())::equals).isPresent()
+                    &&Arrays.equals(source,bytes(held));
+        }catch(RuntimeException unavailable){
+            return false;
         }
     }
 
@@ -455,7 +470,8 @@ public final class PaperStructureEffects implements WorldEffects {
         for(ArmorStand stand:stagedVisuals){
             if(visualStage(stand))stand.remove();else restored=false;
         }
-        return restored&&state(probe.cell()).equals(probe.original());
+        return restored&&state(probe.cell()).equals(probe.original())
+                &&rejected.sourceRetained()&&stockPlacementSourceExact();
     }
 
     @Override public void discard(Request r,Preparation prepared){

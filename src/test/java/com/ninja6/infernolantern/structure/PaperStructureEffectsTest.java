@@ -3,6 +3,7 @@ package com.ninja6.infernolantern.structure;
 import com.ninja6.infernolantern.catalog.CatalogConfig.FluidPolicy;
 import com.ninja6.infernolantern.catalog.CatalogConfig.FluidRule;
 import com.ninja6.infernolantern.item.GroundPolicy;
+import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import io.papermc.paper.persistence.PersistentDataContainerView;
 import org.bukkit.*;
@@ -43,6 +44,8 @@ class PaperStructureEffectsTest {
     World world;Player player;Dropped dropped;ItemStack selected;
     World actorWorld;
     boolean playerOnline=true;
+    boolean sourceReadable=true;
+    int inventoryWrites;
     final Set<Cell> writes=new HashSet<>();
     boolean adjacentChunksLoaded=true;
     interface Answer {Object get(Method method,Object[] args);}
@@ -122,8 +125,11 @@ class PaperStructureEffectsTest {
         });
         PlayerInventory inventory=proxy(PlayerInventory.class,(m,a)->switch(m.getName()){
             case "getSize"->41;
-            case "getItem"->selected;
-            case "setItem"->{selected=(ItemStack)a[1];yield null;}
+            case "getItem"->{
+                if(!sourceReadable)throw new IllegalStateException("Source inventory unavailable");
+                yield selected;
+            }
+            case "setItem"->{inventoryWrites++;selected=(ItemStack)a[1];yield null;}
             default->throw unsupported(m);
         });
         PluginManager manager=proxy(PluginManager.class,(m,a)->{
@@ -496,13 +502,61 @@ class PaperStructureEffectsTest {
                 else assertFalse(effects.apply(claim),denial);
                 String expected = denial.equals("external-edit") ? "minecraft:stone" : "minecraft:air";
                 assertEquals(expected,blocks.get(baseCell),denial);
-                assertEquals(!denial.equals("external-edit"),effects.rollback(claim),denial);
+                assertEquals(!Set.of("external-edit","disconnect").contains(denial),effects.rollback(claim),denial);
                 assertSame(item,selected,denial);
                 assertEquals(expected,blocks.get(baseCell),denial);
             }
             assertEquals(List.of("can-build","place"),phases);
             assertEquals(Set.of(baseCell),writes);
             assertEquals("minecraft:stone",blocks.get(neighbor));
+        }
+    }
+
+    @Test void stockPlacementVetoHoldsLostReplacedOrUnobservableSourceWithoutRewritingIt(){
+        var baseCell=new Cell(worldId,4,70,4);
+        var support=world.getBlockAt(3,70,4);
+        var tower=new Tower(towerId,"fixture",75,100,Form.PORTABLE,2,1,null,null,true,false,0,44);
+        var portable=new TowerSnapshot(new State(tower,null,List.of()),2,null);
+        var token=new PaperItemIdentity().create(new BlastTemplate(),ItemLifecycle.token(tower),GroundPolicy.DEFAULT);
+        var replacement=new BlastTemplate();
+        var compact=new PaperStructureEffects.Layout(
+                List.of(new PaperStructureEffects.Voxel(0,0,0,"minecraft:iron_block")),List.of());
+        for(String change:List.of("clear","replace","unavailable","returned","later-clear")){
+            blocks.put(baseCell,"minecraft:air");
+            selected=token;
+            sourceReadable=true;
+            inventoryWrites=0;
+            veto=event->{
+                if(event instanceof BlockCanBuildEvent)return;
+                var placed=assertInstanceOf(BlockPlaceEvent.class,event);
+                switch(change){
+                    case "clear","returned"->selected=null;
+                    case "replace"->selected=replacement;
+                    case "unavailable"->sourceReadable=false;
+                    case "later-clear"->{}
+                    default->fail(change);
+                }
+                placed.setCancelled(true);
+            };
+            var request=new Request(UUID.randomUUID(),towerId,2,2,1,actor,session,Action.PLACE,base,
+                    new Policy(1,50,200,1000,false));
+            var effects=new PaperStructureEffects(player,liveSession::get,(r,s)->permission,compact,0,
+                    new BlastTemplate(),GroundPolicy.DEFAULT,drop->fail("Placement never drops an item"),false,support);
+            var prepared=effects.prepare(request,portable);
+            assertNotNull(prepared);
+            var after=new State(new Tower(towerId,"fixture",75,100,Form.COMPACT,2,2,null,base,
+                    true,false,0,44),null,prepared.manifest());
+            var intent=new Intent(request.operation(),towerId,2,2,1,"structure-place",after,prepared.evidence());
+            var claim=new Claim(request,new Operation(intent,portable.state(),Phase.INTENT,0,"fixture"),prepared);
+            assertFalse(effects.apply(claim),change);
+            assertEquals("minecraft:air",blocks.get(baseCell),change);
+            if(change.equals("returned"))selected=token;
+            if(change.equals("later-clear"))selected=null;
+            ItemStack observed=selected;
+            assertFalse(effects.rollback(claim),change);
+            assertEquals(0,inventoryWrites,change);
+            assertSame(observed,selected,change);
+            assertEquals("minecraft:air",blocks.get(baseCell),change);
         }
     }
 
