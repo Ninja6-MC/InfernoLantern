@@ -129,14 +129,22 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     private record CompactSettings(Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider,
                                    GroundPolicy groundPolicy) {}
 
+    /** Empty selects built-in protection only after the operator explicitly chose stock-paper. */
+    static String compactProtectionProvider(Object mode, Object provider) {
+        if ("stock-paper".equals(mode) && (provider == null || "".equals(provider))) return "";
+        if ((mode == null || "named".equals(mode)) && provider instanceof String name
+                && name.matches("[A-Za-z0-9_.-]{1,64}")) return name;
+        throw new IllegalArgumentException("Choose named protection with a provider or stock-paper without one");
+    }
+
     private CompactSettings readCompactSettings() {
         final String key = "native-catalog.compact-gameplay";
         if (!getConfig().getBoolean(key + ".enabled")) return null;
         try {
-            Object provider = getConfig().get(key + ".protection-provider");
+            String provider = compactProtectionProvider(getConfig().get(key + ".protection-mode"),
+                    getConfig().get(key + ".protection-provider"));
             var configured = getConfig().getConfigurationSection(key + ".campaigns");
-            if (javaPackConfig == null || !(provider instanceof String name)
-                    || !name.matches("[A-Za-z0-9_.-]{1,64}") || configured == null) {
+            if (javaPackConfig == null || configured == null) {
                 throw new IllegalArgumentException("Compact gameplay requires Java pack, protection and campaign settings");
             }
             Map<String, Object> campaignFields = new HashMap<>();
@@ -151,7 +159,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
                 throw new IllegalArgumentException("Compact ground policy requires a configuration section");
             var groundPolicy = parseCompactGroundPolicy(policy instanceof ConfigurationSection section
                     ? section.getValues(false) : Map.of());
-            return new CompactSettings(campaigns, name, groundPolicy);
+            return new CompactSettings(campaigns, provider, groundPolicy);
         } catch (IllegalArgumentException invalid) {
             getLogger().warning("Native compact gameplay configuration rejected. Check Java pack, protection, campaign and ground settings.");
             return null;

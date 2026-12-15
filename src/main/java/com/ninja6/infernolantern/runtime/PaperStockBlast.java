@@ -42,20 +42,22 @@ final class PaperStockBlast {
      * after other mutating listeners; MONITOR remains read-only.
      */
     static boolean hasFinalBlockEvidence(RegisteredListener[] listeners, Listener guard) {
-        boolean observedInitial = false;
-        boolean guarded = false;
         for (var listener : listeners) {
-            if (!listener.getPlugin().isEnabled()) continue;
-            if (listener.getPriority() == EventPriority.LOWEST) {
-                if (listener.getListener() == guard) observedInitial = true;
-                else if (!observedInitial) return false;
-            }
-            if (listener.getPriority() == EventPriority.HIGHEST) {
-                if (listener.getListener() == guard) guarded = true;
-                else if (guarded) return false;
+            if (listener.getPriority() == EventPriority.LOWEST && listener.getPlugin().isEnabled()) {
+                return listener.getListener() == guard && finalMutationListener(listeners, guard);
             }
         }
-        return observedInitial && guarded;
+        return false;
+    }
+
+    static boolean finalMutationListener(RegisteredListener[] listeners, Listener guard) {
+        boolean reachedGuard = false;
+        for (var listener : listeners) {
+            if (listener.getPriority() != EventPriority.HIGHEST || !listener.getPlugin().isEnabled()) continue;
+            if (listener.getListener() == guard) reachedGuard = true;
+            else if (reachedGuard) return false;
+        }
+        return reachedGuard;
     }
 
     static Map<Cell, String> reservedBlocks(World world, List<Block> blocks, Predicate<Cell> reserved) {
@@ -87,27 +89,26 @@ final class PaperStockBlast {
         }
         if (!witnessed) return null;
 
-        PaperBlastProvider.Authority named = access.authority() == null ? null : access.authority().apply(state);
-        if (access.authority() != null && named == null) return null;
-        var namedPermit = named == null ? access.permit() : named.permit();
-        if (namedPermit == null || !access.current().getAsBoolean()) return null;
+        var physical = access.authority().apply(state);
+        if (physical == null) return null;
+        var physicalPermit = physical.permit();
+        if (physicalPermit == null || !access.current().getAsBoolean()) return null;
         var authority = new PaperBlastProvider.Authority() {
             @Override public Decision protection(State before, Component affected) {
                 Decision nativeDecision = candidates.getOrDefault(cell(affected), Decision.UNKNOWN);
-                if (named == null) return nativeDecision;
-                Decision namedDecision = named.protection(before, affected);
-                if (nativeDecision == Decision.UNKNOWN || namedDecision == null
-                        || namedDecision == Decision.UNKNOWN) return Decision.UNKNOWN;
-                return nativeDecision == Decision.DENY || namedDecision == Decision.DENY
+                Decision physicalDecision = physical.protection(before, affected);
+                if (nativeDecision == Decision.UNKNOWN || physicalDecision == null
+                        || physicalDecision == Decision.UNKNOWN) return Decision.UNKNOWN;
+                return nativeDecision == Decision.DENY || physicalDecision == Decision.DENY
                         ? Decision.DENY : Decision.ALLOW;
             }
 
             @Override public boolean mayMutate(State before, boolean restoring) {
-                return named == null || named.mayMutate(before, restoring);
+                return physical.mayMutate(before, restoring);
             }
 
             @Override public CommitPermit permit() {
-                return namedPermit;
+                return physicalPermit;
             }
         };
         var hit = new PaperBlastProvider.Hit(exposure.id(), candidates.keySet(), Set.of(),

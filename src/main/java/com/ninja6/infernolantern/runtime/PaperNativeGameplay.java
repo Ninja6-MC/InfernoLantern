@@ -70,7 +70,8 @@ public final class PaperNativeGameplay implements AutoCloseable {
         awards = new CampaignAwards(repository, catalog, campaigns, dispatch, inventory);
         items = new ItemLifecycle(repository, scheduler);
         ground = new PaperGroundItems(plugin, repository, items, scheduler, variant -> groundPolicy, false);
-        var protection = new PaperNamedProtection(plugin.getServer().getServicesManager(), protectionProvider);
+        var protection = protectionProvider.isEmpty() ? PaperNamedProtection.stockPaper(plugin.getServer())
+                : new PaperNamedProtection(plugin.getServer().getServicesManager(), protectionProvider);
         compact = new PaperCompactLanterns(plugin, repository, scheduler, catalog, sessions, ground,
                 this::javaReady, variant -> appearance(definition(variant, false)), protection,
                 protection::paymentAvailable, protection::acquirePayment, io);

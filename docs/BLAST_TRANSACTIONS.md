@@ -75,17 +75,21 @@ A zero multiplier still permits the existing damage-and-drop transition with
 unchanged HP. Setting `respect-protection` to false enables the lantern-only
 override.
 
-A server with no named protection provider can use stock evidence for a
-verified placed lantern. Normal player placement still requires a named
-`PhysicalAccess` service. For that deployment to use stock exposure, the
-configured service supplies current component decisions and separate
+A server that does not require claims authorization can explicitly select
+`native-catalog.compact-gameplay.protection-mode: stock-paper` and leave
+`protection-provider` empty. The built-in mode uses Paper event decisions and
+rechecks the current, loaded footprint before applying or committing an exit.
+The default named mode requires a provider. For that mode to use stock exposure,
+the configured service supplies current component decisions and separate
 remove/restore authority with a revocable permit through
 `PhysicalAccess.stockBlastAuthority`. Missing authority leaves the lantern
-unchanged. If the configured plugin registers exact blast evidence, the
-exact path is authoritative, including when its proof is unavailable or
-ambiguous. The built-in compact and expanded projections both have a physical
-iron base. The stock rule applies only if Paper includes a physical owned
-block in the final list after protection filters.
+unchanged. When the configured plugin registers exact blast evidence, the
+exact path remains authoritative, including when its proof is unavailable or
+ambiguous.
+
+The compact and expanded projections both have a physical iron base. The stock
+rule applies only if Paper includes a physical owned block in the final list
+after protection filters.
 
 ## Transaction and recovery
 

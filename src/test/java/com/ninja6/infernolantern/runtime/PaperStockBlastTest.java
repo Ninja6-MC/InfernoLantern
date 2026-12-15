@@ -38,7 +38,13 @@ class PaperStockBlastTest {
     private final Component iron = block("base", base, "minecraft:air", "minecraft:iron_block");
     private final Component light = block("light", upper, "minecraft:air", "minecraft:light[level=15]");
     private final Component unchanged = block("terrain", terrain, "minecraft:stone", "minecraft:stone");
-    private final StockBlastAccess stockOnly = new StockBlastAccess(null, () -> true, new CommitPermit());
+
+    private final StockBlastAccess stockOnly = new StockBlastAccess(state -> new PaperBlastProvider.Authority() {
+        private final CommitPermit permit = new CommitPermit();
+        @Override public Decision protection(State before, Component component) { return Decision.ALLOW; }
+        @Override public boolean mayMutate(State before, boolean restoring) { return true; }
+        @Override public CommitPermit permit() { return permit; }
+    }, () -> true, new CommitPermit());
 
     @Test void oneBaseDamageForEitherFormRegardlessOfHowManyOwnedBlocksAreExposed() {
         var compact = tower(Form.COMPACT, iron);

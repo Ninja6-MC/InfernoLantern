@@ -6,6 +6,8 @@ import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.*;
 import org.bukkit.*;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
 import org.bukkit.block.data.*;
 import org.bukkit.entity.*;
 import org.bukkit.inventory.ItemStack;
@@ -66,6 +68,7 @@ public final class PaperStructureEffects implements WorldEffects {
     private final GroundPolicy groundPolicy;
     private final Consumer<Item> groundAdmission;
     private final boolean sourceWaterAllowed;
+    private final Block stockPlacementSupport;
     private final PaperItemIdentity identity=new PaperItemIdentity();
     private final Map<Cell,String> captured=new LinkedHashMap<>(),mutated=new LinkedHashMap<>();
     private final List<ArmorStand> stagedVisuals=new ArrayList<>(),oldVisuals=new ArrayList<>();
@@ -84,19 +87,32 @@ public final class PaperStructureEffects implements WorldEffects {
     /** One instance per request. All Bukkit values stay on the owner thread, never the SQL worker. */
     public PaperStructureEffects(Player player,Supplier<UUID> currentSession,Access access,Layout layout,int sourceSlot,
                                  ItemStack appearance,GroundPolicy groundPolicy,PaperGroundItems groundItems,boolean sourceWaterAllowed){
-        this(player,currentSession,access,layout,sourceSlot,appearance,groundPolicy,Objects.requireNonNull(groundItems)::inspectCommittedDrop,sourceWaterAllowed);
+        this(player,currentSession,access,layout,sourceSlot,appearance,groundPolicy,groundItems,sourceWaterAllowed,null);
+    }
+    public PaperStructureEffects(Player player,Supplier<UUID> currentSession,Access access,Layout layout,int sourceSlot,
+                                 ItemStack appearance,GroundPolicy groundPolicy,PaperGroundItems groundItems,
+                                 boolean sourceWaterAllowed,Block stockPlacementSupport){
+        this(player,currentSession,access,layout,sourceSlot,appearance,groundPolicy,
+                Objects.requireNonNull(groundItems)::inspectCommittedDrop,sourceWaterAllowed,stockPlacementSupport);
     }
     PaperStructureEffects(Player player,Supplier<UUID> currentSession,Access access,Layout layout,int sourceSlot,
                           ItemStack appearance,GroundPolicy groundPolicy,Consumer<Item> groundAdmission,boolean sourceWaterAllowed){
+        this(player,currentSession,access,layout,sourceSlot,appearance,groundPolicy,groundAdmission,sourceWaterAllowed,null);
+    }
+    PaperStructureEffects(Player player,Supplier<UUID> currentSession,Access access,Layout layout,int sourceSlot,
+                          ItemStack appearance,GroundPolicy groundPolicy,Consumer<Item> groundAdmission,
+                          boolean sourceWaterAllowed,Block stockPlacementSupport){
         owner();this.systemAction=null;this.player=Objects.requireNonNull(player);this.currentSession=Objects.requireNonNull(currentSession);this.access=Objects.requireNonNull(access);
         this.layout=Objects.requireNonNull(layout);this.sourceSlot=sourceSlot;this.appearance=Objects.requireNonNull(appearance).clone();
         this.groundPolicy=Objects.requireNonNull(groundPolicy);this.groundAdmission=Objects.requireNonNull(groundAdmission);this.sourceWaterAllowed=sourceWaterAllowed;
+        this.stockPlacementSupport=stockPlacementSupport;
         if(sourceSlot<0||sourceSlot>=player.getInventory().getSize())throw new IllegalArgumentException("Source slot");
     }
     /** World-only effects for defeat. The supplied authority must check current protection on each call. */
     public PaperStructureEffects(DefeatAccess authority,Layout compactLayout,boolean sourceWaterAllowed){
         owner();Objects.requireNonNull(authority);
         this.systemAction=Action.DEFEAT;this.layout=Objects.requireNonNull(compactLayout);this.sourceWaterAllowed=sourceWaterAllowed;
+        this.stockPlacementSupport=null;
         this.access=new Access(){
             @Override public boolean allowed(Request request,State before){return authority.allowed(request,before,false);}
             @Override public boolean mayRestore(Request request,State before){return authority.allowed(request,before,true);}
@@ -116,6 +132,7 @@ public final class PaperStructureEffects implements WorldEffects {
         this.appearance=Objects.requireNonNull(appearance).clone();
         this.groundPolicy=Objects.requireNonNull(groundPolicy);this.groundAdmission=Objects.requireNonNull(groundAdmission);
         this.sourceWaterAllowed=false;
+        this.stockPlacementSupport=null;
     }
     private static void owner(){if(!Bukkit.isPrimaryThread())throw new IllegalStateException("Paper owning thread required");}
     private boolean session(Request r){return systemAction!=null?r.action()==systemAction:r.action()!=Action.DEFEAT&&r.action()!=Action.BLAST&&player.isOnline()&&r.actor().equals(player.getUniqueId())&&r.session().equals(currentSession.get())&&player.getWorld().getUID().equals(r.base().world());}
@@ -261,6 +278,13 @@ public final class PaperStructureEffects implements WorldEffects {
                 if(systemAction==Action.DEFEAT&&Bukkit.createBlockData(expected).getMaterial()==Material.LIGHT)return null;
                 manifest.add(new Component("cell."+i++,ComponentKind.BLOCK,c.world(),c.x(),c.y(),c.z(),original,expected,null,null));
             }
+            if(stockPlacementSupport!=null){
+                if(r.action()!=Action.PLACE)return null;
+                Cell base=cell(0,0,0);
+                var baseComponent=manifest.stream().filter(component->cell(component).equals(base)).findFirst().orElseThrow();
+                if(!PaperStockPlacement.canBuild(player,world().getBlockAt(base.x(),base.y(),base.z()),
+                        Bukkit.createBlockData(baseComponent.expectedState()))||!access.allowed(r,before.state()))return null;
+            }
             for(Visual visual:layout.visuals()){
                 ItemStack helmet=ItemStack.deserializeBytes(visual.helmet().copy());
                 if(air(helmet.getType())||identity.marked(helmet))return null;
@@ -343,7 +367,17 @@ public final class PaperStructureEffects implements WorldEffects {
         var target=new LinkedHashMap<Cell,String>();
         for(Component c:before.state().components())if(c.kind()==ComponentKind.BLOCK&&ownsBlock(c))target.put(cell(c),c.originalState());
         for(Component c:preparation.manifest())if(c.kind()==ComponentKind.BLOCK)target.put(cell(c),c.expectedState());
+        Block placed=null;
+        BlockState replaced=null;
+        if(stockPlacementSupport!=null){
+            Cell base=cell(0,0,0);
+            placed=world().getBlockAt(base.x(),base.y(),base.z());
+            replaced=placed.getState();
+        }
         for(var entry:target.entrySet())if(!state(entry.getKey()).equals(entry.getValue())){mutated.put(entry.getKey(),entry.getValue());write(entry.getKey(),entry.getValue());}
+        if(placed!=null&&(!PaperStockPlacement.permits(player,placed,replaced,stockPlacementSupport,
+                player.getInventory().getItem(sourceSlot))||!validate(claim)
+                ||!state(cell(0,0,0)).equals(target.get(cell(0,0,0)))))return false;
         for(ArmorStand stand:oldVisuals){if(!oldVisualExact(stand,false))return false;quiesced.add(stand.getUniqueId());stand.getEquipment().setHelmet(null);}
         if(request.action()==Action.PLACE){if(!exactSource())return false;player.getInventory().setItem(sourceSlot,null);consumed=true;}
         applied=true;return true;

@@ -136,13 +136,23 @@ never waits on the Paper thread for SQL or reload authorization.
 
 Enable the native catalog and configure a direct Java pack mode. Then add the
 following settings under `native-catalog`. The variant must be active in the
-published catalog, and the named, enabled plugin must register exactly one
-`PaperNativeAccess.PhysicalAccess` service. The runtime checks the base and
-drop clearance for placement and break, and the affected footprint for
-expansion, compaction and expanded recovery. The provider must also be able to
-authorize restoration of the cells changed by a transition. For automatic
-light changes, the same registration must implement `allowedAutonomous`
-for the exact `LIGHT` voxel and distinguish illumination from restoration.
+published catalog. In the default named protection mode, the enabled plugin must
+register exactly one `PaperNativeAccess.PhysicalAccess` service. The runtime
+checks the base and drop clearance for placement and break, and the affected
+footprint for expansion, compaction and expanded recovery. The provider must
+authorize restoration of changed cells. Automatic light changes require
+`allowedAutonomous` for the exact `LIGHT` voxel, including restoration.
+
+On a server that does not require claims authorization, explicitly set
+`compact-gameplay.protection-mode` to `stock-paper` and leave
+`protection-provider` empty. Existing permissions, variant and world rules,
+held-item and footprint checks, and session checks still apply. Player placement
+honors the interaction, build and block-place vetoes. The runtime dispatches the
+block-place veto with the provisional block and its original snapshot, then
+restores its exact changes if denied. Stock mode does not establish
+compatibility with any particular claims plugin. Keep named mode where claim
+decisions are required. A missing, disabled, denied, or ambiguous named
+provider cannot select stock mode.
 Native health uses separate `DAMAGE` and `DEFEAT` decisions across the
 affected footprint, including restoration authority for defeat compensation.
 An absent, disabled, duplicate or replaced registration authorizes no effect.

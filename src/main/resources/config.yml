@@ -4,7 +4,9 @@ native-catalog:
   compact-gameplay:
     # One explicitly configured Java campaign with reusable compact lantern custody.
     enabled: false
-    # Name of the plugin providing native structure protection decisions.
+    # Keep named protection or explicitly choose stock-paper without a claims provider.
+    protection-mode: named
+    # Name of the plugin providing native structure protection decisions in named mode.
     protection-provider: ""
     campaigns: {}
     ground-policy:

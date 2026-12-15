@@ -161,7 +161,12 @@ class PaperNamedProtectionTest {
         var protection = new PaperNamedProtection(services, "Selected");
         var noNamedProvider = new PaperNamedProtection(services, "");
         assertNull(protection.stockBlastAccess());
-        assertNull(noNamedProvider.stockBlastAccess().authority());
+        assertNull(noNamedProvider.stockBlastAccess());
+        var disabledProvider = registration((actor, action, before, target, restoring) -> true, "Selected", false);
+        registrations.add(disabledProvider);
+        assertFalse(protection.allowed(null, Action.PLACE, null, null, false));
+        assertNull(protection.stockBlastAccess());
+        registrations.remove(disabledProvider);
         var physical = registration((actor, action, before, target, restoring) -> true, "Selected", true);
         registrations.add(physical);
         var stock = protection.stockBlastAccess();

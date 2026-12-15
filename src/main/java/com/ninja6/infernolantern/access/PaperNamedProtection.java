@@ -6,6 +6,7 @@ import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.structure.PaperBlastProvider;
+import org.bukkit.Server;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
@@ -25,17 +26,31 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
-/** Resolves an exact service registration from the configured, enabled provider. */
+/** Routes to the selected built-in authority or an exact enabled service registration. */
 public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAccess, Listener {
     private final ServicesManager services;
     private final String pluginName;
+    private final PaperStockProtection stock;
     private volatile CommitPermit blastRegistration = new CommitPermit();
     private volatile CommitPermit stockBlastRegistration = new CommitPermit();
     private volatile Plugin disablingBlastPlugin;
 
     public PaperNamedProtection(ServicesManager services, String pluginName) {
+        this(services, pluginName, null);
+    }
+
+    private PaperNamedProtection(ServicesManager services, String pluginName, PaperStockProtection stock) {
         this.services = Objects.requireNonNull(services);
         this.pluginName = Objects.requireNonNull(pluginName);
+        this.stock = stock;
+    }
+
+    public static PaperNamedProtection stockPaper(Server server) {
+        return new PaperNamedProtection(server.getServicesManager(), "", new PaperStockProtection(server));
+    }
+
+    public boolean usesStockPaper() {
+        return stock != null;
     }
 
     @Override
@@ -52,6 +67,7 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
 
     private boolean allowed(Predicate<PaperNativeAccess.PhysicalAccess> check) {
         try {
+            if (stock != null) return check.test(stock);
             var registration = service(PaperNativeAccess.PhysicalAccess.class);
             return registration != null && check.test(registration.getProvider())
                     && registration == service(PaperNativeAccess.PhysicalAccess.class);
@@ -63,14 +79,13 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     public record BlastObservation(PaperBlastProvider.Hit hit, BooleanSupplier registrationCurrent,
                                    CommitPermit registrationPermit) {}
 
-    /** A null authority function represents a server with no named protection provider. */
     public record StockBlastAccess(Function<State, PaperBlastProvider.Authority> authority,
                                    BooleanSupplier current, CommitPermit permit) {}
 
     public StockBlastAccess stockBlastAccess() {
         var permit = stockBlastRegistration;
         try {
-            if (pluginName.isBlank()) return new StockBlastAccess(null,
+            if (stock != null) return new StockBlastAccess(stock::stockBlastAuthority,
                     () -> permit == stockBlastRegistration, permit);
             var registration = service(PaperNativeAccess.PhysicalAccess.class);
             if (registration == null || !stockBlastCurrent(registration, permit)) return null;
@@ -175,6 +190,7 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
     }
 
     private <T> RegisteredServiceProvider<T> service(Class<T> contract) {
+        if (pluginName.isEmpty()) return null;
         RegisteredServiceProvider<T> match = null;
         for (var provider : services.getRegistrations(contract)) {
             if (!provider.getPlugin().getName().equals(pluginName) || !provider.getPlugin().isEnabled()) continue;

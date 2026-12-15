@@ -32,6 +32,7 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import com.ninja6.infernolantern.structure.BlastImpact;
 import com.ninja6.infernolantern.structure.PaperBlastProvider;
+import com.ninja6.infernolantern.structure.PaperStockPlacement;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import com.ninja6.infernolantern.structure.PaperStructureEffects;
@@ -598,7 +599,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         boolean denied = event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY;
         event.setCancelled(true);
         Block against = event.getClickedBlock();
-        if (closed || denied || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK
+        if (closed || denied || !stockEventSettled(event)
+                || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK
                 || event.getHand() != EquipmentSlot.HAND || against == null) return;
         Player player = event.getPlayer();
         var token = ground.identity().read(clicked);
@@ -625,7 +627,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private void inspectRepair(PlayerInteractEvent event) {
         Block clicked = event.getClickedBlock();
         if (closed || event.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK || clicked == null
-                || event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY) return;
+                || event.useInteractedBlock() == Event.Result.DENY || event.useItemInHand() == Event.Result.DENY
+                || !stockEventSettled(event)) return;
         Cell base = cell(clicked);
         Placed structure = placed.get(base);
         if (structure == null) return;
@@ -743,7 +746,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (closed || !reserved(cell)) return;
         event.setCancelled(true);
         Placed structure = placed.get(cell);
-        if (structure == null || changing.contains(cell)) return;
+        if (structure == null || changing.contains(cell) || !stockEventSettled(event)) return;
         Player player = event.getPlayer();
         var actor = sessions.capture(player);
         if (actor == null) return;
@@ -816,8 +819,13 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 return;
             }
             int slot = placing ? source.slot() : player.getInventory().getHeldItemSlot();
+            Block stockSupport = null;
+            if (placing && protection.usesStockPaper()) {
+                Cell support = source.support();
+                stockSupport = player.getWorld().getBlockAt(support.x(), support.y(), support.z());
+            }
             effects = new PaperStructureEffects(player, permit::currentSession, permit, layout, slot,
-                    template.item(), template.ground(), ground, false);
+                    template.item(), template.ground(), ground, false, stockSupport);
         } catch (RuntimeException unavailable) {
             releaseRejected(cell, initial, tower.id(), player);
             return;
@@ -1052,6 +1060,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void protectPlace(BlockPlaceEvent event) {
+        if (PaperStockPlacement.isProbe(event)) return;
         if (event instanceof BlockMultiPlaceEvent multi) {
             if (multi.getReplacedBlockStates().stream().anyMatch(state -> reserved(cell(state.getBlock()))))
                 event.setCancelled(true);
@@ -1066,6 +1075,11 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void protectVisual(PlayerArmorStandManipulateEvent event) {
         if (PaperStructureEffects.markedVisual(event.getRightClicked())) event.setCancelled(true);
+    }
+
+    private boolean stockEventSettled(Event event) {
+        return !protection.usesStockPaper()
+                || PaperStockBlast.finalMutationListener(event.getHandlers().getRegisteredListeners(), this);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
