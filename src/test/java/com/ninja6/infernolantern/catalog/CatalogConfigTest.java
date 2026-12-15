@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.catalog;
 
+import com.ninja6.infernolantern.combat.ZombieCombat;
 import org.junit.jupiter.api.Test;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -111,6 +112,34 @@ class CatalogConfigTest {
         assertEquals(new BlastPolicy(0,true),CatalogConfig.parse(config(Map.of("test",configured))).variants().get("test").blast());
         configured.put("blast",Map.of("respect-protection","false"));
         assertThrows(IllegalArgumentException.class,()->CatalogConfig.parse(config(Map.of("test",configured))));
+    }
+
+    @Test void zombieCombatPolicyIsExplicitAndLegacyDefinitionsKeepTheirEncoding() {
+        var fixture = variant();
+        var geometry = new HashMap<String, Object>();
+        ((Map<?, ?>) fixture.get("geometry")).forEach((key, value) -> geometry.put((String) key, value));
+        geometry.put("height", 3);
+        fixture.put("geometry", geometry);
+        fixture.put("zombie-combat", Map.of("mode", "retaliation", "range", 9.5, "damage", 1.25,
+                "interval-ticks", 30));
+        var catalog = CatalogConfig.parse(config(Map.of("legacy", variant(), "combat", fixture)));
+        var definition = catalog.variants().get("combat");
+        assertEquals(new ZombieCombat.Settings(ZombieCombat.Mode.RETALIATION, 9.5, 1.25, 30),
+                definition.zombieCombat());
+        assertEquals(5, CatalogCodec.definition(definition).version());
+        assertEquals(catalog, CatalogCodec.candidate(CatalogCodec.candidate(catalog)));
+        assertEquals(definition, CatalogCodec.definition(CatalogCodec.definition(definition)));
+        assertNull(catalog.variants().get("legacy").zombieCombat());
+        assertEquals(1, CatalogCodec.definition(catalog.variants().get("legacy")).version());
+
+        for (var invalid : List.of(
+                Map.of("mode", "priority", "range", 121, "damage", 1, "interval-ticks", 30),
+                Map.of("mode", "normal", "range", 8, "damage", Double.MAX_VALUE, "interval-ticks", 30),
+                Map.of("mode", "retaliation", "range", 8, "damage", 1, "interval-ticks", 0),
+                Map.of("mode", "boss", "range", 8, "damage", 1, "interval-ticks", 30))) {
+            fixture.put("zombie-combat", invalid);
+            assertThrows(IllegalArgumentException.class, () -> CatalogConfig.parse(config(Map.of("combat", fixture))));
+        }
     }
 
     @Test void malformedPayloadCannotBecomeAuthority(){

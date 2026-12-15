@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.catalog;
 
+import com.ninja6.infernolantern.combat.ZombieCombat;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Document;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +19,7 @@ public final class CatalogCodec {
         return encode(version,2,out->writeDefinition(out,definition,version));
     }
     private static int version(Definition definition){
+        if(definition.zombieCombat()!=null)return 5;
         if(!definition.blast().equals(BlastPolicy.DEFAULT))return 4;
         if(!definition.fluids().equals(FluidPolicy.DEFAULT))return 3;
         return definition.repair()==null?1:2;
@@ -28,7 +30,7 @@ public final class CatalogCodec {
     private interface Reader<T>{T read(DataInputStream in)throws IOException;}
     private static Document encode(int version,int kind,Writer writer){try{var bytes=new ByteArrayOutputStream();try(var out=new DataOutputStream(bytes)){out.writeInt(0x494C4330+version);out.writeByte(kind);writer.write(out);}return new Document(version,"catalog-v"+version+":"+Base64.getEncoder().encodeToString(bytes.toByteArray()));}catch(IOException impossible){throw new IllegalStateException(impossible);}}
     private static <T>T decode(Document document,int kind,Reader<T> reader){
-        try{int version=document.version();if((version<1||version>4)||!document.content().startsWith("catalog-v"+version+":"))throw new IOException("Unknown catalog payload");byte[] bytes=Base64.getDecoder().decode(document.content().substring(11));
+        try{int version=document.version();if((version<1||version>5)||!document.content().startsWith("catalog-v"+version+":"))throw new IOException("Unknown catalog payload");byte[] bytes=Base64.getDecoder().decode(document.content().substring(11));
             try(var in=new DataInputStream(new ByteArrayInputStream(bytes))){if(in.readInt()!=0x494C4330+version||in.readUnsignedByte()!=kind)throw new IOException("Catalog payload type");T result=reader.read(in);if(in.read()!=-1)throw new IOException("Trailing catalog data");return result;}
         }catch(IOException|RuntimeException invalid){throw new IllegalArgumentException("Invalid catalog payload; preserve definition",invalid);}
     }
@@ -56,6 +58,16 @@ public final class CatalogCodec {
             out.writeDouble(d.blast().damageMultiplier());
             out.writeBoolean(d.blast().respectProtection());
         }
+        if(version>=5){
+            var combat=d.zombieCombat();
+            out.writeBoolean(combat!=null);
+            if(combat!=null){
+                string(out,combat.mode().name());
+                out.writeDouble(combat.range());
+                out.writeDouble(combat.damage());
+                out.writeLong(combat.intervalTicks());
+            }
+        }
     }
     private static void writeFluidRule(DataOutputStream out,FluidRule rule)throws IOException {
         out.writeBoolean(rule.place());
@@ -79,7 +91,10 @@ public final class CatalogCodec {
         }
         FluidPolicy fluids=version>=3?new FluidPolicy(readFluidRule(in),readFluidRule(in)):FluidPolicy.DEFAULT;
         BlastPolicy blast=version>=4?new BlastPolicy(in.readDouble(),in.readBoolean()):BlastPolicy.DEFAULT;
-        return new Definition(id,light,defence,defaultLight,defaultDefence,level,hp,threshold,cooldown,permission,geometry,worlds,repair,fluids,blast);
+        ZombieCombat.Settings combat=version>=5&&in.readBoolean()
+                ?new ZombieCombat.Settings(ZombieCombat.Mode.valueOf(string(in,16)),in.readDouble(),in.readDouble(),in.readLong())
+                :null;
+        return new Definition(id,light,defence,defaultLight,defaultDefence,level,hp,threshold,cooldown,permission,geometry,worlds,repair,fluids,blast,combat);
     }
     private static void selectors(DataOutputStream out,List<Selector> values)throws IOException{out.writeBoolean(values!=null);if(values!=null){out.writeInt(values.size());for(Selector value:values)string(out,value.encoded());}}
     private static List<Selector> selectors(DataInputStream in)throws IOException{if(!in.readBoolean())return null;int n=count(in,1024);var values=new ArrayList<Selector>();for(int i=0;i<n;i++){Selector value=Selector.parse(string(in,512));if(values.contains(value))throw new IOException("Duplicate selector");values.add(value);}return values;}

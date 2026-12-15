@@ -3,6 +3,7 @@ package com.ninja6.infernolantern.combat;
 import com.ninja6.infernolantern.catalog.CatalogConfig.HeadFluid;
 import com.ninja6.infernolantern.catalog.CatalogConfig.WorldRef;
 import com.ninja6.infernolantern.health.TowerHealth;
+import com.ninja6.infernolantern.scheduling.PaperEventOrder;
 import io.papermc.paper.event.entity.EntityKnockbackEvent;
 import org.bukkit.*;
 import org.bukkit.block.data.Levelled;
@@ -15,10 +16,12 @@ import org.bukkit.event.entity.*;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
+import org.bukkit.plugin.RegisteredListener;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
 import java.util.*;
+import java.util.function.BooleanSupplier;
 
 import static com.ninja6.infernolantern.combat.ZombieCombat.*;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -48,7 +51,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
     }
 
     private record Spawned(Villager entity, UUID token, Location origin, double health) {}
-    private record Incoming(MeleeProof proof, double damage) {}
+    private record Incoming(MeleeProof proof, double damage, RegisteredListener[] order) {}
     private static final class Attack {
         final Spawned proxy;
         final Zombie zombie;
@@ -67,12 +70,14 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
     private final Access access;
     private final Map<UUID, Spawned> proxies = new HashMap<>();
     private final Map<EntityDamageEvent, Incoming> incoming = new WeakHashMap<>();
+    private final Map<EntityTargetLivingEntityEvent, LivingEntity> admittedTargets = new WeakHashMap<>();
     private ZombieCombat combat;
     private BukkitTask ticks;
     private long tick;
     private Attack attacking;
-    private Zombie prioritizing;
-    private UUID priorityProxy;
+    private EntityTargetLivingEntityEvent priorityRequest;
+    private boolean priorityAdmitted;
+    private boolean retiringProxies;
 
     public PaperZombieWorld(Access access) {
         this.access = Objects.requireNonNull(access);
@@ -108,6 +113,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
         } finally {
             HandlerList.unregisterAll(this);
             incoming.clear();
+            admittedTargets.clear();
         }
     }
 
@@ -149,6 +155,7 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
 
     @Override public UUID spawnProxy(TowerSnapshot tower, UUID token) {
         requireOwner();
+        if (!targetGuardIsFinal()) return null;
         var position = tower.state().tower().position();
         World world = Bukkit.getWorld(position.world());
         if (world == null || !world.isChunkLoaded(position.x() >> 4, position.z() >> 4)) return null;
@@ -167,6 +174,10 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
             entity.setRemoveWhenFarAway(false);
             entity.setCanPickupItems(false);
         });
+        if (!targetGuardIsFinal()) {
+            proxy.remove();
+            return null;
+        }
         UUID id = proxy.getUniqueId();
         proxies.put(id, new Spawned(proxy, token, origin, proxy.getHealth()));
         return id;
@@ -229,15 +240,32 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
     @Override public void prioritize(UUID zombie, UUID proxy) {
         Zombie found = zombie(zombie);
         Spawned pair = healthy(proxy);
-        if (pair == null || !isLoaded(found) || found.getTarget() != null || prioritizing != null) return;
-        prioritizing = found;
-        priorityProxy = proxy;
+        var owner = combat;
+        if (owner == null || !targetGuardIsFinal() || pair == null || !isLoaded(found) || found.getTarget() != null
+                || priorityRequest != null) return;
+        var request = new EntityTargetLivingEntityEvent(found, pair.entity(), EntityTargetEvent.TargetReason.CUSTOM);
+        priorityRequest = request;
         try {
-            found.setTarget(pair.entity());
+            if (applyPriorityTarget(found, pair.entity(), request, () -> priorityAdmitted
+                    && targetGuardIsFinal() && combat == owner
+                    && owner.permitsTarget(proxy, zombie, TargetReason.PRIORITY, false)
+                    && targetGuardIsFinal() && healthy(proxy) == pair && zombie(zombie) == found && isLoaded(found))) {
+                owner.targetChanged(zombie, proxy);
+            }
         } finally {
-            prioritizing = null;
-            priorityProxy = null;
+            priorityAdmitted = false;
+            priorityRequest = null;
         }
+    }
+
+    /** Paper's public setter assigns without dispatching a target event. */
+    static boolean applyPriorityTarget(Zombie zombie, Villager proxy, EntityTargetLivingEntityEvent request,
+                                       BooleanSupplier current) {
+        if (zombie.getTarget() != null || !request.callEvent() || request.getTarget() != proxy
+                || !current.getAsBoolean() || request.isCancelled() || request.getTarget() != proxy
+                || zombie.getTarget() != null) return false;
+        zombie.setTarget(proxy);
+        return zombie.getTarget() == proxy;
     }
 
     @Override public void releaseTarget(UUID zombie, UUID proxy) {
@@ -296,8 +324,10 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
                 && event.getDamageSource().getDirectEntity() == melee.getDamager()) {
             Spawned pair = proxies.get(event.getEntity().getUniqueId());
             if (pair != null && event.getEntity() == pair.entity() && combat != null && !incoming.containsKey(event)) {
-                var proof = combat.captureMelee(pair.entity().getUniqueId(), melee.getDamager().getUniqueId());
-                incoming.put(event, proof == null ? null : new Incoming(proof, event.getFinalDamage()));
+                var order = event.getHandlers().getRegisteredListeners();
+                var proof = event.isCancelled() || !currentShield(order) ? null
+                        : combat.captureMelee(pair.entity().getUniqueId(), melee.getDamager().getUniqueId());
+                incoming.put(event, proof == null ? null : new Incoming(proof, event.getFinalDamage(), order));
             }
         }
         event.setDamage(0);
@@ -308,7 +338,10 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
         if (incoming.containsKey(event)) {
             Incoming melee = incoming.put(event, null);
             if (melee != null && !event.isCancelled() && event.getFinalDamage() == 0 && combat != null) {
-                combat.melee(melee.proof(), melee.damage());
+                var order = event.getHandlers().getRegisteredListeners();
+                if (Arrays.equals(melee.order(), order) && currentShield(order)) {
+                    combat.melee(melee.proof(), melee.damage());
+                }
             }
         }
         Attack attempt = attacking;
@@ -316,6 +349,11 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
                 && matchesBeam(attack, attempt.proxy.entity(), attempt.zombie)) {
             attempt.observed = attack;
         }
+    }
+
+    private boolean currentShield(RegisteredListener[] order) {
+        // A manually bound adapter has no server dispatch. A running adapter needs exact handler evidence.
+        return ticks == null || PaperEventOrder.finalMutationListener(order, this);
     }
 
     static boolean matchesBeam(EntityDamageByEntityEvent event, Villager proxy, Zombie zombie) {
@@ -332,26 +370,74 @@ public final class PaperZombieWorld implements ZombieCombat.WorldPort, Listener,
 
     @EventHandler(priority = EventPriority.HIGHEST)
     public void target(EntityTargetLivingEntityEvent event) {
-        if (!managed(event.getTarget())) return;
-        UUID target = event.getTarget().getUniqueId();
+        if (!targetGuardIsFinal()) {
+            retireProxiesForTargetOrder();
+            return;
+        }
+        var selected = event.getTarget();
+        if (!managed(selected)) return;
+        UUID target = selected.getUniqueId();
         UUID zombie = event.getEntity().getUniqueId();
-        boolean ownedPriority = prioritizing == event.getEntity() && target.equals(priorityProxy);
+        boolean ownedPriority = priorityRequest == event;
         TargetReason reason = ownedPriority ? TargetReason.PRIORITY
                 : event.getReason() == EntityTargetEvent.TargetReason.TARGET_ATTACKED_ENTITY ? TargetReason.RETALIATION : TargetReason.OTHER;
         Attack active = attacking;
-        boolean acceptedBeam = active != null && active.zombie == event.getEntity() && active.proxy.entity() == event.getTarget()
+        boolean acceptedBeam = active != null && active.zombie == event.getEntity() && active.proxy.entity() == selected
                 && active.accepted();
-        if (combat == null || !ordinary(event.getEntity()) || !combat.permitsTarget(target, zombie, reason, acceptedBeam)) {
-            event.setCancelled(true);
+        if (event.isCancelled() || combat == null || !ordinary(event.getEntity())
+                || !combat.permitsTarget(target, zombie, reason, acceptedBeam)) {
+            if (event.getTarget() == selected) event.setCancelled(true);
+        } else {
+            admittedTargets.put(event, selected);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void targetObserved(EntityTargetLivingEntityEvent event) {
-        if (combat != null && ordinary(event.getEntity())) {
-            UUID target = managed(event.getTarget()) ? event.getTarget().getUniqueId() : null;
-            combat.targetChanged(event.getEntity().getUniqueId(), target);
+        var admitted = admittedTargets.remove(event);
+        if (event.isCancelled()) return;
+        var selected = event.getTarget();
+        boolean exactAdmission = admitted != null && admitted == selected && managed(selected);
+        if (!exactAdmission && selected instanceof Villager villager) {
+            var proxy = proxies.get(villager.getUniqueId());
+            if (proxy != null && proxy.entity() == villager) {
+                // Paper dispatch can still run a registered-listener snapshot after the live list changed.
+                // Make only this proxy unavailable before Paper applies the final target.
+                villager.setInvulnerable(true);
+                releaseRetiredProxy(villager.getUniqueId(), proxy);
+            }
         }
+        if (priorityRequest == event) {
+            priorityAdmitted = exactAdmission;
+            return;
+        }
+        if (combat != null && ordinary(event.getEntity())) {
+            combat.targetChanged(event.getEntity().getUniqueId(), exactAdmission ? selected.getUniqueId() : null);
+        }
+    }
+
+    private boolean targetGuardIsFinal() {
+        return ticks == null || PaperEventOrder.finalMutationListener(
+                EntityTargetLivingEntityEvent.getHandlerList().getRegisteredListeners(), this);
+    }
+
+    private void retireProxiesForTargetOrder() {
+        if (retiringProxies || proxies.isEmpty()) return;
+        retiringProxies = true;
+        try {
+            var exposed = List.copyOf(proxies.entrySet());
+            // Native targeting rejects invulnerable living entities even if removal cannot run immediately.
+            exposed.forEach(entry -> entry.getValue().entity().setInvulnerable(true));
+            for (var entry : exposed) releaseRetiredProxy(entry.getKey(), entry.getValue());
+        } finally {
+            retiringProxies = false;
+        }
+    }
+
+    private void releaseRetiredProxy(UUID id, Spawned proxy) {
+        if (proxies.get(id) != proxy) return;
+        if (combat != null) combat.suspendProxy(id);
+        removeProxy(id, proxy.token());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)

@@ -10,6 +10,8 @@ import com.ninja6.infernolantern.catalog.CatalogService;
 import com.ninja6.infernolantern.catalog.LightReconciler;
 import com.ninja6.infernolantern.catalog.PaperLightEffects;
 import com.ninja6.infernolantern.catalog.PaperWorldRef;
+import com.ninja6.infernolantern.combat.PaperZombieWorld;
+import com.ninja6.infernolantern.combat.ZombieCombat;
 import com.ninja6.infernolantern.health.TargetHealth;
 import com.ninja6.infernolantern.health.TowerHealth;
 import com.ninja6.infernolantern.item.ItemLifecycle;
@@ -29,6 +31,7 @@ import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
+import com.ninja6.infernolantern.scheduling.PaperEventOrder;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import com.ninja6.infernolantern.structure.BlastImpact;
 import com.ninja6.infernolantern.structure.PaperBlastProvider;
@@ -41,11 +44,14 @@ import com.ninja6.infernolantern.structure.StructureLifecycle.Action;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.GameMode;
+import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Villager;
+import org.bukkit.entity.Zombie;
 import org.bukkit.ExplosionResult;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
@@ -64,7 +70,9 @@ import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
+import org.bukkit.event.world.EntitiesUnloadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.RegisteredListener;
@@ -118,6 +126,10 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private final LightReconciler lighting;
     private final TowerHealth health;
     private final PaperTargetHealth targetHealth;
+    private final PaperZombieWorld zombieWorld;
+    private final ZombieCombat zombieCombat;
+    private final PaperCombatProjection combatProjection;
+    private final Set<UUID> combatDamage = new HashSet<>();
     private record HealthWork(Placed projection, Set<Cell> footprint, World world, Cell base,
                               boolean ticket, CommitPermit lifetime, long catalogRevision) {
         void release(JavaPlugin plugin) {
@@ -178,6 +190,31 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         this.structures = new StructureLifecycle(repository, scheduler);
         this.lighting = new LightReconciler(repository, scheduler);
         this.health = new TowerHealth(repository, catalog, scheduler, structures, System::currentTimeMillis);
+        this.combatProjection = new PaperCombatProjection(plugin.getServer());
+        this.zombieWorld = new PaperZombieWorld(new PaperZombieWorld.Access() {
+            @Override public PaperZombieWorld.Inspection inspect(TowerSnapshot row) {
+                return inspectCombat(row);
+            }
+
+            @Override public boolean allows(ZombieCombat.Action action, TowerSnapshot row, Villager proxy, Zombie target) {
+                return authorizeCombat(action, row, proxy, target);
+            }
+
+            @Override public boolean proxyFits(TowerSnapshot row, Location origin) {
+                return combatWorld(row) == origin.getWorld() && PaperCombatProjection.proxyFits(row, origin);
+            }
+
+            @Override public List<UUID> candidates(TowerSnapshot row, Location origin, double range, int limit) {
+                return combatWorld(row) == origin.getWorld()
+                        ? PaperCombatProjection.candidates(origin, range, limit) : List.of();
+            }
+
+            @Override public TowerHealth.DefeatEffects defeatEffects() {
+                throw new IllegalStateException("Native combat must use the owned health route");
+            }
+        });
+        this.zombieCombat = new ZombieCombat(repository, catalog, scheduler, this::combatHit, zombieWorld,
+                PaperCompactLanterns::requireOwner, System::currentTimeMillis, 4, 128, 16);
         this.targetHealth = new PaperTargetHealth(plugin, repository, new TargetHealth(repository, scheduler),
                 this::healthTarget, (target, row) -> observed(target.base(), row)
                         && !moving.contains(target.tower()) && intact(plugin.getServer().getWorld(target.base().world()), row, null)
@@ -228,6 +265,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         manager.registerEvents(repairView, plugin);
         started = true;
         targetHealth.start();
+        zombieWorld.install(plugin, zombieCombat);
         if (resumed != null) owner(() -> reconcileDeployed(cell(resumed.tower().position())));
     }
 
@@ -239,6 +277,28 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     @EventHandler
     public void entitiesLoaded(EntitiesLoadEvent event) {
         owner(() -> reconcileChunk(event.getChunk()));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void combatChunkUnloading(ChunkUnloadEvent event) {
+        suspendCombatChunk(event.getChunk());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void combatEntitiesUnloading(EntitiesUnloadEvent event) {
+        suspendCombatChunk(event.getChunk());
+    }
+
+    private void suspendCombatChunk(Chunk chunk) {
+        UUID world = chunk.getWorld().getUID();
+        int x = chunk.getX(), z = chunk.getZ();
+        for (var placedEntry : List.copyOf(placed.entrySet())) {
+            Cell base = placedEntry.getKey();
+            Placed projection = placedEntry.getValue();
+            if (base.world().equals(world) && base.x() >> 4 == x && base.z() >> 4 == z) {
+                zombieCombat.untrack(projection.tower(), projection.revision());
+            }
+        }
     }
 
     @EventHandler
@@ -287,8 +347,85 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                     return;
                 }
             }
+            if (settings != null) trackCombat(base, row, settings);
             reconcileLight(base);
         }));
+    }
+
+    private void trackCombat(Cell base, TowerSnapshot row, CatalogService.Snapshot settings) {
+        var tower = row.state().tower();
+        var entry = settings.entries().get(tower.variantId());
+        if (entry == null || entry.status() != VariantStatus.ACTIVE || entry.definition().zombieCombat() == null
+                || !entry.definition().defenceAvailable() || tower.hp() <= 0 || !catalog.isPublished(settings)) {
+            zombieCombat.untrack(tower.id(), tower.deploymentRevision());
+            return;
+        }
+        if (combatWorld(row) != null && observed(base, row)) {
+            zombieCombat.track(row, settings, entry.definition().zombieCombat());
+        }
+    }
+
+    private void reconcileCombat(UUID tower) {
+        repository.tower(tower).thenAccept(found -> owner(() -> {
+            var row = found.orElse(null);
+            var settings = catalog.current().orElse(null);
+            if (row != null && settings != null && row.state().tower().form() == Form.EXPANDED) {
+                trackCombat(cell(row.state().tower().position()), row, settings);
+            }
+        }));
+    }
+
+    private World combatWorld(TowerSnapshot row) {
+        var tower = row.state().tower();
+        if (closed || tower.form() != Form.EXPANDED || !projected(cell(tower.position()), row)
+                || (moving.contains(tower.id()) && !combatDamage.contains(tower.id()))
+                || pendingBlastReads.contains(tower.id())) return null;
+        var base = tower.position();
+        var world = plugin.getServer().getWorld(base.world());
+        return world != null && available(world, base)
+                && world.getChunkAt(base.x() >> 4, base.z() >> 4).isEntitiesLoaded() ? world : null;
+    }
+
+    private PaperZombieWorld.Inspection inspectCombat(TowerSnapshot row) {
+        var world = combatWorld(row);
+        var settings = catalog.current().orElse(null);
+        if (world == null || settings == null || !catalog.isPublished(settings)) return null;
+        var entry = settings.entries().get(row.state().tower().variantId());
+        if (entry == null || entry.definition().zombieCombat() == null) return null;
+        return new PaperZombieWorld.Inspection(PaperWorldRef.capture(world),
+                combatProjection.controller(row.state().tower(), entry.definition().permission()),
+                intact(world, row, null), PaperCombatProjection.head(row));
+    }
+
+    private boolean authorizeCombat(ZombieCombat.Action action, TowerSnapshot row, Villager proxy, Zombie target) {
+        World world = combatWorld(row);
+        if (world == null || proxy.getWorld() != world || target.getWorld() != world
+                || (action == ZombieCombat.Action.BEAM && moving.contains(row.state().tower().id()))) return false;
+        var tower = row.state().tower();
+        var location = target.getLocation();
+        var targetBlock = new Position(world.getUID(), location.getBlockX(), location.getBlockY(),
+                location.getBlockZ(), tower.position().orientation());
+        var nativeAction = action == ZombieCombat.Action.MELEE
+                ? PaperNativeAccess.Action.DAMAGE : PaperNativeAccess.Action.DEFENCE;
+        var projection = placed.get(cell(tower.position()));
+        var authority = protection.autonomousAccess();
+        return authority != null && available(world, targetBlock)
+                && authority.allowed(nativeAction, row.state(), targetBlock, false)
+                && healthProtection(world, projection.footprint(), row.state(), nativeAction, false, authority)
+                && combatWorld(row) == world && target.getWorld() == world && target.getLocation().equals(location);
+    }
+
+    private CompletableFuture<TowerHealth.DamageResult> combatHit(CatalogService.Snapshot settings,
+            TowerSnapshot row, TowerHealth.Damage hit, TowerHealth.DamageAccess source) {
+        UUID tower = row.state().tower().id();
+        if (!combatDamage.add(tower)) return damageRejected();
+        try {
+            return damage(settings, row, hit, source).whenComplete((result, failure) ->
+                    owner(() -> combatDamage.remove(tower)));
+        } catch (RuntimeException failure) {
+            combatDamage.remove(tower);
+            throw failure;
+        }
     }
 
     /** The source adapter supplies a current, exact non-blast hit and its revocable authorization. */
@@ -362,10 +499,12 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     private TowerHealth.Admission damageAdmission(HealthWork work, TowerSnapshot row, TowerHealth.Admission source) {
-        if (source == null || !healthAllowed(work, row.state(), PaperNativeAccess.Action.DAMAGE, false)
-                || !intact(work.world(), row, null)) return null;
-        CommitPermit permit = source.permit() == null ? work.lifetime()
-                : CommitPermit.allOf(source.permit(), work.lifetime());
+        var authority = protection.autonomousAccess();
+        if (source == null || authority == null || !healthCurrent(work)
+                || !healthProtection(work.world(), work.footprint(), row.state(), PaperNativeAccess.Action.DAMAGE,
+                        false, authority) || !healthCurrent(work) || !intact(work.world(), row, null)) return null;
+        CommitPermit permit = CommitPermit.allOf(work.lifetime(), authority.registrationPermit());
+        if (source.permit() != null) permit = CommitPermit.allOf(permit, source.permit());
         try {
             permit.requireValid();
             return new TowerHealth.Admission(permit);
@@ -402,29 +541,32 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         var tower = defeated.state().tower();
         var entry = settings.entries().get(tower.variantId());
         var template = appearance.apply(tower.variantId());
-        if (entry == null || template == null) return null;
+        var authority = protection.autonomousAccess();
+        if (entry == null || template == null || authority == null) return null;
         return new PaperStructureEffects(new PaperStructureEffects.DefeatAccess() {
             @Override public boolean allowed(StructureLifecycle.Request request, State state, boolean restoring) {
-                return healthAllowed(work, state, PaperNativeAccess.Action.DEFEAT, restoring);
+                return healthCurrent(work) && healthProtection(work.world(), work.footprint(), state,
+                        PaperNativeAccess.Action.DEFEAT, restoring, authority) && healthCurrent(work);
             }
 
             @Override public CommitPermit commitPermit() {
-                return work.lifetime();
+                return CommitPermit.allOf(work.lifetime(), authority.registrationPermit());
             }
         }, layout(tower.position(), entry.definition().geometry(), template.item(), false), false);
     }
 
-    private boolean healthAllowed(HealthWork work, State state, PaperNativeAccess.Action action, boolean restoring) {
-        return healthCurrent(work) && healthProtection(work.world(), work.footprint(), state, action, restoring)
-                && healthCurrent(work);
-    }
-
     private boolean healthProtection(World world, Set<Cell> footprint, State state,
                                      PaperNativeAccess.Action action, boolean restoring) {
+        var authority = protection.autonomousAccess();
+        return authority != null && healthProtection(world, footprint, state, action, restoring, authority);
+    }
+
+    private static boolean healthProtection(World world, Set<Cell> footprint, State state,
+            PaperNativeAccess.Action action, boolean restoring, PaperNamedProtection.AutonomousAccess authority) {
         Position base = state.tower().position();
         for (Cell cell : footprint) {
             var target = new Position(cell.world(), cell.x(), cell.y(), cell.z(), base.orientation());
-            if (!available(world, target) || !protection.allowedAutonomous(action, state, target, restoring)) return false;
+            if (!available(world, target) || !authority.allowed(action, state, target, restoring)) return false;
         }
         return true;
     }
@@ -648,10 +790,16 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private Optional<RepairService.Access> authorizeRepair(OverrideSessions.Session actor,
             CatalogService.Snapshot settings, TowerSnapshot row, Cell base, CommitPermit menu) {
-        // Native incoming damage revokes this menu before mutating HP. There is no
-        // native outgoing attack route; a future router must supply its own idle permit.
-        return access.repairAccess(actor, settings, row, System.currentTimeMillis(), repairProtection(base, row),
-                () -> moving.contains(row.state().tower().id()) ? null : menu);
+        var tower = row.state().tower();
+        var entry = settings.entries().get(tower.variantId());
+        boolean combatConfigured = tower.form() == Form.EXPANDED && entry != null
+                && entry.definition().defenceAvailable() && entry.definition().zombieCombat() != null;
+        return access.repairAccess(actor, settings, row, System.currentTimeMillis(), repairProtection(base, row), () -> {
+            if (moving.contains(tower.id())) return null;
+            if (!combatConfigured) return menu;
+            var idle = zombieCombat.idle(row);
+            return idle == null ? null : CommitPermit.allOf(menu, idle);
+        });
     }
 
     private PaperNativeAccess.PhysicalAccess repairProtection(Cell base, TowerSnapshot row) {
@@ -766,6 +914,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         if (lightWork.containsKey(tower) || pendingBlastReads.contains(tower) || initial.stream().anyMatch(target -> conflict(target, previous))
                 || !moving.add(tower)) return false;
         changing.addAll(initial);
+        if (previous != null) zombieCombat.untrack(previous.tower(), previous.revision());
         repository.tower(tower).whenComplete((found, failure) -> owner(() -> {
             if (failure != null || found.isEmpty()
                     || expected != null && (!found.get().equals(expected) || !catalog.isPublished(settings))) {
@@ -865,6 +1014,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private void publish(Cell base, Placed structure) {
         var old = placed.remove(base);
         if (old != null) {
+            zombieCombat.untrack(old.tower(), old.revision());
+            if (structure == null || structure.form() != Form.EXPANDED) combatProjection.forget(old.tower());
             pendingBlasts.remove(old.tower());
             for (Cell cell : old.footprint()) reserved.remove(cell, old);
             reserved.remove(above(base), old);
@@ -1015,7 +1166,10 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     private void finishMovement(Set<Cell> footprint, UUID tower, Runnable reconcile) {
         finishMovement(changing, moving, footprint, tower, () -> {
             drainBlast(tower);
-            if (!pendingBlastReads.contains(tower)) reconcile.run();
+            if (!pendingBlastReads.contains(tower)) {
+                reconcile.run();
+                reconcileCombat(tower);
+            }
         });
     }
 
@@ -1079,7 +1233,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
 
     private boolean stockEventSettled(Event event) {
         return !protection.usesStockPaper()
-                || PaperStockBlast.finalMutationListener(event.getHandlers().getRegisteredListeners(), this);
+                || PaperEventOrder.finalMutationListener(event.getHandlers().getRegisteredListeners(), this);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -1333,6 +1487,8 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         closed = true;
         repairView.close();
         targetHealth.close();
+        zombieWorld.close();
+        combatDamage.clear();
         healthWork.values().forEach(work -> work.release(plugin));
         healthWork.clear();
         stockBlastCaptures.clear();

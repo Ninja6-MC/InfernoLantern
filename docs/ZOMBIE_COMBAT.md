@@ -1,18 +1,27 @@
 # Ordinary Zombie Combat
 
-Task #19 implements an initial combat service and Paper event adapter. The plugin entry
-point still uses the separate prototype. Native production routing and acceptance remain
-open. The recorded [zombie feasibility run](ZOMBIE_PROTOTYPE.md) applies to the older
-prototype and its specific tested conditions.
+Native catalog gameplay registers the ordinary-zombie combat service for loaded,
+expanded deployments with an explicit per-variant `zombie-combat` policy. The separate
+prototype retains its own opt-in path. The recorded
+[zombie feasibility run](ZOMBIE_PROTOTYPE.md) applies to its original fixture.
 
 ## Eligibility and target ownership
 
-The runtime registers loaded, expanded deployments with an explicit mode, finite positive
-range and damage, and positive attack interval. It supplies a complete bounded index of
-loaded candidate zombies and current world, capability, controller, fluid, component and
-protection decisions. The Paper adapter requires a validated position for a living proxy
-inside the deployed volume. Attack damage must be representable by the native float.
-No gameplay range, damage, interval or default mode is selected here.
+Configure all four `zombie-combat` fields on a Defence-capable variant. Set `mode` to
+`normal`, `retaliation`, or `priority`, `range` to a finite positive distance of at
+most 120 blocks, `damage` to a positive value representable as a native float, and
+`interval-ticks` to a positive integer. The expanded geometry needs at least three
+vertical voxels. The proxy occupies the two manifested cells above its base, with the
+second cell used for the attack-head fluid check. Omitting the section leaves combat
+disabled with no implicit balance settings.
+
+Use `native-catalog.compact-gameplay.protection-mode: stock-paper` on servers that
+explicitly select built-in authorization. It checks the current loaded world, border,
+footprint, components, and native Paper targeting and damage vetoes. Named protection
+uses the configured `PhysicalAccess` service with current autonomous `DEFENCE` at the
+tower and mob cells, `DAMAGE` for incoming melee, and `DEFEAT` for physical compaction.
+Unavailable or ambiguous named authority blocks the action. Paper's event decisions
+still apply. Verify named-provider behavior against the exact deployed build.
 
 Defence can continue while a controller is offline. A known eligibility loss suspends
 Defence while preserving deployment, the controller and both saved switches. The access
@@ -35,7 +44,7 @@ work budget of 256 chunk checks. It loads no chunks.
 | --- | --- |
 | Normal | The zombie retains its ordinary target behavior. Acquisition of the combat proxy is denied. |
 | Retaliation | Permit native `TARGET_ATTACKED_ENTITY` following positive, uncancelled beam damage under the exact lease and current target permission. |
-| Priority | Permit an explicitly authorized target request for the selected zombie when it has no unrelated target. The Paper event can still deny the request. |
+| Priority | Dispatch a Paper target request before assigning the selected zombie's target. Honor cancellation and replacement, recheck current authority, and own the target only after the native setter confirms it. |
 
 Release an owned retaliation or priority target after 200 ticks without a valid native
 melee event. Repeated outgoing beam hits do not postpone that timeout. The released
@@ -43,7 +52,13 @@ zombie is excluded while still reachable, until the next timeout replaces that e
 or a fresh deployment registration begins. Release clears only the exact owned target.
 The owner loop rechecks current target permission and releases the owned target if it is
 lost. If another target is selected, that event revokes the lease while leaving the
-external target alone.
+external target alone. The installed guard must be the last enabled mutating listener
+for target events. When a later mutator makes the order ambiguous, InfernoLantern makes
+its owned proxies untargetable before that listener runs and retires them. The monitor
+also checks the final target against the exact admitted proxy. If a listener in Paper's
+dispatch snapshot supplies a different owned proxy, InfernoLantern retires that proxy
+without editing the event. Unrelated targets remain available, and combat can retry
+the same deployment when the guard is last again.
 
 ## Damage and repair
 
@@ -62,8 +77,10 @@ attempts a twelve-point particle beam. A visual failure does not change the atta
 Incoming melee requires a direct native zombie attack, an exact current lease, owned
 target, current targeting and melee permissions, and a positive pre-shield final damage
 value.
-The shield captures the exact lease at HIGHEST and zeros native proxy damage. MONITOR
-requires an uncancelled event and a still-zero native result. The exact event can deliver
+The shield captures the exact lease after enabled damage mutators at HIGHEST and zeros
+native proxy damage. MONITOR requires an unchanged handler order, an uncancelled event,
+and a still-zero native result. If another mutating listener runs after the shield,
+the native mode cannot prove the pre-shield melee result and leaves tower HP unchanged. The exact event can deliver
 one melee observation. A bounded deployment queue serializes accepted observations.
 An unrelated target replacement closes the native lease to new hits. A hit already
 accepted against the same deployment can settle after fresh protection checks. Deployment
@@ -75,10 +92,10 @@ edits require independent compatibility tests.
 Repair uses a revocable idle permit. Acquiring a lease revokes the previous idle permit,
 and a successful beam records existing attack cooling through the repository. An
 uncertain cooling write suspends combat and keeps deployed repair closed for that identity
-in the current service, including after re-registration. Runtime wiring still needs
-publication and restart handling for these uncertain cases and must coordinate structural
-transitions with outstanding combat work. There is no automatic replay of an already
-emitted world attack.
+in the current service, including after re-registration. The native route restores
+completed cooling receipts on restart. An abrupt stop after confirmed outgoing damage
+and before the cooling write can leave the prior repair deadline. Recovery does not
+replay the world attack. This interval is part of #27 recovery validation.
 
 ## Acceptance boundary
 
