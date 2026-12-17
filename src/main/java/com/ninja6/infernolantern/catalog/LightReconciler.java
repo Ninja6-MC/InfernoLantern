@@ -48,7 +48,10 @@ public final class LightReconciler implements AutoCloseable {
                     if(closed)return null;View view=effects.view(row);if(!view.writeAuthorized()||view.catalogRevision()!=request.catalog().revision())return null;int level=CatalogService.effective(request.catalog(),row,view.world(),view.conditions()).lightLevel();return effects.prepare(row,cell,level);
                 }).thenCompose(prepared->{
                     if(prepared==null)return CompletableFuture.completedFuture(Outcome.REJECTED);
-                    if(!sameCell(cell,prepared.after()))throw new IllegalArgumentException("Light preparation moved a component");
+                    if (!permitsCellUpdate(cell, prepared.after())
+                            || !capture(cell, prepared.after()).equals(prepared.evidence())) {
+                        throw new IllegalArgumentException("Light preparation changed uncovered terrain or component identity");
+                    }
                     if(cell.equals(prepared.after()))return repository.catalog().thenApply(c->CatalogService.decodeStored(c).equals(request.catalog())?Outcome.NO_CHANGE:Outcome.REJECTED);
                     var components=new ArrayList<>(row.state().components());components.replaceAll(c->c.id().equals(cell.id())?prepared.after():c);
                     State after=new State(t,null,components);Intent intent=new Intent(request.operation(),t.id(),row.rowVersion(),t.generation(),t.deploymentRevision(),KIND,after,prepared.evidence());
@@ -119,6 +122,23 @@ public final class LightReconciler implements AutoCloseable {
         int targetX=Math.addExact(p.x(),dx),targetY=Math.addExact(p.y(),geometry.lightY()),targetZ=Math.addExact(p.z(),dz);
         return row.state().components().stream().filter(c->c.kind()==ComponentKind.BLOCK&&c.x()==targetX&&c.y()==targetY&&c.z()==targetZ&&c.world().equals(p.world())).findFirst().orElseThrow(()->new IllegalArgumentException("Declared light voxel missing"));
     }
-    private static boolean sameCell(Component a,Component b){return a.id().equals(b.id())&&a.kind()==b.kind()&&a.world().equals(b.world())&&a.x()==b.x()&&a.y()==b.y()&&a.z()==b.z()&&a.originalState().equals(b.originalState())&&b.entity()==null&&b.entityType()==null;}
+    public static boolean permitsCellUpdate(Component before, Component after) {
+        if (!before.id().equals(after.id()) || before.kind() != ComponentKind.BLOCK || after.kind() != before.kind()
+                || !before.world().equals(after.world()) || before.x() != after.x() || before.y() != after.y()
+                || before.z() != after.z() || after.entity() != null || after.entityType() != null) return false;
+        if (before.originalState().equals(after.originalState())) return true;
+        return before.originalState().equals(before.expectedState()) && openClearanceState(before.originalState())
+                && !after.originalState().equals(after.expectedState())
+                && switch (after.originalState()) {
+                    case "minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:water[level=0]" -> true;
+                    default -> false;
+                };
+    }
+
+    public static Document capture(Component before, Component after) {
+        return before.originalState().equals(after.originalState()) ? CAPTURE
+                : new Document(1, "Owner recaptured exact previously unmodified light terrain "
+                        + after.originalState());
+    }
     @Override public void close(){closed=true;}
 }

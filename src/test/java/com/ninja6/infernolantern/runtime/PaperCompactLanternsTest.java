@@ -16,10 +16,13 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import com.ninja6.infernolantern.structure.PaperStructureEffects.Voxel;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.WorldBorder;
 import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Levelled;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.ClickType;
 import org.junit.jupiter.api.Test;
@@ -35,6 +38,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
@@ -141,15 +145,17 @@ class PaperCompactLanternsTest {
         assertEquals(List.of(base), reconciled);
     }
 
-    @Test void expandControlIsUnavailableWhenProviderDeniesRotatedCell(@TempDir Path temp) throws Exception {
+    @Test void expandControlHonorsRotatedProtectionAndCurrentFluidPolicy(@TempDir Path temp) throws Exception {
         UUID worldId = UUID.randomUUID();
         UUID playerId = UUID.randomUUID();
         var border = proxy(WorldBorder.class, method -> switch (method) {
             case "isInside" -> true;
             default -> throw new AssertionError(method);
         });
+        var material = new AtomicReference<>(Material.AIR);
         var clear = proxy(Block.class, method -> switch (method) {
-            case "isEmpty" -> true;
+            case "isEmpty" -> material.get() == Material.AIR;
+            case "getBlockData" -> terrain(material.get());
             default -> throw new AssertionError(method);
         });
         var world = proxy(World.class, method -> switch (method) {
@@ -204,7 +210,7 @@ class PaperCompactLanternsTest {
             var repository = SqliteRepository.open(temp.resolve("native-controls.db"), 64).get(10, TimeUnit.SECONDS);
             try (var catalog = new CatalogService(repository, scheduler, definition -> {},
                     snapshot -> CompletableFuture.completedFuture(null))) {
-                var settings = catalog.reloadYaml("""
+                String yaml = """
                         schema: 1
                         variants:
                           generic:
@@ -221,7 +227,8 @@ class PaperCompactLanternsTest {
                               light-x: 0
                               light-y: 1
                               light-z: 0
-                        """).get(10, TimeUnit.SECONDS).snapshot();
+                        """;
+                var settings = catalog.reloadYaml(yaml).get(10, TimeUnit.SECONDS).snapshot();
                 sessions.start(List.of(player));
                 var actor = sessions.capture(player);
                 var access = new PaperNativeAccess(sessions, catalog, Logger.getAnonymousLogger());
@@ -235,6 +242,25 @@ class PaperCompactLanternsTest {
                 assertTrue(PaperCompactLanterns.allowsTransitionControl(actor, settings, row, baseCell,
                         Set.of(baseCell), cell -> false, viewer -> true, access, protection));
                 assertTrue(checked.containsAll(Set.of(base, claimed)));
+
+                material.set(Material.WATER);
+                assertTrue(PaperCompactLanterns.allowsTransitionControl(actor, settings, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
+                material.set(Material.LAVA);
+                assertFalse(PaperCompactLanterns.allowsTransitionControl(actor, settings, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
+
+                var inverted = catalog.reloadYaml(yaml.replace("    light-level: 15",
+                        "    light-level: 15\n    fluids: {water: {expand: false}, lava: {expand: true}}"))
+                        .get(10, TimeUnit.SECONDS).snapshot();
+                assertTrue(PaperCompactLanterns.allowsTransitionControl(actor, inverted, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
+                material.set(Material.WATER);
+                assertFalse(PaperCompactLanterns.allowsTransitionControl(actor, inverted, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
+                material.set(Material.STONE);
+                assertFalse(PaperCompactLanterns.allowsTransitionControl(actor, inverted, row, baseCell,
+                        Set.of(baseCell), cell -> false, viewer -> true, access, protection));
             } finally {
                 repository.closeAsync().get(10, TimeUnit.SECONDS);
             }
@@ -246,6 +272,35 @@ class PaperCompactLanternsTest {
     private static <T> T proxy(Class<T> type, Function<String, Object> answer) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
                 (proxy, method, args) -> answer.apply(method.getName())));
+    }
+
+    @Test void ambientFluidCanChangeInClearanceButOwnedComponentsStillRequireExactTerrain() {
+        UUID world = UUID.randomUUID();
+        var head = new Component("head", ComponentKind.BLOCK, world, 4, 72, 4, "minecraft:air",
+                "minecraft:air", null, null);
+        var litHead = new Component("head", ComponentKind.BLOCK, world, 4, 72, 4, "minecraft:air",
+                "minecraft:light[level=5,waterlogged=false]", null, null);
+        assertTrue(PaperCompactLanterns.matchesTerrain(head, terrain(Material.AIR)));
+        assertTrue(PaperCompactLanterns.matchesTerrain(head, terrain(Material.WATER)));
+        assertTrue(PaperCompactLanterns.matchesTerrain(head, terrain(Material.LAVA)));
+        assertFalse(PaperCompactLanterns.matchesTerrain(head, terrain(Material.STONE)));
+        assertFalse(PaperCompactLanterns.matchesTerrain(litHead, terrain(Material.WATER)));
+        var owned = proxy(BlockData.class, method -> {
+            if (method.equals("getAsString")) return litHead.expectedState();
+            throw new AssertionError(method);
+        });
+        assertTrue(PaperCompactLanterns.matchesTerrain(litHead, owned));
+    }
+
+    private static BlockData terrain(Material material) {
+        var type = material == Material.WATER || material == Material.LAVA ? Levelled.class : BlockData.class;
+        return proxy(type, method -> switch (method) {
+            case "getMaterial" -> material;
+            case "getLevel" -> 4;
+            case "getAsString" -> material == Material.WATER ? "minecraft:water[level=4]"
+                    : material == Material.LAVA ? "minecraft:lava[level=4]" : material.getKey().toString();
+            default -> throw new AssertionError(method);
+        });
     }
 
     @Test void nonSquareClearanceRotatesAroundTheUnchangedBase() {

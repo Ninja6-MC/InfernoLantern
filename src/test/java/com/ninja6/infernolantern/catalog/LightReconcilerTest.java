@@ -34,6 +34,45 @@ class LightReconcilerTest {
         UUID operation=UUID.randomUUID();Operation pending=get(repository.beginCatalogIntent(new Intent(operation,row.state().tower().id(),row.rowVersion(),2,1,"synthetic-water",new State(row.state().tower(),null,components),new Document(1,"synthetic source-water ownership")),snapshot.revision()));pending=get(repository.advanceOperation(operation,0,Phase.INTENT,Phase.EFFECTS_APPLIED,"synthetic verified"));get(repository.completeOperation(operation,pending.rowVersion(),"synthetic verified"));row=get(repository.tower(row.state().tower().id())).orElseThrow();world.actual=FakeWorld.data("minecraft:water[level=0]");
         level(7);assertEquals(LightReconciler.Outcome.COMMITTED,run());assertEquals("minecraft:light[level=7,waterlogged=true]",world.actual.getAsString());snapshot=get(catalog.reload(config(Map.of()))).snapshot();assertEquals(LightReconciler.Outcome.COMMITTED,run());assertEquals("minecraft:water[level=0]",world.actual.getAsString());assertTrue(row.state().tower().light());
     }
+    @Test void freshSourceCanBeCapturedInClearanceAndRestoredExactly() throws Exception {
+        world.actual = FakeWorld.data("minecraft:water[level=0]");
+        assertEquals(LightReconciler.Outcome.COMMITTED, run());
+        assertEquals("minecraft:light[level=15,waterlogged=true]", world.actual.getAsString());
+        var cell = LightReconciler.lightCell(row, snapshot.entries().get("test").definition().geometry());
+        assertEquals("minecraft:water[level=0]", cell.originalState());
+
+        level(0);
+        assertEquals(LightReconciler.Outcome.COMMITTED, run());
+        assertEquals("minecraft:water[level=0]", world.actual.getAsString());
+
+        world.actual = FakeWorld.data("minecraft:air");
+        level(8);
+        assertEquals(LightReconciler.Outcome.COMMITTED, run());
+        assertEquals("minecraft:light[level=8,waterlogged=false]", world.actual.getAsString());
+        level(0);
+        assertEquals(LightReconciler.Outcome.COMMITTED, run());
+        assertEquals("minecraft:air", world.actual.getAsString());
+    }
+
+    @Test void recapturedBaselineIsExactAndNeverRebasesOwnedOrSolidTerrain() throws Exception {
+        world.actual = FakeWorld.data("minecraft:stone");
+        assertEquals(LightReconciler.Outcome.REJECTED, run());
+        assertEquals(0, world.writes);
+
+        world.actual = FakeWorld.data("minecraft:water[level=0]");
+        world.failNext = true;
+        assertEquals(LightReconciler.Outcome.ROLLED_BACK, run());
+        assertEquals("minecraft:water[level=0]", world.actual.getAsString());
+
+        assertEquals(LightReconciler.Outcome.COMMITTED, run());
+        world.actual = FakeWorld.data("minecraft:air");
+        level(8);
+        int priorWrites = world.writes;
+        assertEquals(LightReconciler.Outcome.REJECTED, run());
+        assertEquals(priorWrites, world.writes);
+        assertEquals("minecraft:air", world.actual.getAsString());
+    }
+
     @Test void capabilityDisableTurnsOffOwnedLightWithoutChangingPlayerChoice()throws Exception{
         assertEquals(LightReconciler.Outcome.COMMITTED,run());var v=variant();v.put("capabilities",Map.of("light",false));snapshot=get(catalog.reload(config(Map.of("test",v)))).snapshot();assertEquals(LightReconciler.Outcome.COMMITTED,run());assertEquals(0,FakeWorld.level(world.actual));assertTrue(row.state().tower().light());assertTrue(row.state().tower().defence());
     }

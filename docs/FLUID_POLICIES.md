@@ -30,6 +30,11 @@ current native authorization.
   obstruction, even when water is allowed. Unsupported layouts reject before staging or changing
   blocks. A dry replacement cannot introduce water or lava.
 
+The native compact and expanded collision base is an iron block. It cannot waterlog, so placing
+it into source water rejects even with `water.place: true`. The flag controls fluid eligibility
+and every physical replacement must also support the original fluid. Open water and enabled lava
+can remain in the rest of the expanded clearance.
+
 Changing fluid state in the target clearance after preparation requires a fresh request. In
 particular, a flow becoming source water is a distinct observation and does not silently authorize
 the previously prepared snapshot. The adapter checks exact state before writing. Compaction can
@@ -48,6 +53,17 @@ A missing or stale proof, unloaded world, or unsupported fluid representation le
 unavailable. The current surface is observed at attack admission; the bounded owner loop releases
 its target and proxy when it discovers disallowed submersion. This preserves the player's saved
 Defence preference for when the current conditions allow operation again.
+
+Natural flow and fluid-level changes can update a committed, unchanged clearance voxel while it
+contains air or open fluid. That includes the attack-head voxel when it is unmodified. Owned blocks
+and cells involved in a transition or light write remain protected. Cross-fluid replacement,
+solid formations, direct bucket edits and piston movement remain guarded throughout the
+reservation. A drain vetoed by a temporary hold is retried once on release through Paper's
+ordinary fluid tick, if the exact fluid is still loaded and the cell can change.
+
+A light can capture current dry terrain or source water in a previously unmodified voxel.
+Its receipt records the exact terrain to restore. Flowing fluid and solid replacements are
+ineligible, and an existing owned light still requires its exact stored block.
 
 ## Piston movement and compact hits
 
@@ -84,6 +100,8 @@ external edits in place. Recovery uses the existing journal and exact evidence g
 Dropped-item fire and lava survival and despawn behavior keep their separate settings. They are
 independent of placement and expansion permissions.
 
-Local Paper API tests exercise these owner-thread decisions and exact writes. Native structure
-routing and acceptance for fluid propagation, light physics, attack-head occupancy, and piston
-event ordering remain open under #21.
+The startup guard holds exact pending cells. The live routes protect committed and changing
+reservations before executing structure effects. Startup rechecks owned terrain exactly and
+accepts ambient fluid changes in current, unchanged clearance without rewriting the saved
+manifest. Live Paper acceptance for propagation, light physics, attack-head occupancy and
+piston event ordering remains open under #21.

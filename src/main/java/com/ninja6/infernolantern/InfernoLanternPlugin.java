@@ -58,6 +58,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     private PaperPortableStartup custodyStartup;
     private CompactSettings compactSettings;
     private PaperHeldReservationGuard nativeHeldGuard;
+    private PaperFluidGuard nativeHeldFluids;
     private PaperItemFreeze nativeFreeze;
     private JavaPackConfig javaPackConfig;
     private String javaPackStatus = "disabled";
@@ -92,7 +93,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         var heldGuard = new PaperHeldReservationGuard();
         nativeHeldGuard = heldGuard;
         getServer().getPluginManager().registerEvents(heldGuard, this);
-        getServer().getPluginManager().registerEvents(new PaperFluidGuard(heldGuard::reserved), this);
+        nativeHeldFluids = new PaperFluidGuard(heldGuard::reserved, cell -> false, heldGuard::reserved);
+        getServer().getPluginManager().registerEvents(nativeHeldFluids, this);
         getServer().getPluginManager().registerEvents(new PaperPistonGuard(heldGuard::reserved), this);
         if (compactSettings != null) {
             custodyStartup = new PaperPortableStartup(this, heldGuard, compactSettings.groundPolicy());
@@ -113,7 +115,11 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         catalogDispatch = dispatch;
         nativeCatalog = new NativeCatalogRuntime(directory, cleanup, catalogIo, nativeScheduler,
                 javaPackConfig != null && javaPackConfig.localOverride(),
-                cells -> dispatch.check(() -> heldGuard.publish(cells)), custodyStartup);
+                cells -> dispatch.check(() -> {
+                    boolean published = heldGuard.publish(cells);
+                    if (published) retryStartupFluidTicks();
+                    return published;
+                }), custodyStartup);
         nativeCatalog.startup().thenAccept(result -> dispatch.check(() -> {
             updateJavaPacks(result);
             if (result != NativeCatalogRuntime.Result.PUBLISHED) {
@@ -193,7 +199,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             gameplay.start(resumed, startup).whenComplete((ready, failure) -> dispatch.check(() -> {
                 startup.close();
                 if (failure == null && Boolean.TRUE.equals(ready)) {
-                    if (worldCustody) guard.publish(Set.of());
+                    if (worldCustody && guard.publish(Set.of())) retryStartupFluidTicks();
                 } else {
                     gameplay.close();
                     gameplay = null;
@@ -209,6 +215,11 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             gameplay = null;
             getLogger().warning("Native compact gameplay could not start.");
         }
+    }
+
+    private void retryStartupFluidTicks() {
+        var fluids = nativeHeldFluids;
+        getServer().getScheduler().runTask(this, () -> fluids.retryReleased(getServer()::getWorld));
     }
 
     private void holdCompactStartup() {
@@ -373,6 +384,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         if (prototype != null) prototype.close();
         nativeCatalog = null;
         nativeHeldGuard = null;
+        nativeHeldFluids = null;
         catalogDispatch = null;
         nativeScheduler = null;
         catalogIo = null;
