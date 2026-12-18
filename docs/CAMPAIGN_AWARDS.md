@@ -108,7 +108,9 @@ awards unavailable.
 For stores with multiple award items, startup checks each settled identity in its
 saved slot or its recorded world position. It retains recipient login fences and
 verified world chunks until the gameplay owner registers all matched placements
-and drops. A receipt with an unresolved delivery holds the store for inspection.
+and drops. When towers reused a cell, the last verified release supplies its
+exact restored terrain. Conflicting historical releases without an authoritative
+order and receipts with unresolved delivery hold the store for inspection.
 
 Native configuration and fresh award registration accept one item in one award
 receipt. Configuring additional native awards requires recovery for interrupted

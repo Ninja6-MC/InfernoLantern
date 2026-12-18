@@ -58,7 +58,7 @@ public final class NativePortableCustody {
     private static final Set<String> EXPANDED_TRANSITIONS =
             Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT);
     private static final String NO_WRITE = "Dormant award identity retained";
-    private static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
+    static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
     static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
     static final String ITEM_PICKUP = "item-pickup";
     static final String PICKUP_INTENT = "Native pickup recorded before effect admission";
@@ -128,8 +128,9 @@ public final class NativePortableCustody {
     public interface Witness {
         boolean matches(Checkpoint checkpoint) throws Exception;
 
-        /** Verify all saved slots under one retained startup fence. */
-        default boolean matchesSettledAwards(List<Checkpoint> checkpoints) throws Exception { return false; }
+        /** Verify the saved slots and authoritative shared terrain under one retained startup fence. */
+        default boolean matchesSettledAwards(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain)
+                throws Exception { return false; }
 
         default boolean recheckInterruptedPickup(Checkpoint checkpoint) throws Exception { return false; }
 
@@ -146,8 +147,10 @@ public final class NativePortableCustody {
         try {
             byte[] before = fingerprint(file);
             if (!pendingRecovery && hasMultipleAwardItems(connection)) {
-                var checkpoints = readSettledAwards(connection);
-                if (witness.matchesSettledAwards(checkpoints) && Arrays.equals(before, fingerprint(file))) {
+                var cohort = readSettledAwards(connection);
+                var checkpoints = cohort.checkpoints();
+                if (witness.matchesSettledAwards(checkpoints, cohort.restoredTerrain())
+                        && Arrays.equals(before, fingerprint(file))) {
                     boolean worldCustody = checkpoints.stream().anyMatch(checkpoint -> hasWorldCustody(checkpoint)
                             || !checkpoint.cycles().isEmpty() || !checkpoint.rollbacks().isEmpty());
                     return Optional.of(new Match(null, worldCustody));
@@ -473,10 +476,13 @@ public final class NativePortableCustody {
     }
 
     /** Project each custody history under the same validated native database snapshot. */
-    private static List<Checkpoint> readSettledAwards(Connection connection) throws Exception {
+    private record SettledAwards(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain) {}
+
+    private static SettledAwards readSettledAwards(Connection connection) throws Exception {
         verifyManagedVariants(connection);
         var actualReservations = NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new);
         var expectedReservations = new HashSet<Cell>();
+        var currentTerrain = new HashSet<Cell>();
 
         var checkpoints = new ArrayList<Checkpoint>();
         var allocated = new HashSet<UUID>();
@@ -503,6 +509,12 @@ public final class NativePortableCustody {
                         require(occupiedSlots.add(new SavedSlot(checkpoint.holder(), checkpoint.slot())));
                     for (Cell cell : settledReservations(checkpoint))
                         require(expectedReservations.add(cell));
+                    if (checkpoint.placed() != null) {
+                        for (var component : checkpoint.tower().state().components()) {
+                            if (component.kind() == ComponentKind.BLOCK)
+                                currentTerrain.add(new Cell(component.world(), component.x(), component.y(), component.z()));
+                        }
+                    }
                     checkpoints.add(checkpoint);
                     cancellations = Math.addExact(cancellations, verified.cancellations());
                 }
@@ -520,7 +532,7 @@ public final class NativePortableCustody {
             while (rows.next()) require(allocated.remove(uuid(rows, "id")));
         }
         require(allocated.isEmpty() && actualReservations.equals(expectedReservations));
-        return List.copyOf(checkpoints);
+        return new SettledAwards(List.copyOf(checkpoints), TerrainSettlement.finalRestorations(connection, currentTerrain));
     }
 
     private record SavedSlot(UUID holder, int slot) {}
@@ -1088,7 +1100,7 @@ public final class NativePortableCustody {
     private static final Pattern STRUCTURE_POLICY = Pattern.compile(
             ", policy=Policy\\[revision=[0-9]+, expansionPercent=([^,]+), cooldownMillis=([0-9]+), now=([0-9]+), explicitOverride=(true|false)\\]\\]");
 
-    private static Operation provisionalExit(Operation op, RecoveryEnvelope.Context context, boolean complete)
+    static Operation provisionalExit(Operation op, RecoveryEnvelope.Context context, boolean complete)
             throws IOException {
         if (!timedStructureExit(op.intent().kind()) || !complete) return op;
         var intent = op.intent();

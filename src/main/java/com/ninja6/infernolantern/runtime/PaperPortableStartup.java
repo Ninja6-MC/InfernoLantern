@@ -64,6 +64,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private final Map<Anchor, Chunk> retainedTickets = new LinkedHashMap<>();
     private final Set<Cell> guardedCells = new HashSet<>();
     private volatile Map<Cell, UUID> currentCohortCells = Map.of();
+    private volatile Map<Cell, String> cohortRestorations = Map.of();
     private volatile boolean cohort;
 
     public PaperPortableStartup(JavaPlugin plugin, PaperHeldReservationGuard guard, GroundPolicy groundPolicy) {
@@ -75,9 +76,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private record Expected(Path holderFile, ResourceBytes item, Path destinationFile) {}
     private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected, String remainderHash) {}
     private record CheckedChunk(Chunk chunk, List<Footprint> footprints, Placed placement, State current, Ground drop,
-                                Set<Cell> otherCurrentCells) {
+                                Set<Cell> otherCurrentCells, Map<Cell, String> restoredTerrain) {
         boolean matches(ResourceBytes stack, GroundPolicy groundPolicy) {
-            return matchesFootprints(footprints, placement, current, drop, stack, chunk, groundPolicy, otherCurrentCells);
+            return matchesFootprints(footprints, placement, current, drop, stack, chunk, groundPolicy, otherCurrentCells, restoredTerrain);
         }
     }
     private record Active(CheckedChunk current, List<CheckedChunk> pinned, ResourceBytes stack, boolean recovering,
@@ -109,7 +110,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     @Override
-    public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints) throws Exception {
+    public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints,
+            Map<Cell, String> restoredTerrain) throws Exception {
         if (closed) return false;
         var holders = new HashSet<UUID>();
         var current = new HashMap<Cell, UUID>();
@@ -127,6 +129,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         }
         fencedPlayers = Set.copyOf(holders);
         currentCohortCells = Map.copyOf(current);
+        cohortRestorations = restoredTerrain;
         cohort = true;
         for (var checkpoint : checkpoints) {
             Expected expected = awaitOwner(() -> inspect(checkpoint));
@@ -328,7 +331,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                     boolean currentEntry = entry.getKey().equals(current);
                     var checked = new CheckedChunk(chunks.get(entry.getKey()).join(), List.copyOf(entry.getValue()),
                             currentEntry ? placed : null, currentEntry && placed != null ? checkpoint.tower().state() : null,
-                            currentEntry ? drop : null, otherCells);
+                            currentEntry ? drop : null, otherCells, cohortRestorations);
                     if (!checked.matches(stack, groundPolicy)) return null;
                     if (currentEntry) currentChunk = checked;
                     if (currentEntry || retainHistory) verified.add(checked);
@@ -453,11 +456,12 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     static boolean restored(List<Footprint> footprints, Chunk chunk) {
-        return matchesFootprints(footprints, null, null, null, null, chunk, GroundPolicy.DEFAULT, Set.of());
+        return matchesFootprints(footprints, null, null, null, null, chunk, GroundPolicy.DEFAULT, Set.of(), Map.of());
     }
 
-    private static boolean matchesFootprints(List<Footprint> footprints, Placed placed, State current, Ground drop,
-                                             ResourceBytes stack, Chunk chunk, GroundPolicy groundPolicy, Set<Cell> otherCurrentCells) {
+    static boolean matchesFootprints(List<Footprint> footprints, Placed placed, State current, Ground drop,
+                                             ResourceBytes stack, Chunk chunk, GroundPolicy groundPolicy, Set<Cell> otherCurrentCells,
+                                             Map<Cell, String> restoredTerrain) {
         if (chunk == null || !chunk.isLoaded()) return false;
         var anchor = new Anchor(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
         var terrain = new LinkedHashMap<Cell, String>();
@@ -477,7 +481,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 if (changedBlock(component)) {
                     var cell = new Cell(component.world(), component.x(), component.y(), component.z());
                     // The current owner of a shared historical cell proves its own terrain.
-                    if (!otherCurrentCells.contains(cell)) terrain.put(cell, component.originalState());
+                    if (!otherCurrentCells.contains(cell)) {
+                        terrain.put(cell, restoredTerrain.getOrDefault(cell, component.originalState()));
+                    }
                 } else if (component.kind() == ComponentKind.ENTITY) {
                     removed.add(component.entity());
                 }
@@ -607,6 +613,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         retainedTickets.clear();
         guardedCells.clear();
         currentCohortCells = Map.of();
+        cohortRestorations = Map.of();
         HandlerList.unregisterAll(this);
     }
 }

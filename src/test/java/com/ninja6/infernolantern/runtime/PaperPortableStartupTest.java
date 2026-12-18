@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.runtime;
 
+import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import org.bukkit.Chunk;
 import org.bukkit.Server;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -60,6 +62,23 @@ class PaperPortableStartupTest {
         for (var leftover : List.of(firstVisual, secondVisual, firstDrop, secondDrop)) {
             assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:cave_air", entity(leftover))));
         }
+    }
+
+    @Test
+    void orderedSharedRestorationReplacesOldBaselineButStillRejectsStaleEntities() {
+        UUID world = UUID.randomUUID();
+        UUID visual = UUID.randomUUID();
+        var historical = placed(world, UUID.randomUUID(), visual, "minecraft:air");
+        var base = historical.tower().position();
+        var cell = new Cell(world, base.x(), base.y(), base.z());
+        var footprints = List.of(new PaperPortableStartup.Footprint(2, historical, null));
+        var ordered = Map.of(cell, "minecraft:cave_air");
+        assertTrue(PaperPortableStartup.matchesFootprints(footprints, null, null, null, null,
+                chunk(world, "minecraft:cave_air"), GroundPolicy.DEFAULT, Set.of(), ordered));
+        assertFalse(PaperPortableStartup.matchesFootprints(footprints, null, null, null, null,
+                chunk(world, "minecraft:air"), GroundPolicy.DEFAULT, Set.of(), ordered));
+        assertFalse(PaperPortableStartup.matchesFootprints(footprints, null, null, null, null,
+                chunk(world, "minecraft:cave_air", entity(visual)), GroundPolicy.DEFAULT, Set.of(), ordered));
     }
 
     @Test
