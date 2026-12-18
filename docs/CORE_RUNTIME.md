@@ -227,8 +227,12 @@ never changed may be edited. Where cycles reuse a cell, the newest applicable
 record sets the expected block state. A pending award can reopen
 for retry if delivery never began or every
 attempt was cancelled before writing to inventory. A compensated placement
-records the exact slot where the lantern was restored. Startup checks that
-slot when it is the latest custody record, the restored footprint, and the
+records the exact slot where the lantern was restored. A structurally matched
+interrupted initial award reopens with its item fence intact. Repeating the award
+command can settle the exact staged, active, or uncommitted empty slot on the
+recipient's current connection. An unproved committed receipt stays held.
+For a compensated placement, startup checks the recorded slot
+when it is the latest custody record, the restored footprint, and the
 absence of the staged visual.
 
 The 20-record physical custody inspection bound includes up to 16 compensated

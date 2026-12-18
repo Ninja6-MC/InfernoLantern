@@ -121,6 +121,30 @@ public final class CampaignAwards implements AutoCloseable {
                 .thenCompose(confirmed -> confirmed ? latest(prior) : CompletableFuture.completedFuture(result));
     }
 
+    public CompletableFuture<Result> recover(Result result,
+            Function<CampaignDelivery.Recovery, CompletableFuture<Boolean>> witness) {
+        if (result.stop() != Stop.REVIEW) return CompletableFuture.completedFuture(result);
+        CampaignProgress prior = result.progress();
+        if (prior.award().status() != AwardStatus.PENDING || prior.operation() == null)
+            return CompletableFuture.completedFuture(result);
+        return repository.pendingCampaignRecovery(prior.award().id()).thenCompose(expected -> expected
+                .filter(value -> prior.operation().equals(value.delivery().operation()))
+                .map(witness)
+                .orElseGet(() -> CompletableFuture.completedFuture(false)))
+                .thenCompose(recovered -> recovered ? latest(prior) : CompletableFuture.completedFuture(result));
+    }
+
+    CompletableFuture<CampaignProgress> recoverEmpty(CampaignDelivery.RecoveryEvidence evidence, CommitPermit witness) {
+        return repository.recoverEmptyCampaignDelivery(evidence, CommitPermit.allOf(lifetime, witness));
+    }
+
+    CompletableFuture<CampaignDelivery.AwaitingSave> recoverStage(CampaignDelivery.RecoveryEvidence evidence,
+            CommitPermit witness) {
+        var current = catalog.current().orElse(null);
+        if (!published(current)) return CompletableFuture.failedFuture(new IllegalStateException("Campaign catalog unavailable"));
+        return repository.recoverStagedCampaignDelivery(evidence, current.revision(), CommitPermit.allOf(lifetime, witness));
+    }
+
     private CompletableFuture<Result> deliver(CampaignProgress progress) {
         if(progress.operation()!=null)return done(Stop.REVIEW,progress);
         if(progress.award().status()==AwardStatus.DELIVERED)return done(Stop.DELIVERED,progress);

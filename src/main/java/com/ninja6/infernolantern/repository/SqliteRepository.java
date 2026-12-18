@@ -1441,7 +1441,7 @@ public final class SqliteRepository {
             require(current.award().status()==AwardStatus.PENDING&&loadCatalog().revision()==catalogRevision,
                     "Campaign paused or catalog changed");
             Operation op=campaignIntent(proof,Phase.EFFECTS_APPLIED,"Exact unavailable inventory item verified");
-            return finishOperation(proof.operation(),op.rowVersion(),"Database committed before slot activation",false,false,
+            return finishOperation(proof.operation(),op.rowVersion(),AWARD_COMMITTED,false,false,
                     catalogRevision,false,null);
         },Objects.requireNonNull(permit)));
     }
@@ -1458,6 +1458,97 @@ public final class SqliteRepository {
             bumpCampaignAward(current);
             return loadCampaign(proof.award());
         }));
+    }
+
+    private static final String AWARD_COMMITTED = "Database committed before slot activation";
+    private static final String AWARD_UNCERTAIN = "Inventory evidence uncertain; no replay or replacement";
+    private static final String AWARD_EMPTY_RECOVERY = "Matched empty award slot without the identity in player checkpoint ";
+    private static final String AWARD_STAGED_RECOVERY = "Committed exact staged award matched in player checkpoint ";
+
+    static boolean recoveredEmptyAward(String evidence) {
+        return campaignCheckpoint(evidence, AWARD_EMPTY_RECOVERY);
+    }
+
+    private static boolean campaignCheckpoint(String evidence, String prefix) {
+        return evidence.startsWith(prefix) && evidence.substring(prefix.length()).matches("[0-9a-f]{64}");
+    }
+
+    static boolean recoverableAwardOperation(Operation operation) {
+        return CampaignDelivery.KIND.equals(operation.intent().kind()) && switch (operation.phase()) {
+            case INTENT -> operation.rowVersion() == 0 && "Intent recorded; world effects unverified".equals(operation.evidence());
+            case RECONCILING -> operation.rowVersion() == 1 && AWARD_UNCERTAIN.equals(operation.evidence());
+            case COMPLETE -> operation.rowVersion() == 2 && AWARD_COMMITTED.equals(operation.evidence())
+                    || (operation.rowVersion() == 2 || operation.rowVersion() == 3)
+                            && campaignCheckpoint(operation.evidence(), AWARD_STAGED_RECOVERY);
+            default -> false;
+        };
+    }
+
+    public CompletableFuture<Optional<CampaignDelivery.Recovery>> pendingCampaignRecovery(UUID award) {
+        Objects.requireNonNull(award);
+        return submit(() -> snapshot(() -> Optional.ofNullable(pendingCampaignRecovery(loadCampaign(award)))));
+    }
+
+    private CampaignDelivery.Recovery pendingCampaignRecovery(CampaignProgress progress) throws Exception {
+        if (progress == null || progress.operation() == null || progress.award().status() != AwardStatus.PENDING) return null;
+        var operation = loadOperation(progress.operation());
+        require(recoverableAwardOperation(operation), "Unrecognized campaign recovery phase");
+        var delivery = CampaignDelivery.decode(operation.intent().effects());
+        boolean committed = operation.phase() == Phase.COMPLETE;
+        long version = Math.addExact(operation.intent().expectedRowVersion(), committed ? 2 : 1);
+        var expected = new TowerSnapshot(committed ? operation.intent().after() : operation.before(),
+                version, committed ? null : operation.intent().id());
+        require(expected.equals(loadTower(delivery.tower())), "Campaign recovery custody changed");
+        return new CampaignDelivery.Recovery(delivery, operation.phase(), operation.rowVersion(), version,
+                progress.award().variantId());
+    }
+
+    /** Reuse the original dormant identity after a proved absent, uncommitted delivery. */
+    public CompletableFuture<CampaignProgress> recoverEmptyCampaignDelivery(CampaignDelivery.RecoveryEvidence evidence,
+            CommitPermit permit) {
+        Objects.requireNonNull(evidence);
+        return submit(() -> transaction(() -> {
+            var expected = evidence.expected();
+            var proof = expected.delivery();
+            var current = requireCampaignDelivery(proof);
+            require(evidence.savedItem().size() == 0 && expected.phase() != Phase.COMPLETE
+                    && expected.equals(pendingCampaignRecovery(current)), "Current empty campaign checkpoint required");
+            var operation = loadOperation(proof.operation());
+            if (operation.phase() == Phase.INTENT)
+                operation = campaignIntent(proof, Phase.RECONCILING, "Exact saved award item absence verified");
+            finishOperation(proof.operation(), operation.rowVersion(), AWARD_EMPTY_RECOVERY + evidence.checkpointSha256(),
+                    true, false, -1, false, null);
+            require(update("UPDATE campaign_progress SET operation_id=NULL WHERE award_id=? AND operation_id=?",
+                    proof.award(), proof.operation()) == 1, "Recovered campaign cancellation lost");
+            bumpCampaignAward(current);
+            return loadCampaign(proof.award());
+        }, Objects.requireNonNull(permit)));
+    }
+
+    /** Validate the exact saved stage before the caller may replace that same stage in place. */
+    public CompletableFuture<CampaignDelivery.AwaitingSave> recoverStagedCampaignDelivery(
+            CampaignDelivery.RecoveryEvidence evidence, long catalogRevision, CommitPermit permit) {
+        Objects.requireNonNull(evidence);
+        return submit(() -> transaction(() -> {
+            var expected = evidence.expected();
+            var proof = expected.delivery();
+            var current = requireCampaignDelivery(proof);
+            require(expected.equals(pendingCampaignRecovery(current)) && evidence.savedItem().equals(proof.staged())
+                    && loadCatalog().revision() == catalogRevision, "Current staged campaign checkpoint required");
+            var variant = loadVariant(expected.variant());
+            require(variant != null && variant.status() == VariantStatus.ACTIVE && catalogManaged(variant.id()),
+                    "Campaign variant is unavailable");
+            if (expected.phase() != Phase.COMPLETE) {
+                require(update("UPDATE operations SET phase='EFFECTS_APPLIED',row_version=?,evidence=? "
+                                + "WHERE id=? AND row_version=? AND phase=?", next(expected.operationVersion()),
+                        "Exact unavailable item in matched player checkpoint " + evidence.checkpointSha256(),
+                        proof.operation(), expected.operationVersion(), expected.phase().name()) == 1,
+                        "Recovered campaign stage CAS lost");
+                finishOperation(proof.operation(), next(expected.operationVersion()), AWARD_STAGED_RECOVERY + evidence.checkpointSha256(),
+                        false, false, catalogRevision, false, null);
+            }
+            return awaitingCampaignSave(current);
+        }, Objects.requireNonNull(permit)));
     }
 
     /** Exact expectation for a trusted save witness; reading it grants no effect ownership. */

@@ -83,7 +83,7 @@ public final class PaperAwardSaveWitness {
 
     /**
      * Request Paper's normal save on the owner, then independently read and sync the exact artifact off-owner.
-     * The caller may refresh the event fence only after this future completes.
+     * A successful acknowledgment releases only this exact delivery's fence.
      */
     public CompletableFuture<Boolean> acknowledge(CampaignAwards awards, CampaignDelivery.AwaitingSave expected) {
         CampaignDelivery delivery = expected.delivery();
@@ -93,7 +93,7 @@ public final class PaperAwardSaveWitness {
                     return CompletableFuture.completedFuture(attempt)
                             .thenApplyAsync(value -> observe(value, delivery), io)
                             .thenComposeAsync(saved -> acknowledge(awards, expected, attempt, saved), owner)
-                            .whenCompleteAsync((result, failure) -> fence.disarmSaveWitness(delivery, attempt.fencePermit()), owner);
+                            .whenCompleteAsync((result, failure) -> fence.finishSaveWitness(delivery, attempt.fencePermit(), failure == null && Boolean.TRUE.equals(result)), owner);
                 });
     }
 
@@ -111,7 +111,7 @@ public final class PaperAwardSaveWitness {
             player.saveData();
             return new Attempt(player, session, world, file, permit);
         } catch (RuntimeException failure) {
-            fence.disarmSaveWitness(delivery, permit);
+            fence.finishSaveWitness(delivery, permit, false);
             throw failure;
         }
     }
@@ -168,6 +168,12 @@ public final class PaperAwardSaveWitness {
     public static boolean matchesSavedSlot(Path file, UUID player, int slot, ResourceBytes expected) {
         Checkpoint saved = observe(file, player, slot, false);
         return saved != null && matches(saved, expected);
+    }
+
+    static Optional<SlotCheckpoint> syncAwardRecoverySlot(Path file, CampaignDelivery delivery, ResourceBytes bytes) {
+        boolean empty = bytes.size() == 0;
+        var saved = observe(file, delivery.recipient(), delivery.slot(), true, !empty, empty ? delivery.tower() : null);
+        return matchStorageSlot(saved, bytes);
     }
 
     /** Sync and prove a counted storage slot. Zero expected bytes require an absent slot in a valid save. */
