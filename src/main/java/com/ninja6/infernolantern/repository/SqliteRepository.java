@@ -207,15 +207,11 @@ public final class SqliteRepository {
                     var verified=NativePortableCustody.match(file,inspection,portableWitness,pending);
                     if(verified.isPresent()){
                         var checkpoint=verified.get().checkpoint();
-                        if(verified.get().initialAwardsMatched()){
-                            validateStoredRows();
-                            hold=new NativeStartupHold(NativeStartupHold.Reason.SETTLED_AWARD_SLOTS_MATCHED);
-                        }else if(checkpoint!=null&&checkpoint.interruptedRepair()!=null&&checkpoint.interruptedRepair().debitObserved()){
+                        if(checkpoint!=null&&checkpoint.interruptedRepair()!=null&&checkpoint.interruptedRepair().debitObserved()){
                             // A matching remainder cannot prove final authorization. Keep the immutable hold.
                             hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
                         }else{
-                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null
-                                    ||!checkpoint.expandedHistory().isEmpty());
+                            resumedWorldCustody=verified.get().worldCustody();
                             validateStoredRows();
                             return new StartupInspection(null,pending?checkpoint:null);
                         }

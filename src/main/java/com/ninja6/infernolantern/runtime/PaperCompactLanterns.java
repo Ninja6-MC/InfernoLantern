@@ -250,17 +250,17 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     }
 
     /** Register before the general marked-item interaction guard. */
-    public void start(State resumed) {
+    public void start(List<State> resumed) {
         requireOwner();
         if (closed || started) throw new IllegalStateException("Compact routes are already started or closed");
-        if (resumed != null) {
-            var tower = resumed.tower();
+        for (var state : resumed) {
+            var tower = state.tower();
             if (tower.form() != Form.COMPACT && tower.form() != Form.EXPANDED) {
                 throw new IllegalArgumentException("Expected a placed structure");
             }
             publish(cell(tower.position()), new Placed(tower.id(), tower.form(), tower.deploymentRevision(),
-                    blockCells(resumed)));
-            for (var component : resumed.components()) {
+                    blockCells(state)));
+            for (var component : state.components()) {
                 if (unchangedBlock(component)) fluidClearance.add(componentCell(component));
             }
         }
@@ -273,7 +273,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         started = true;
         targetHealth.start();
         zombieWorld.install(plugin, zombieCombat);
-        if (resumed != null) owner(() -> reconcileDeployed(cell(resumed.tower().position())));
+        for (var state : resumed) owner(() -> reconcileDeployed(cell(state.tower().position())));
     }
 
     @EventHandler

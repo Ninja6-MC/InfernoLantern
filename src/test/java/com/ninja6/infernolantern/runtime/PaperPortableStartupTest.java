@@ -12,6 +12,7 @@ import org.bukkit.plugin.Plugin;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -24,6 +25,7 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -108,6 +110,29 @@ class PaperPortableStartupTest {
         assertEquals(1, earlier.removals);
         assertTrue(later.ticket);
         assertEquals(0, later.removals);
+    }
+
+    @Test
+    void secondCustodyCheckReusesRetainedTicketForSharedChunk() {
+        var shared = new HashMap<Anchor, Chunk>();
+        var plugin = plugin();
+        var chunk = new LoadedChunk(UUID.randomUUID(), 0);
+        try (var first = new PaperPortableStartup.ChunkInspection(plugin, shared)) {
+            var loaded = first.load(chunk.world, chunk.anchor);
+            chunk.loading.complete(chunk.chunk);
+            assertSame(chunk.chunk, loaded.join());
+            first.transfer(Set.of(chunk.anchor));
+        }
+        try (var second = new PaperPortableStartup.ChunkInspection(plugin, shared)) {
+            assertSame(chunk.chunk, second.load(chunk.world, chunk.anchor).join());
+            second.transfer(Set.of(chunk.anchor));
+        }
+        assertTrue(chunk.ticket);
+        assertEquals(1, chunk.additions);
+        assertEquals(0, chunk.removals);
+        assertSame(chunk.chunk, shared.remove(chunk.anchor));
+        chunk.chunk.removePluginChunkTicket(plugin);
+        assertEquals(1, chunk.removals);
     }
 
     @Test

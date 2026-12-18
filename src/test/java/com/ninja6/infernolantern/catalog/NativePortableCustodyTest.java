@@ -69,12 +69,21 @@ class NativePortableCustodyTest {
         assertPreservedHold(file, checkpoint -> fail("A per-item witness cannot admit a cohort"));
 
         var observed = new ArrayList<NativePortableCustody.Checkpoint>();
-        assertPreservedHold(file, cohortWitness(observed, true), NativeStartupHold.Reason.SETTLED_AWARD_SLOTS_MATCHED);
-        assertEquals(Set.of(ACTOR, other), observed.stream()
-                .map(NativePortableCustody.Checkpoint::holder).collect(java.util.stream.Collectors.toSet()));
-        assertEquals(3, observed.size());
-        assertEquals(Set.of(0, 1), observed.stream().filter(value -> ACTOR.equals(value.holder()))
-                .map(NativePortableCustody.Checkpoint::slot).collect(java.util.stream.Collectors.toSet()));
+        var reopened = open(file, cohortWitness(observed, true));
+        try {
+            assertEquals(Set.of(ACTOR, other), observed.stream()
+                    .map(NativePortableCustody.Checkpoint::holder).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(3, observed.size());
+            assertEquals(Set.of(0, 1), observed.stream().filter(value -> ACTOR.equals(value.holder()))
+                    .map(NativePortableCustody.Checkpoint::slot).collect(java.util.stream.Collectors.toSet()));
+            var pending = get(reopened.campaignAward("later", ACTOR)).orElseThrow();
+            assertEquals(AwardStatus.PENDING, pending.award().status());
+            assertEquals(0, pending.delivered());
+            assertNotNull(pending.nextTower());
+            assertNull(pending.operation());
+        } finally {
+            get(reopened.closeAsync());
+        }
     }
 
     @Test
@@ -91,6 +100,37 @@ class NativePortableCustodyTest {
         var observed = new ArrayList<NativePortableCustody.Checkpoint>();
         assertPreservedHold(file, cohortWitness(observed, true));
         assertTrue(observed.isEmpty());
+    }
+
+    @Test
+    void settledAwardCohortReopensAfterNativePlacementAndBreak() throws Exception {
+        var file = initialAwardCohort("world-awards.db", UUID.randomUUID(), 1);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        try {
+            var first = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            var second = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 1)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            completeNativeStructure(repo, nativePlacementIntent(repo, first,
+                    new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+            completeNativeStructure(repo, nativePlacementIntent(repo, second,
+                    new Position(WORLD, 8, 70, 8, "north"), ACTIVE, ACTOR, 1));
+            completeNativeStructure(repo, nativeBreakIntent(repo, second));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        observed.clear();
+        var reopened = open(file, cohortWitness(observed, true));
+        try {
+            assertEquals(Set.of(Form.COMPACT, Form.GROUND, Form.PORTABLE), observed.stream()
+                    .map(value -> value.tower().state().tower().form()).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(1, observed.stream().filter(value -> value.dropped() != null).count());
+            assertEquals(1, observed.stream().filter(value -> value.placed() != null).count());
+        } finally {
+            get(reopened.closeAsync());
+        }
     }
 
     private Path initialAwardCohort(String name, UUID other, int secondSlot) throws Exception {

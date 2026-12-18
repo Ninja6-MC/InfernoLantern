@@ -136,7 +136,11 @@ public final class NativePortableCustody {
         default boolean recheckInterruptedRepair(Checkpoint checkpoint) throws Exception { return false; }
     }
 
-    record Match(Checkpoint checkpoint, boolean initialAwardsMatched) {}
+    record Match(Checkpoint checkpoint, boolean worldCustody) {}
+
+    private static boolean hasWorldCustody(Checkpoint checkpoint) {
+        return checkpoint.placed() != null || checkpoint.dropped() != null || !checkpoint.expandedHistory().isEmpty();
+    }
 
     static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingRecovery) {
         try {
@@ -144,7 +148,9 @@ public final class NativePortableCustody {
             if (!pendingRecovery && hasMultipleAwardItems(connection)) {
                 var checkpoints = readSettledAwards(connection);
                 if (witness.matchesSettledAwards(checkpoints) && Arrays.equals(before, fingerprint(file))) {
-                    return Optional.of(new Match(null, true));
+                    boolean worldCustody = checkpoints.stream().anyMatch(checkpoint -> hasWorldCustody(checkpoint)
+                            || !checkpoint.cycles().isEmpty() || !checkpoint.rollbacks().isEmpty());
+                    return Optional.of(new Match(null, worldCustody));
                 }
                 return Optional.empty();
             }
@@ -156,7 +162,8 @@ public final class NativePortableCustody {
                 if (repair != null && repair.debitObserved() && !witness.recheckInterruptedRepair(checkpoint))
                     return Optional.empty();
             }
-            if (Arrays.equals(before, fingerprint(file))) return Optional.of(new Match(checkpoint, false));
+            if (Arrays.equals(before, fingerprint(file)))
+                return Optional.of(new Match(checkpoint, checkpoint != null && hasWorldCustody(checkpoint)));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception unavailable) { /* Preserve an unrecognized or unavailable checkpoint. */ }
@@ -185,8 +192,8 @@ public final class NativePortableCustody {
         var shape = new Operation(intent, before, Phase.INTENT, 0, "Native portable admission");
         return recipe != null && RecoveryEnvelope.supports(shape, recipe)
                 && (!loss || admitsGroundLoss(connection, intent, before, recipe))
-                && (!EXPAND.equals(intent.kind()) || hasExpansionRoom(connection))
-                && hasPhysicalRoom(connection, step);
+                && (!EXPAND.equals(intent.kind()) || hasExpansionRoom(connection, before.tower().id()))
+                && hasPhysicalRoom(connection, before.tower().id(), step);
     }
 
     /** Keep the original custody recipe interpretable under a changed capability policy. */
@@ -301,6 +308,16 @@ public final class NativePortableCustody {
         }
     }
 
+    private static long countRepairEscrows(Connection connection, UUID tower) throws SQLException, IOException {
+        try (var query = connection.prepareStatement("SELECT COUNT(*) FROM repair_escrows WHERE tower_id=?")) {
+            query.setString(1, tower.toString());
+            try (var rows = query.executeQuery()) {
+                require(rows.next());
+                return rows.getLong(1);
+            }
+        }
+    }
+
     public enum GroundLossPolicy {
         GENERIC, NATIVE_STRUCTURE, NATIVE_BLAST;
 
@@ -387,14 +404,15 @@ public final class NativePortableCustody {
         };
     }
 
-    private static boolean hasExpansionRoom(Connection connection) throws SQLException {
+    private static boolean hasExpansionRoom(Connection connection, UUID tower) throws SQLException {
         // Every completed expansion can retain one completed exit. Compensated exits
         // consume neither this budget nor the budget for physical custody changes.
         try (var query = connection.prepareStatement("""
-                SELECT count(*) FROM (SELECT 1 FROM operations WHERE kind=? LIMIT ?)
+                SELECT count(*) FROM (SELECT 1 FROM operations WHERE tower_id=? AND kind=? LIMIT ?)
                 """)) {
-            query.setString(1, EXPAND);
-            query.setInt(2, MAX_EXPANSION_ATTEMPTS);
+            query.setString(1, tower.toString());
+            query.setString(2, EXPAND);
+            query.setInt(3, MAX_EXPANSION_ATTEMPTS);
             try (var rows = query.executeQuery()) {
                 return rows.next() && rows.getInt(1) < MAX_EXPANSION_ATTEMPTS;
             }
@@ -402,29 +420,30 @@ public final class NativePortableCustody {
     }
 
     /** Reserve room for all remaining physical steps before changing custody. */
-    private static boolean hasPhysicalRoom(Connection connection, int step) throws SQLException {
+    private static boolean hasPhysicalRoom(Connection connection, UUID tower, int step) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT COUNT(*), COUNT(CASE WHEN kind='structure-place' AND phase='ROLLED_BACK' THEN 1 END)
                 FROM (SELECT kind,phase FROM operations
-                      WHERE kind NOT IN (?,?,?,?,?,?,?,?,?)
+                      WHERE tower_id=? AND kind NOT IN (?,?,?,?,?,?,?,?,?)
                         AND NOT (phase='ROLLED_BACK' AND (kind IN (?,?,?,?) OR (kind=? AND evidence=?))) LIMIT ?)
                 """)) {
-            query.setString(1, RepairPayment.KIND);
-            query.setString(2, EXPAND);
-            query.setString(3, STRUCTURE_EXIT_COMPACT);
-            query.setString(4, SWITCH_KIND);
-            query.setString(5, LightReconciler.KIND);
-            query.setString(6, DAMAGE_KIND);
-            query.setString(7, MAXIMUM_KIND);
-            query.setString(8, STRUCTURE_DEFEAT);
-            query.setString(9, REPAIR_COOLING_KIND);
-            query.setString(10, CampaignDelivery.KIND);
-            query.setString(11, STRUCTURE_EXIT_RECOVER);
-            query.setString(12, STRUCTURE_BLAST);
-            query.setString(13, STRUCTURE_EXIT_BLAST);
-            query.setString(14, ITEM_PICKUP);
-            query.setString(15, PICKUP_ROLLBACK);
-            query.setInt(16, MAX_PHYSICAL_HISTORY);
+            query.setString(1, tower.toString());
+            query.setString(2, RepairPayment.KIND);
+            query.setString(3, EXPAND);
+            query.setString(4, STRUCTURE_EXIT_COMPACT);
+            query.setString(5, SWITCH_KIND);
+            query.setString(6, LightReconciler.KIND);
+            query.setString(7, DAMAGE_KIND);
+            query.setString(8, MAXIMUM_KIND);
+            query.setString(9, STRUCTURE_DEFEAT);
+            query.setString(10, REPAIR_COOLING_KIND);
+            query.setString(11, CampaignDelivery.KIND);
+            query.setString(12, STRUCTURE_EXIT_RECOVER);
+            query.setString(13, STRUCTURE_BLAST);
+            query.setString(14, STRUCTURE_EXIT_BLAST);
+            query.setString(15, ITEM_PICKUP);
+            query.setString(16, PICKUP_ROLLBACK);
+            query.setInt(17, MAX_PHYSICAL_HISTORY);
             try (var result = query.executeQuery()) {
                 return result.next() && result.getInt(1) <= MAX_PHYSICAL_HISTORY - (COMPACT_CYCLE.size() - step)
                         && (step != 0 || result.getInt(2) < MAX_COMPENSATED_PLACEMENTS);
@@ -453,20 +472,16 @@ public final class NativePortableCustody {
         }
     }
 
-    /**
-     * Match a bounded portfolio through initial delivery. Physical transitions need
-     * a separate world-custody handoff and cannot enter this path.
-     */
+    /** Project each custody history under the same validated native database snapshot. */
     private static List<Checkpoint> readSettledAwards(Connection connection) throws Exception {
         verifyManagedVariants(connection);
-        requireNoSpatialState(connection);
-        verifyGroundRow(connection, null);
-        require(countRepairEscrows(connection) == 0);
-        require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new).isEmpty());
+        var actualReservations = NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new);
+        var expectedReservations = new HashSet<Cell>();
 
         var checkpoints = new ArrayList<Checkpoint>();
         var allocated = new HashSet<UUID>();
         var occupiedSlots = new HashSet<SavedSlot>();
+        var currentEntities = new HashSet<UUID>();
         int configuredItems = 0;
         try (var query = connection.createStatement();
              var rows = query.executeQuery("SELECT * FROM awards ORDER BY id LIMIT " + (MAX_AWARD_ITEMS + 1))) {
@@ -480,16 +495,20 @@ public final class NativePortableCustody {
                 var definition = managedDefinition(connection, award.variantId());
                 for (long index = 0; index < progress.delivered(); index++) {
                     UUID id = CampaignDelivery.towerId(award.id(), index);
-                    var verified = verifyInitialAwardTower(connection, award, definition, id, false);
+                    var verified = verifySettledAwardTower(connection, award, definition, id, false);
                     require(allocated.add(id));
                     var checkpoint = verified.checkpoint();
-                    require(occupiedSlots.add(new SavedSlot(checkpoint.holder(), checkpoint.slot())));
+                    require(addEntityIds(currentEntities, checkpoint.tower().state()));
+                    if (checkpoint.placed() == null && checkpoint.dropped() == null)
+                        require(occupiedSlots.add(new SavedSlot(checkpoint.holder(), checkpoint.slot())));
+                    for (Cell cell : settledReservations(checkpoint))
+                        require(expectedReservations.add(cell));
                     checkpoints.add(checkpoint);
                     cancellations = Math.addExact(cancellations, verified.cancellations());
                 }
                 if (progress.nextTower() != null) {
                     UUID id = progress.nextTower();
-                    var verified = verifyInitialAwardTower(connection, award, definition, id, true);
+                    var verified = verifySettledAwardTower(connection, award, definition, id, true);
                     require(allocated.add(id));
                     cancellations = Math.addExact(cancellations, verified.cancellations());
                 }
@@ -500,7 +519,7 @@ public final class NativePortableCustody {
              var rows = query.executeQuery("SELECT id FROM towers LIMIT " + (MAX_AWARD_ITEMS + 1))) {
             while (rows.next()) require(allocated.remove(uuid(rows, "id")));
         }
-        require(allocated.isEmpty());
+        require(allocated.isEmpty() && actualReservations.equals(expectedReservations));
         return List.copyOf(checkpoints);
     }
 
@@ -525,9 +544,9 @@ public final class NativePortableCustody {
         }
     }
 
-    private record InitialAwardTower(Checkpoint checkpoint, long cancellations) {}
+    private record SettledAwardTower(Checkpoint checkpoint, long cancellations) {}
 
-    private static InitialAwardTower verifyInitialAwardTower(Connection connection, Award award, Definition definition,
+    private static SettledAwardTower verifySettledAwardTower(Connection connection, Award award, Definition definition,
             UUID towerId, boolean dormant) throws Exception {
         try (var link = connection.prepareStatement("SELECT 1 FROM award_towers WHERE award_id=? AND tower_id=?")) {
             link.setString(1, award.id().toString());
@@ -536,19 +555,14 @@ public final class NativePortableCustody {
         }
         var tower = SqliteRepository.loadTower(connection, towerId);
         require(tower != null && tower.mutationReady() && tower.state().tower().variantId().equals(award.variantId())
-                && tower.state().tower().form() == (dormant ? Form.LOST : Form.PORTABLE));
-        var history = readTowerHistory(connection, tower, award, definition, false, 0, dormant);
-        require(history.rollbacks().isEmpty() && history.pickupRollbacks().isEmpty()
-                && history.expandedHistory().isEmpty() && history.completed().size() == (dormant ? 0 : 1));
-        if (dormant) return new InitialAwardTower(null, history.cancellations());
-
-        var operation = history.completed().getFirst();
-        var delivery = verifyCampaignTransition(operation, award, operation.before());
-        require(operation.evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
-        var checkpoint = new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower,
-                history.completed(), List.of(), List.of(), null, null, null, List.of(), null, List.of());
-        return new InitialAwardTower(checkpoint, history.cancellations());
+                && (tower.state().tower().form() == Form.LOST) == dormant);
+        verifyGroundRow(connection, tower, towerId);
+        var history = readTowerHistory(connection, tower, award, definition, false,
+                countRepairEscrows(connection, towerId), dormant);
+        var checkpoint = dormant ? null : settledCheckpoint(tower, award, history);
+        return new SettledAwardTower(checkpoint, history.cancellations());
     }
+
 
     static Optional<Checkpoint> read(Connection connection, boolean pendingRecovery) throws Exception {
         long repairEscrows = countRepairEscrows(connection);
@@ -605,8 +619,28 @@ public final class NativePortableCustody {
         requireAwardVersion(award, Math.addExact(Math.multiplyExact(2, journal.cancellations()), pending ? 0 : 2));
         if (pending) return Optional.empty();
 
+        var checkpoint = settledCheckpoint(tower, award, journal);
+        if (checkpoint.placed() != null) {
+            require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new)
+                    .equals(settledReservations(checkpoint)));
+        }
+        return Optional.of(checkpoint);
+    }
+
+    private static Set<Cell> settledReservations(Checkpoint checkpoint) throws IOException {
+        if (checkpoint.placed() == null) return Set.of();
+        var tower = checkpoint.tower().state();
+        // A compact manifest owns the base. An expanded-history manifest owns every blocked or clear cell.
+        if (!checkpoint.expandedHistory().isEmpty()) return Set.copyOf(blocks(tower).keySet());
+        var position = tower.tower().position();
+        return Set.of(new Cell(position.world(), position.x(), position.y(), position.z()));
+    }
+
+    private static Checkpoint settledCheckpoint(TowerSnapshot tower, Award award, History journal) throws Exception {
+        boolean compact = tower.state().tower().form() == Form.COMPACT;
+        boolean grounded = tower.state().tower().form() == Form.GROUND;
         if (!journal.expandedHistory().isEmpty() || journal.completed().stream().anyMatch(op -> isBlast(op.intent().kind()))) {
-            return Optional.of(verifyExpandedHistory(connection, tower, journal, award));
+            return verifyExpandedHistory(tower, journal, award);
         }
 
         var history = journal.completed();
@@ -633,9 +667,6 @@ public final class NativePortableCustody {
             holder = placement.source().actor();
             slot = placement.source().slot();
             if (compact) {
-                var base = tower.state().tower().position();
-                var cell = new Cell(base.world(), base.x(), base.y(), base.z());
-                require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new).equals(Set.of(cell)));
                 placed = placement;
             } else {
                 var breaking = history.getLast();
@@ -651,8 +682,8 @@ public final class NativePortableCustody {
                 dropped = new SettledDrop(placement, breaking);
             }
         }
-        return Optional.of(new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed, dropped,
-                journal.interruptedPickup(), journal.pickupRollbacks(), journal.interruptedRepair(), List.of()));
+        return new Checkpoint(holder, slot, item, tower, history, journal.rollbacks(), cycles, placed, dropped,
+                journal.interruptedPickup(), journal.pickupRollbacks(), journal.interruptedRepair(), List.of());
     }
 
     private static History readTowerHistory(Connection connection, TowerSnapshot tower, Award award, Definition definition,
@@ -699,20 +730,31 @@ public final class NativePortableCustody {
     }
 
     private static void verifyGroundRow(Connection connection, TowerSnapshot tower) throws SQLException, IOException {
-        try (var query = connection.createStatement();
-             var row = query.executeQuery("SELECT * FROM ground_representations LIMIT 2")) {
-            Ground ground = tower == null ? null : tower.state().ground();
-            if (ground == null) {
-                require(!row.next());
-                return;
+        verifyGroundRow(connection, tower, null);
+    }
+
+    private static void verifyGroundRow(Connection connection, TowerSnapshot tower, UUID id) throws SQLException, IOException {
+        var where = id == null ? "" : " WHERE tower_id=?";
+        try (var query = connection.prepareStatement("SELECT * FROM ground_representations" + where + " LIMIT 2")) {
+            if (id != null) query.setString(1, id.toString());
+            try (var row = query.executeQuery()) {
+                verifyGroundRow(row, tower);
             }
-            require(row.next() && uuid(row, "tower_id").equals(tower.state().tower().id())
-                    && integer(row, "generation") == tower.state().tower().generation()
-                    && uuid(row, "entity_id").equals(ground.entity()) && uuid(row, "world").equals(ground.world())
-                    && integer(row, "chunk_x") == ground.chunkX() && integer(row, "chunk_z") == ground.chunkZ()
-                    && uuid(row, "delivery_operation").equals(ground.deliveryOperation())
-                    && "active".equals(text(row, "status")) && integer(row, "payload_version") == 1 && !row.next());
         }
+    }
+
+    private static void verifyGroundRow(ResultSet row, TowerSnapshot tower) throws SQLException, IOException {
+        Ground ground = tower == null ? null : tower.state().ground();
+        if (ground == null) {
+            require(!row.next());
+            return;
+        }
+        require(row.next() && uuid(row, "tower_id").equals(tower.state().tower().id())
+                && integer(row, "generation") == tower.state().tower().generation()
+                && uuid(row, "entity_id").equals(ground.entity()) && uuid(row, "world").equals(ground.world())
+                && integer(row, "chunk_x") == ground.chunkX() && integer(row, "chunk_z") == ground.chunkZ()
+                && uuid(row, "delivery_operation").equals(ground.deliveryOperation())
+                && "active".equals(text(row, "status")) && integer(row, "payload_version") == 1 && !row.next());
     }
 
     private static Placed verifySettledPlacement(Operation placement) throws IOException {
@@ -819,8 +861,7 @@ public final class NativePortableCustody {
         return List.copyOf(cycles);
     }
 
-    private static Checkpoint verifyExpandedHistory(Connection connection, TowerSnapshot tower, History journal,
-                                                    Award award) throws Exception {
+    private static Checkpoint verifyExpandedHistory(TowerSnapshot tower, History journal, Award award) throws Exception {
         var history = journal.completed();
         var delivery = verifyCampaignTransition(history.getFirst(), award, history.getFirst().before());
         require(history.getFirst().evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
@@ -896,10 +937,6 @@ public final class NativePortableCustody {
         boolean isPlaced = tower.state().tower().position() != null;
         require(isPlaced == (placed != null && broken == null)
                 && (tower.state().ground() != null) == (broken != null));
-        if (isPlaced) {
-            var expectedCells = new HashSet<>(blocks(tower.state()).keySet());
-            require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new).equals(expectedCells));
-        }
         var dropped = broken == null ? null : new SettledDrop(placed, broken);
         return new Checkpoint(holder, slot, pickup == null ? delivery.active() : pickup.bytes(), tower, history,
                 journal.rollbacks(), List.copyOf(cycles), isPlaced ? placed : null, dropped, journal.interruptedPickup(),

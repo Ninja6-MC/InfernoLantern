@@ -105,13 +105,13 @@ Java pack readiness, the Paper inventory fence, and an independent player-save
 reader on the pinned Paper build. Catalog-only and prototype modes leave campaign
 awards unavailable.
 
-For stores with multiple award items, startup verifies a bounded set of recorded
-awards through initial delivery. It checks every settled item in its exact saved
-slot while holding recipient logins during inspection. The same check verifies pending registrations
-and dormant identities retained after a proved no-write. Startup reports whether
-the exact initial slots matched and holds the store for inspection.
+For stores with multiple award items, startup checks each settled identity in its
+saved slot or its recorded world position. It retains recipient login fences and
+verified world chunks until the gameplay owner registers all matched placements
+and drops. A receipt with an unresolved delivery holds the store for inspection.
 
-The native writer accepts one item in one award receipt. Enabling additional
-native awards also requires startup validation and runtime registration of each
-tower that has been placed or dropped. The campaign service and journal already
-support larger quantities and distinct recipients outside this native mode.
+Native configuration and fresh award registration accept one item in one award
+receipt. Configuring additional native awards requires recovery for interrupted
+initial delivery. The campaign
+service and journal support larger quantities and distinct recipients outside
+this native mode.
