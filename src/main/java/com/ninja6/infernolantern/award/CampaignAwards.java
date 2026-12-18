@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -100,6 +101,24 @@ public final class CampaignAwards implements AutoCloseable {
     /** Explicit follow-up from an independently matched, still-current save witness. */
     public CompletableFuture<CampaignProgress> acknowledgeSaved(CampaignDelivery.SaveEvidence evidence,CommitPermit witness){
         return repository.acknowledgeSavedCampaignDelivery(evidence,CommitPermit.allOf(lifetime,witness));
+    }
+
+    /**
+     * Offer a completed operation to the runtime witness, including on an explicit retry.
+     * Observing the operation does not give the witness authority to replay the inventory write.
+     */
+    public CompletableFuture<Result> confirmSave(Result result,
+            Function<CampaignDelivery.AwaitingSave, CompletableFuture<Boolean>> witness) {
+        if (result.stop() != Stop.AWAITING_SAVE && result.stop() != Stop.REVIEW)
+            return CompletableFuture.completedFuture(result);
+        CampaignProgress prior = result.progress();
+        if (prior.award().status() != AwardStatus.PENDING || prior.operation() == null)
+            return CompletableFuture.completedFuture(result);
+        return repository.awaitingCampaignSave(prior.award().id()).thenCompose(expected ->
+                expected.filter(value -> prior.operation().equals(value.delivery().operation()))
+                        .map(witness)
+                        .orElseGet(() -> CompletableFuture.completedFuture(false)))
+                .thenCompose(confirmed -> confirmed ? latest(prior) : CompletableFuture.completedFuture(result));
     }
 
     private CompletableFuture<Result> deliver(CampaignProgress progress) {

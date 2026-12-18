@@ -76,8 +76,11 @@ reissue decisions to their existing guarded paths. Direct inventory edits by oth
 A SQLite commit and a Minecraft player save are independent. The Paper inventory adapter
 supplies no durable witness. A live slot read, an operation receipt or a return from
 `Player.saveData` cannot prove that the exact item survived the save boundary. If the process
-stops after live activation, a retry retains the same outstanding item and requests
-inspection. Missing or mismatched save evidence never authorizes reissue.
+stops after live activation, the receipt retains the same outstanding item for
+startup recovery or inspection. During the same recipient connection, repeating
+the command can retry the save witness for the exact active item. If the connection,
+slot or saved item has changed, the receipt stays held. Missing or mismatched save
+evidence never authorizes reissue.
 
 A trusted reconciliation binding can read the exact completed receipt and submit fresh
 matched evidence from an independently inspected durable player checkpoint. The
@@ -99,6 +102,13 @@ migration and do not open preserved test data with this candidate for live accep
 The [native Java compact mode](CORE_RUNTIME.md#native-java-compact-flow) binds the
 command to one configured single-item campaign. It uses the published catalog,
 Java pack readiness, the Paper inventory fence, and an independent player-save
-reader on the pinned Paper build. Catalog-only and prototype modes leave campaign awards unavailable.
-Local SQLite and Paper-adapter tests do not establish live crash recovery or client
-acceptance.
+reader on the pinned Paper build. Catalog-only and prototype modes leave campaign
+awards unavailable.
+
+Native startup verifies one award, one tower and one settled custody history.
+Until startup can validate independent award receipts and tower histories together,
+the native writer accepts only one item in one award receipt. The campaign service
+and journal already support larger quantities and distinct recipients outside
+this native mode. See [core startup and recovery](https://github.com/Ninja6-MC/InfernoLantern/issues/27)
+for the native dependency. Local SQLite and Paper-adapter tests do not establish
+live crash recovery or client acceptance.

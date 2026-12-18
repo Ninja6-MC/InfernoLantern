@@ -94,16 +94,8 @@ public final class PaperNativeGameplay implements AutoCloseable {
     }
 
     private CompletableFuture<CampaignAwards.Result> finishAward(CampaignAwards.Result result) {
-        if (result.stop() != CampaignAwards.Stop.AWAITING_SAVE) return CompletableFuture.completedFuture(result);
-        var award = result.progress().award().id();
-        return repository.awaitingCampaignSave(award).thenCompose(expected -> expected
-                .map(value -> witness.acknowledge(awards, value))
-                .orElseGet(() -> CompletableFuture.completedFuture(false)))
-                .thenCompose(acknowledged -> acknowledged ? refreshFence().thenCompose(installed ->
-                        installed ? repository.campaignAward(award) : CompletableFuture.completedFuture(java.util.Optional.empty()))
-                        .thenApply(progress -> progress
-                                .map(value -> new CampaignAwards.Result(CampaignAwards.Stop.DELIVERED, value))
-                                .orElse(result)) : CompletableFuture.completedFuture(result));
+        return awards.confirmSave(result, expected -> witness.acknowledge(awards, expected)
+                .thenCompose(acknowledged -> acknowledged ? refreshFence() : CompletableFuture.completedFuture(false)));
     }
 
     private CompletableFuture<Boolean> refreshFence() {

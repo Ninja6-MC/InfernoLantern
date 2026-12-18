@@ -201,6 +201,25 @@ class CampaignAwardsTest {
         assertTrue(get(repository.operation(save.delivery().operation())).orElseThrow().evidence().contains("a".repeat(64)));
     }
 
+    @Test void explicitRetryCanConfirmTheExistingSaveWithoutWritingAnotherItem() throws Exception {
+        var service = service(2);
+        slots.free = 2;
+        var original = issue(service);
+        assertEquals(CampaignAwards.Stop.AWAITING_SAVE, original.stop());
+        assertEquals(original, get(service.confirmSave(original, expected -> CompletableFuture.completedFuture(false))));
+
+        var retry = issue(service);
+        assertEquals(CampaignAwards.Stop.REVIEW, retry.stop());
+        var pending = get(service.confirmSave(retry, expected ->
+                service.acknowledgeSaved(witness(expected, Coverage.MATCHED_COMPLETE, expected.delivery().slot(),
+                        slots.live), new CommitPermit()).thenApply(receipt -> true)));
+        assertEquals(CampaignAwards.Stop.PENDING, pending.stop());
+        assertEquals(1, pending.progress().delivered());
+        assertEquals(1, slots.stages);
+        assertEquals(1, slots.activations);
+        assertEquals(CampaignAwards.Stop.AWAITING_SAVE, issue(service).stop());
+    }
+
     @Test void crashAfterLiveActivationRetainsReviewUntilSavedItemIsProved() throws Exception {
         var service=service(2);
         slots.free=2;
