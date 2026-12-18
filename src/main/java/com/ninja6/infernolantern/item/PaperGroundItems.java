@@ -49,7 +49,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         Bukkit.getOnlinePlayers().forEach(p -> sessions.put(p.getUniqueId(), UUID.randomUUID()));
         if (registerListener) {
             plugin.getServer().getPluginManager().registerEvents(this, plugin);
-            inspectExistingDrops(null);
+            inspectExistingDrops(Set.of());
         }
         pulse = Bukkit.getScheduler().runTaskTimer(plugin, this::physics, 1, 1);
     }
@@ -90,12 +90,12 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         trackPhysics(item);
     }
 
-    /** Scan loaded chunks after startup has matched custody, leaving the witnessed drop untouched. */
-    public void inspectExistingDrops(UUID witnessed) {
+    /** Scan loaded chunks after startup has matched custody, leaving witnessed drops untouched. */
+    public void inspectExistingDrops(Set<UUID> witnessed) {
         if (!Bukkit.isPrimaryThread() || closed) throw new IllegalStateException("Ground adapter unavailable on owning thread");
         for (World world : Bukkit.getWorlds()) for (Chunk chunk : world.getLoadedChunks()) {
             for (Entity entity : chunk.getEntities()) {
-                if (entity instanceof Item item && !item.getUniqueId().equals(witnessed)) inspectLoaded(item);
+                if (entity instanceof Item item && !witnessed.contains(item.getUniqueId())) inspectLoaded(item);
             }
         }
     }

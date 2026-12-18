@@ -16,13 +16,13 @@ import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.pack.PackPlan;
-import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
+import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -77,16 +77,17 @@ public final class PaperNativeGameplay implements AutoCloseable {
                 protection::paymentAvailable, protection::acquirePayment, io);
     }
 
-    public CompletableFuture<Boolean> start(State resumed, PaperPortableStartup startup) {
+    public CompletableFuture<Boolean> start(PaperPortableStartup startup) {
         var manager = plugin.getServer().getPluginManager();
         manager.registerEvents(fence, plugin);
         return fence.refresh().thenApply(installed -> {
             if (closed || !installed || !startup.recheckWorldCustody()) return false;
-            var dropped = startup.groundItem();
-            compact.start(resumed);
-            ground.inspectExistingDrops(dropped == null ? null : dropped.getUniqueId());
+            var dropped = startup.groundItems();
+            compact.start(startup.placedStates());
+            ground.inspectExistingDrops(dropped.stream().map(Item::getUniqueId)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet()));
             manager.registerEvents(ground, plugin);
-            if (dropped != null) ground.resumeCommittedDrop(dropped);
+            dropped.forEach(ground::resumeCommittedDrop);
             command.bind(awards, this::finishAward);
             ready = true;
             return true;

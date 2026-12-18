@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.runtime;
 
+import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import org.bukkit.Chunk;
 import org.bukkit.Server;
@@ -12,7 +13,9 @@ import org.bukkit.plugin.Plugin;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -24,6 +27,7 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -58,6 +62,23 @@ class PaperPortableStartupTest {
         for (var leftover : List.of(firstVisual, secondVisual, firstDrop, secondDrop)) {
             assertFalse(PaperPortableStartup.restored(footprints, chunk(world, "minecraft:cave_air", entity(leftover))));
         }
+    }
+
+    @Test
+    void orderedSharedRestorationReplacesOldBaselineButStillRejectsStaleEntities() {
+        UUID world = UUID.randomUUID();
+        UUID visual = UUID.randomUUID();
+        var historical = placed(world, UUID.randomUUID(), visual, "minecraft:air");
+        var base = historical.tower().position();
+        var cell = new Cell(world, base.x(), base.y(), base.z());
+        var footprints = List.of(new PaperPortableStartup.Footprint(2, historical, null));
+        var ordered = Map.of(cell, "minecraft:cave_air");
+        assertTrue(PaperPortableStartup.matchesFootprints(footprints, null, null, null, null,
+                chunk(world, "minecraft:cave_air"), GroundPolicy.DEFAULT, Set.of(), ordered));
+        assertFalse(PaperPortableStartup.matchesFootprints(footprints, null, null, null, null,
+                chunk(world, "minecraft:air"), GroundPolicy.DEFAULT, Set.of(), ordered));
+        assertFalse(PaperPortableStartup.matchesFootprints(footprints, null, null, null, null,
+                chunk(world, "minecraft:cave_air", entity(visual)), GroundPolicy.DEFAULT, Set.of(), ordered));
     }
 
     @Test
@@ -108,6 +129,29 @@ class PaperPortableStartupTest {
         assertEquals(1, earlier.removals);
         assertTrue(later.ticket);
         assertEquals(0, later.removals);
+    }
+
+    @Test
+    void secondCustodyCheckReusesRetainedTicketForSharedChunk() {
+        var shared = new HashMap<Anchor, Chunk>();
+        var plugin = plugin();
+        var chunk = new LoadedChunk(UUID.randomUUID(), 0);
+        try (var first = new PaperPortableStartup.ChunkInspection(plugin, shared)) {
+            var loaded = first.load(chunk.world, chunk.anchor);
+            chunk.loading.complete(chunk.chunk);
+            assertSame(chunk.chunk, loaded.join());
+            first.transfer(Set.of(chunk.anchor));
+        }
+        try (var second = new PaperPortableStartup.ChunkInspection(plugin, shared)) {
+            assertSame(chunk.chunk, second.load(chunk.world, chunk.anchor).join());
+            second.transfer(Set.of(chunk.anchor));
+        }
+        assertTrue(chunk.ticket);
+        assertEquals(1, chunk.additions);
+        assertEquals(0, chunk.removals);
+        assertSame(chunk.chunk, shared.remove(chunk.anchor));
+        chunk.chunk.removePluginChunkTicket(plugin);
+        assertEquals(1, chunk.removals);
     }
 
     @Test

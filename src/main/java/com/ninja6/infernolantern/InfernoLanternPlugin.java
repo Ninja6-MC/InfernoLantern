@@ -182,21 +182,20 @@ public final class InfernoLanternPlugin extends JavaPlugin {
 
     private void startCompactGameplay() {
         var startup = custodyStartup;
-        var resumed = startup == null ? null : startup.placedState();
         boolean worldCustody = startup != null && startup.hasWorldCustody();
-        if (compactSettings == null || javaPacks == null || gameplay != null) {
+        if (startup == null || compactSettings == null || javaPacks == null || gameplay != null) {
             if (startup != null) startup.close();
             if (worldCustody) holdCompactStartup();
             return;
         }
-        if (!worldCustody) startup.close();
+        if (!startup.hasCustody()) startup.close();
         try {
             gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
                     () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(),
                     compactSettings.groundPolicy(), catalogIo);
             var dispatch = catalogDispatch;
             var guard = nativeHeldGuard;
-            gameplay.start(resumed, startup).whenComplete((ready, failure) -> dispatch.check(() -> {
+            gameplay.start(startup).whenComplete((ready, failure) -> dispatch.check(() -> {
                 startup.close();
                 if (failure == null && Boolean.TRUE.equals(ready)) {
                     if (worldCustody && guard.publish(Set.of())) retryStartupFluidTicks();

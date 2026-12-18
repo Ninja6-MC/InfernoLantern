@@ -211,8 +211,7 @@ public final class SqliteRepository {
                             // A matching remainder cannot prove final authorization. Keep the immutable hold.
                             hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
                         }else{
-                            resumedWorldCustody=checkpoint!=null&&(checkpoint.placed()!=null||checkpoint.dropped()!=null
-                                    ||!checkpoint.expandedHistory().isEmpty());
+                            resumedWorldCustody=verified.get().worldCustody();
                             validateStoredRows();
                             return new StartupInspection(null,pending?checkpoint:null);
                         }
@@ -1152,6 +1151,11 @@ public final class SqliteRepository {
             require(timedStructureExit(op.intent().kind())==(exitClock!=null),"Timed exit completion requires a verified exit clock");
             if(exitClock!=null)after=stampExit(op,exitClock,managedOnly);
         }
+        if(portableWitness!=null){
+            var settled=new Intent(op.intent().id(),op.intent().towerId(),op.intent().expectedRowVersion(),
+                    op.intent().expectedGeneration(),op.intent().expectedDeploymentRevision(),op.intent().kind(),after,op.intent().effects());
+            recorded=TerrainSettlement.stamp(connection,new Operation(settled,op.before(),terminal,next(expected),recorded));
+        }
         writeTower(rollback?op.before():after,Math.addExact(op.intent().expectedRowVersion(),2),null,false,next(op.intent().expectedRowVersion()),id);
         int saved=exitClock==null
                 ?update("UPDATE operations SET phase=?,row_version=?,evidence=? WHERE id=? AND row_version=?",
@@ -1197,7 +1201,7 @@ public final class SqliteRepository {
             State before=SnapshotCodec.decode(r.getBytes("before_state")),after=SnapshotCodec.decode(r.getBytes("after_state"));
             Intent intent=new Intent(uuid(r.getString("id")),uuid(r.getString("tower_id")),r.getLong("expected_version"),r.getLong("expected_generation"),r.getLong("expected_revision"),r.getString("kind"),after,new Document(r.getInt("effects_version"),r.getString("effects")));
             if(!before.tower().id().equals(intent.towerId())||before.tower().generation()!=intent.expectedGeneration()||before.tower().deploymentRevision()!=intent.expectedDeploymentRevision())throw new RepositoryException("Corrupt journal ownership");
-            return new Operation(intent,before,Phase.valueOf(r.getString("phase")),r.getLong("row_version"),r.getString("evidence"));
+            return new Operation(intent,before,Phase.valueOf(r.getString("phase")),r.getLong("row_version"),TerrainSettlement.proof(r.getString("evidence")));
         }
     }
 

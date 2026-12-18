@@ -63,6 +63,225 @@ class NativePortableCustodyTest {
     @TempDir Path directory;
 
     @Test
+    void startupMatchesAllSettledInitialAwardSlotsAndPreservesPendingRegistrations() throws Exception {
+        UUID other = UUID.randomUUID();
+        var file = initialAwardCohort("initial-awards.db", other, 1);
+        assertPreservedHold(file, checkpoint -> fail("A per-item witness cannot admit a cohort"));
+
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, cohortWitness(observed, true));
+        try {
+            assertEquals(Set.of(ACTOR, other), observed.stream()
+                    .map(NativePortableCustody.Checkpoint::holder).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(3, observed.size());
+            assertEquals(Set.of(0, 1), observed.stream().filter(value -> ACTOR.equals(value.holder()))
+                    .map(NativePortableCustody.Checkpoint::slot).collect(java.util.stream.Collectors.toSet()));
+            var pending = get(reopened.campaignAward("later", ACTOR)).orElseThrow();
+            assertEquals(AwardStatus.PENDING, pending.award().status());
+            assertEquals(0, pending.delivered());
+            assertNotNull(pending.nextTower());
+            assertNull(pending.operation());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void startupHoldsCohortWhenOneSavedSlotCannotBeProved() throws Exception {
+        var file = initialAwardCohort("missing-award-slot.db", UUID.randomUUID(), 1);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        assertPreservedHold(file, cohortWitness(observed, false));
+        assertEquals(3, observed.size());
+    }
+
+    @Test
+    void startupRejectsTwoIdentitiesInOnePlayerSlotBeforeWitnessing() throws Exception {
+        var file = initialAwardCohort("duplicate-award-slot.db", UUID.randomUUID(), 0);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        assertPreservedHold(file, cohortWitness(observed, true));
+        assertTrue(observed.isEmpty());
+    }
+
+    @Test
+    void settledAwardCohortReopensAfterNativePlacementAndBreak() throws Exception {
+        var file = initialAwardCohort("world-awards.db", UUID.randomUUID(), 1);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        try {
+            var first = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            var second = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 1)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            completeNativeStructure(repo, nativePlacementIntent(repo, first,
+                    new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+            completeNativeStructure(repo, nativePlacementIntent(repo, second,
+                    new Position(WORLD, 8, 70, 8, "north"), ACTIVE, ACTOR, 1));
+            completeNativeStructure(repo, nativeBreakIntent(repo, second));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        observed.clear();
+        var reopened = open(file, cohortWitness(observed, true));
+        try {
+            assertEquals(Set.of(Form.COMPACT, Form.GROUND, Form.PORTABLE), observed.stream()
+                    .map(value -> value.tower().state().tower().form()).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(1, observed.stream().filter(value -> value.dropped() != null).count());
+            assertEquals(1, observed.stream().filter(value -> value.placed() != null).count());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void reusedCohortCellUsesTheLatestCommittedTerrainRestoration() throws Exception {
+        var file = initialAwardCohort("reused-award-cell.db", UUID.randomUUID(), 1);
+        var position = recordSharedTerrainHistory(file);
+        var cell = new Cell(position.world(), position.x(), position.y(), position.z());
+        var terrain = new AtomicReference<Map<Cell, String>>();
+        var reopened = open(file, cohortWitness(new ArrayList<>(), true, terrain));
+        try {
+            assertEquals(Map.of(cell, "minecraft:cave_air"), terrain.get());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void completedCompensationSuppliesTheLaterRestorationWithoutRetainingItsReservation() throws Exception {
+        var file = initialAwardCohort("compensated-award-cell.db", UUID.randomUUID(), 1);
+        var position = recordSharedTerrainHistory(file);
+        var cell = new Cell(position.world(), position.x(), position.y(), position.z());
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        try {
+            var portable = observed.stream().filter(value -> value.tower().state().tower().form() == Form.PORTABLE)
+                    .findFirst().orElseThrow();
+            UUID id = portable.tower().state().tower().id();
+            var pending = nativePlacementIntent(repo, id, position, ACTIVE, portable.holder(), portable.slot(),
+                    "minecraft:void_air");
+            var admitted = get(repo.beginStructureIntent(pending, 1));
+            var applied = get(repo.advanceOperation(pending.id(), admitted.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Effect verified"));
+            var reconciling = get(repo.advanceOperation(pending.id(), applied.rowVersion(), Phase.EFFECTS_APPLIED,
+                    Phase.RECONCILING, "Compensating"));
+            get(repo.resolveRollback(pending.id(), reconciling.rowVersion(), COMPENSATED));
+            assertTrue(get(repo.structureCells(id)).isEmpty());
+            assertEquals(Form.PORTABLE, get(repo.tower(id)).orElseThrow().state().tower().form());
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var terrain = new AtomicReference<Map<Cell, String>>();
+        var reopened = open(file, cohortWitness(new ArrayList<>(), true, terrain));
+        try {
+            assertEquals(Map.of(cell, "minecraft:void_air"), terrain.get());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void conflictingLegacyRestorationsHoldBeforeCallingTheWitness() throws Exception {
+        var file = initialAwardCohort("legacy-reused-award-cell.db", UUID.randomUUID(), 1);
+        recordSharedTerrainHistory(file);
+        try (var database = SqliteTestConnections.open(file); var statement = database.createStatement()) {
+            assertEquals(2, statement.executeUpdate("""
+                    UPDATE operations SET evidence=substr(evidence,instr(evidence,char(10))+1)
+                    WHERE evidence GLOB 'native-terrain-v1:*'
+                    """));
+        }
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        assertPreservedHold(file, cohortWitness(observed, true));
+        assertTrue(observed.isEmpty());
+    }
+
+    private Position recordSharedTerrainHistory(Path file) throws Exception {
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        var position = new Position(WORLD, 4, 70, 4, "north");
+        try {
+            var first = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            var second = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 1)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            completeNativeStructure(repo, nativePlacementIntent(repo, first, position, ACTIVE, ACTOR, 0));
+            completeNativeStructure(repo, nativeBreakIntent(repo, first));
+            completeNativeStructure(repo, nativePlacementIntent(repo, second, position, ACTIVE, ACTOR, 1, "minecraft:cave_air"));
+            var breaking = nativeBreakIntent(repo, second);
+            var admitted = get(repo.beginStructureIntent(breaking, 1));
+            var applied = get(repo.advanceOperation(breaking.id(), admitted.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Effect verified"));
+            var denied = permit();
+            denied.revoke();
+            assertThrows(ExecutionException.class,
+                    () -> get(repo.completeStructureOperation(breaking.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, denied)));
+            assertEquals(applied, get(repo.operation(breaking.id())).orElseThrow());
+            get(repo.completeStructureOperation(breaking.id(), applied.rowVersion(), 1, VERIFIED_STRUCTURE, permit()));
+        } finally {
+            get(repo.closeAsync());
+        }
+        return position;
+    }
+
+    private Path initialAwardCohort(String name, UUID other, int secondSlot) throws Exception {
+        var file = directory.resolve(name);
+        var nativeStore = open(file, checkpoint -> fail("Expected empty native storage"));
+        get(nativeStore.closeAsync());
+        int nativeApplication;
+        try (var database = SqliteTestConnections.open(file);
+             var statement = database.createStatement();
+             var row = statement.executeQuery("PRAGMA application_id")) {
+            assertTrue(row.next());
+            nativeApplication = row.getInt(1);
+        }
+
+        var synthetic = directory.resolve(name + ".fixture");
+        var repo = get(SqliteRepository.open(synthetic, 8));
+        try {
+            var candidate = CatalogConfig.parse(config());
+            var definition = CatalogCodec.definition(candidate.variants().get("test"));
+            long revision = get(repo.publishCatalog(get(repo.catalog()), CatalogCodec.candidate(candidate),
+                    Map.of("test", definition), Set.of())).revision();
+            var pair = get(repo.recordCampaignAward("welcome", ACTOR, "test", 2, revision, permit()));
+            deliver(repo, pair, true, 0);
+            deliver(repo, get(repo.campaignAward(pair.award().id())).orElseThrow(), true, secondSlot);
+            deliver(repo, get(repo.recordCampaignAward("welcome", other, "test", 1, revision, permit())), true, 0);
+            cancel(repo, get(repo.recordCampaignAward("later", ACTOR, "test", 2, revision, permit())));
+        } finally {
+            get(repo.closeAsync());
+        }
+        try (var database = SqliteTestConnections.open(synthetic); var statement = database.createStatement()) {
+            statement.execute("PRAGMA application_id=" + nativeApplication);
+        }
+        Files.copy(synthetic, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        return file;
+    }
+
+    private static NativePortableCustody.Witness cohortWitness(List<NativePortableCustody.Checkpoint> observed,
+            boolean matched) {
+        return cohortWitness(observed, matched, new AtomicReference<>());
+    }
+
+    private static NativePortableCustody.Witness cohortWitness(List<NativePortableCustody.Checkpoint> observed,
+            boolean matched, AtomicReference<Map<Cell, String>> terrain) {
+        return new NativePortableCustody.Witness() {
+            @Override
+            public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return fail("Expected a single cohort witness");
+            }
+
+            @Override
+            public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints,
+                    Map<Cell, String> restoredTerrain) {
+                observed.addAll(checkpoints);
+                terrain.set(restoredTerrain);
+                return matched;
+            }
+        };
+    }
+
+    @Test
     void nativeSwitchesAndExactLightReceiptsSurviveRestartAndRetirement() throws Exception {
         var file = directory.resolve("capabilities.db");
         var position = new Position(WORLD, 4, 70, 4, "NORTH");
@@ -2695,7 +2914,7 @@ class NativePortableCustodyTest {
 
     private static CampaignDelivery delivery(CampaignProgress progress, int slot) {
         return new CampaignDelivery(progress.award().id(), progress.plannedTower(), UUID.randomUUID(),
-                ACTOR, SESSION, slot, new ResourceBytes(new byte[]{1}), ACTIVE);
+                progress.award().recipient(), SESSION, slot, new ResourceBytes(new byte[]{1}), ACTIVE);
     }
 
     private static CampaignDelivery deliver(SqliteRepository repo, CampaignProgress progress,
@@ -2707,7 +2926,7 @@ class NativePortableCustodyTest {
         if (acknowledge) {
             var awaiting = get(repo.awaitingCampaignSave(progress.award().id())).orElseThrow();
             get(repo.acknowledgeSavedCampaignDelivery(new CampaignDelivery.SaveEvidence(awaiting,
-                    Coverage.MATCHED_COMPLETE, "a".repeat(64), ACTOR, slot, ACTIVE), permit()));
+                    Coverage.MATCHED_COMPLETE, "a".repeat(64), progress.award().recipient(), slot, ACTIVE), permit()));
         }
         return delivery;
     }
@@ -2785,11 +3004,16 @@ class NativePortableCustodyTest {
 
     private static Intent nativePlacementIntent(SqliteRepository repo, UUID towerId, Position position,
             ResourceBytes source, UUID actor, int slot) throws Exception {
+        return nativePlacementIntent(repo, towerId, position, source, actor, slot, "minecraft:air");
+    }
+
+    private static Intent nativePlacementIntent(SqliteRepository repo, UUID towerId, Position position,
+            ResourceBytes source, UUID actor, int slot, String terrain) throws Exception {
         var before = get(repo.tower(towerId)).orElseThrow();
         var issued = before.state().tower();
         var cell = new Cell(position.world(), position.x(), position.y(), position.z());
         var block = new Component("cell.0", ComponentKind.BLOCK, cell.world(), cell.x(), cell.y(), cell.z(),
-                "minecraft:air", "minecraft:iron_block", null, null);
+                terrain, "minecraft:iron_block", null, null);
         var stand = new Component("visual.0", ComponentKind.ENTITY, cell.world(), cell.x(), cell.y(), cell.z(),
                 null, null, UUID.randomUUID(), "minecraft:armor_stand");
         var after = new State(tower(issued, Form.COMPACT, issued.generation() + 1, issued.deploymentRevision() + 1, position),
