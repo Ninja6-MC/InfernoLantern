@@ -136,7 +136,7 @@ public final class NativePortableCustody {
         default boolean recheckInterruptedRepair(Checkpoint checkpoint) throws Exception { return false; }
     }
 
-    record Match(Checkpoint checkpoint) {}
+    record Match(Checkpoint checkpoint, boolean initialAwardsMatched) {}
 
     static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingRecovery) {
         try {
@@ -144,7 +144,7 @@ public final class NativePortableCustody {
             if (!pendingRecovery && hasMultipleAwardItems(connection)) {
                 var checkpoints = readSettledAwards(connection);
                 if (witness.matchesSettledAwards(checkpoints) && Arrays.equals(before, fingerprint(file))) {
-                    return Optional.of(new Match(null));
+                    return Optional.of(new Match(null, true));
                 }
                 return Optional.empty();
             }
@@ -156,7 +156,7 @@ public final class NativePortableCustody {
                 if (repair != null && repair.debitObserved() && !witness.recheckInterruptedRepair(checkpoint))
                     return Optional.empty();
             }
-            if (Arrays.equals(before, fingerprint(file))) return Optional.of(new Match(checkpoint));
+            if (Arrays.equals(before, fingerprint(file))) return Optional.of(new Match(checkpoint, false));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception unavailable) { /* Preserve an unrecognized or unavailable checkpoint. */ }

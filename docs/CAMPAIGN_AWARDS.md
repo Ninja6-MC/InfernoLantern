@@ -107,10 +107,9 @@ awards unavailable.
 
 For stores with multiple award items, startup verifies a bounded set of recorded
 awards through initial delivery. It checks every settled item in its exact saved
-slot while holding recipient logins until startup completes. The same check verifies pending registrations
-and dormant identities retained after a proved no-write. A changed slot, a
-missing save, an unresolved delivery, or evidence of world operations holds the
-award set for inspection.
+slot while holding recipient logins during inspection. The same check verifies pending registrations
+and dormant identities retained after a proved no-write. Startup reports whether
+the exact initial slots matched and holds the store for inspection.
 
 The native writer accepts one item in one award receipt. Enabling additional
 native awards also requires startup validation and runtime registration of each

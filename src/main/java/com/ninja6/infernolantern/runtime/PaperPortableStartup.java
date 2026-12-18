@@ -55,7 +55,6 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private final PaperHeldReservationGuard guard;
     private final GroundPolicy groundPolicy;
     private volatile Set<UUID> fencedPlayers = Set.of();
-    private volatile boolean settledAwards;
     private volatile boolean closed;
     private volatile ObservedRecovery observedRecovery;
     private final Set<UUID> expiredDuringStartup = new HashSet<>();
@@ -115,7 +114,6 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             holders.add(checkpoint.holder());
         }
         fencedPlayers = Set.copyOf(holders);
-        settledAwards = true;
         var expected = awaitOwner(() -> CompletableFuture.completedFuture(inspectInitialAwards(checkpoints)));
         if (closed || expected == null) return false;
         for (int index = 0; index < checkpoints.size(); index++) {
@@ -529,7 +527,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     /** Recheck on the owner immediately before handing world custody to the gameplay routes. */
     public boolean recheckWorldCustody() {
-        if (active == null) return !settledAwards || playersOffline();
+        if (active == null) return true;
         Ground drop = active.current() == null ? null : active.current().drop();
         if (!playersOffline() || drop != null && expiredDuringStartup.contains(drop.entity())) return false;
         for (var checked : active.pinned()) {
@@ -540,8 +538,6 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     public boolean hasWorldCustody() { return active != null; }
-
-    public boolean retainsPlayerCustody() { return settledAwards && !fencedPlayers.isEmpty(); }
 
     public Item groundItem() {
         if (active == null || active.current() == null || active.current().drop() == null) return null;

@@ -14,7 +14,7 @@ public class RepositoryException extends RuntimeException {
     }
     /** Startup stopped before opening the native database for writes. */
     public static final class NativeStartupHold extends RepositoryException {
-        public enum Reason { SIDECARS, PENDING_OPERATIONS, REPAIR_REMAINDER_MATCHED, RECORDED_STATE }
+        public enum Reason { SIDECARS, PENDING_OPERATIONS, REPAIR_REMAINDER_MATCHED, SETTLED_AWARD_SLOTS_MATCHED, RECORDED_STATE }
 
         private final Reason reason;
 

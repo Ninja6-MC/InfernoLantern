@@ -69,21 +69,12 @@ class NativePortableCustodyTest {
         assertPreservedHold(file, checkpoint -> fail("A per-item witness cannot admit a cohort"));
 
         var observed = new ArrayList<NativePortableCustody.Checkpoint>();
-        var reopened = open(file, cohortWitness(observed, true));
-        try {
-            assertEquals(Set.of(ACTOR, other), observed.stream()
-                    .map(NativePortableCustody.Checkpoint::holder).collect(java.util.stream.Collectors.toSet()));
-            assertEquals(3, observed.size());
-            assertEquals(Set.of(0, 1), observed.stream().filter(value -> ACTOR.equals(value.holder()))
-                    .map(NativePortableCustody.Checkpoint::slot).collect(java.util.stream.Collectors.toSet()));
-            var pending = get(reopened.campaignAward("later", ACTOR)).orElseThrow();
-            assertEquals(AwardStatus.PENDING, pending.award().status());
-            assertEquals(0, pending.delivered());
-            assertNotNull(pending.nextTower());
-            assertNull(pending.operation());
-        } finally {
-            get(reopened.closeAsync());
-        }
+        assertPreservedHold(file, cohortWitness(observed, true), NativeStartupHold.Reason.SETTLED_AWARD_SLOTS_MATCHED);
+        assertEquals(Set.of(ACTOR, other), observed.stream()
+                .map(NativePortableCustody.Checkpoint::holder).collect(java.util.stream.Collectors.toSet()));
+        assertEquals(3, observed.size());
+        assertEquals(Set.of(0, 1), observed.stream().filter(value -> ACTOR.equals(value.holder()))
+                .map(NativePortableCustody.Checkpoint::slot).collect(java.util.stream.Collectors.toSet()));
     }
 
     @Test
