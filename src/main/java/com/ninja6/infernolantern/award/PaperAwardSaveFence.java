@@ -152,18 +152,26 @@ public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence,
     }
 
     CommitPermit armSaveWitness(Player player, CampaignDelivery delivery) {
+        return armRecoveryWitness(player, delivery, delivery.session());
+    }
+
+    CommitPermit armRecoveryWitness(Player player, CampaignDelivery delivery, UUID currentSession) {
         owner();
         if (!ready || closed || !player.isConnected() || !delivery.recipient().equals(player.getUniqueId())
-                || !delivery.session().equals(sessions.currentSession(player))
+                || !currentSession.equals(sessions.currentSession(player))
                 || !delivery.equals(deliveries.get(delivery.tower()))) return null;
         var permit = new CommitPermit();
         return saveWitnesses.putIfAbsent(delivery.tower(), permit) == null ? permit : null;
     }
 
-    void disarmSaveWitness(CampaignDelivery delivery, CommitPermit permit) {
+    void finishSaveWitness(CampaignDelivery delivery, CommitPermit permit, boolean resolved) {
         owner();
         permit.revoke();
         saveWitnesses.remove(delivery.tower(), permit);
+        if (resolved && deliveries.remove(delivery.tower(), delivery)) {
+            var other = saveWitnesses.remove(delivery.tower());
+            if (other != null) other.revoke();
+        }
     }
 
     private static boolean empty(ItemStack item) {

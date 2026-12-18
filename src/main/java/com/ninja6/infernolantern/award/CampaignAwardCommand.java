@@ -11,7 +11,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.function.Function;
+import java.util.function.BooleanSupplier;
 
 /** Approved command surface. A validated runtime owner must explicitly supply the award service. */
 public final class CampaignAwardCommand {
@@ -22,7 +22,13 @@ public final class CampaignAwardCommand {
     private final OverrideSessions sessions;
     private final Executor owner;
     private CampaignAwards awards;
-    private Function<CampaignAwards.Result, CompletableFuture<CampaignAwards.Result>> finish;
+    @FunctionalInterface
+    public interface Finish {
+        CompletableFuture<CampaignAwards.Result> apply(CampaignAwards.Result result, CommitPermit authority,
+                                                         BooleanSupplier authorized);
+    }
+
+    private Finish finish;
 
     public CampaignAwardCommand(Server server,OverrideSessions sessions,Executor owner) {
         this.server=Objects.requireNonNull(server);
@@ -32,11 +38,10 @@ public final class CampaignAwardCommand {
 
     /** Bind only after the shared catalog, item lifecycle, and session readiness are in service. */
     public void bind(CampaignAwards service){
-        bind(service,CompletableFuture::completedFuture);
+        bind(service,(result, authority, authorized)->CompletableFuture.completedFuture(result));
     }
 
-    public void bind(CampaignAwards service,
-                      Function<CampaignAwards.Result, CompletableFuture<CampaignAwards.Result>> afterAward){
+    public void bind(CampaignAwards service, Finish afterAward){
         requireOwner();
         if(awards!=null)throw new IllegalStateException("Campaign awards are already bound");
         finish=Objects.requireNonNull(afterAward);
@@ -68,7 +73,11 @@ public final class CampaignAwardCommand {
         if(recipient==null){sender.sendMessage("No exact known player matched that name.");return;}
         CommitPermit authority=session==null?new CommitPermit():session.connectionPermit();
         var afterAward=finish;
-        service.award(args[1],recipient,authority).thenCompose(afterAward).whenCompleteAsync((result,failure)->{
+        BooleanSupplier authorized=()->awards==service&&available(sender)
+                &&(actor==null||session.id().equals(sessions.currentSession(actor)));
+        service.award(args[1],recipient,authority).thenComposeAsync(result->authorized.getAsBoolean()
+                ?afterAward.apply(result,authority,authorized):CompletableFuture.completedFuture(result),owner)
+                .whenCompleteAsync((result,failure)->{
             if(awards!=service||!available(sender)||actor!=null&&!session.id().equals(sessions.currentSession(actor)))return;
             if(failure!=null){sender.sendMessage("The award result is unavailable. Check the stored receipt before retrying.");return;}
             sender.sendMessage(switch(result.stop()){

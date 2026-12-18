@@ -6,6 +6,7 @@ import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
+import com.ninja6.infernolantern.repository.CampaignDelivery;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.NativePortableCustody.Placed;
 import com.ninja6.infernolantern.repository.NativePortableCustody.SettledDrop;
@@ -112,8 +113,15 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     @Override
     public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints,
             Map<Cell, String> restoredTerrain) throws Exception {
+        return matchesAwardCustody(checkpoints, restoredTerrain, List.of());
+    }
+
+    @Override
+    public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
+            Map<Cell, String> restoredTerrain, List<CampaignDelivery> heldDeliveries) throws Exception {
         if (closed) return false;
         var holders = new HashSet<UUID>();
+        for (var held : heldDeliveries) holders.add(held.recipient());
         var current = new HashMap<Cell, UUID>();
         for (var checkpoint : checkpoints) {
             if (checkpoint.interruptedPickup() != null || checkpoint.interruptedRepair() != null) return false;

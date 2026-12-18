@@ -73,13 +73,18 @@ public final class PaperAwardInventory implements CampaignAwards.Inventory {
         ItemToken token=new ItemToken(ItemToken.SCHEMA,variant,progress.plannedTower(),1);
         ItemStack active=identity.create(appearance.item(),token,appearance.ground());
         if(!identity.read(active).filter(token::equals).isPresent())return null;
-        ItemStack staged=active.clone();
-        var meta=staged.getItemMeta();
-        meta.getPersistentDataContainer().set(PaperItemIdentity.DELIVERY,PersistentDataType.STRING,operation.toString());
-        staged.setItemMeta(meta);
+        var staged=stagedItem(active,operation);
         CampaignDelivery proof=new CampaignDelivery(progress.award().id(),token.tower(),operation,recipient,session.id(),slot,
                 new ResourceBytes(staged.serializeAsBytes()),new ResourceBytes(active.serializeAsBytes()));
         return new Delivery(player,session,token,proof,staged,active);
+    }
+
+    static ItemStack stagedItem(ItemStack active, UUID operation) {
+        var staged = active.clone();
+        var meta = staged.getItemMeta();
+        meta.getPersistentDataContainer().set(PaperItemIdentity.DELIVERY, PersistentDataType.STRING, operation.toString());
+        staged.setItemMeta(meta);
+        return staged;
     }
 
     private final class Delivery implements CampaignAwards.Prepared {

@@ -5,6 +5,7 @@ import com.ninja6.infernolantern.access.PaperNamedProtection;
 import com.ninja6.infernolantern.award.CampaignAwardCommand;
 import com.ninja6.infernolantern.award.CampaignAwards;
 import com.ninja6.infernolantern.award.PaperAwardInventory;
+import com.ninja6.infernolantern.award.PaperAwardRecovery;
 import com.ninja6.infernolantern.award.PaperAwardSaveFence;
 import com.ninja6.infernolantern.award.PaperAwardSaveWitness;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
@@ -16,9 +17,9 @@ import com.ninja6.infernolantern.item.PaperGroundItems;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.pack.NativeJavaPackDelivery;
 import com.ninja6.infernolantern.pack.PackPlan;
+import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.TowerSnapshot;
 import com.ninja6.infernolantern.repository.RepositoryRecords.VariantStatus;
-import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -30,6 +31,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** Owns the compact routes on the same repository and catalog as the native command. */
@@ -37,13 +39,13 @@ public final class PaperNativeGameplay implements AutoCloseable {
     private final JavaPlugin plugin;
     private final CampaignAwardCommand command;
     private final CatalogService catalog;
-    private final SqliteRepository repository;
     private final Supplier<NativeJavaPackDelivery> packs;
     private final PaperAwardSaveFence fence;
     private final PaperGroundItems ground;
     private final ItemLifecycle items;
     private final PaperCompactLanterns compact;
     private final PaperAwardSaveWitness witness;
+    private final PaperAwardRecovery recovery;
     private final GroundPolicy groundPolicy;
     private final CampaignAwards awards;
     private final Executor dispatch;
@@ -59,12 +61,13 @@ public final class PaperNativeGameplay implements AutoCloseable {
         this.packs = packs;
         this.groundPolicy = groundPolicy;
         catalog = owner.catalog();
-        repository = owner.repository();
+        var repository = owner.repository();
         var definition = definition(campaigns.values().iterator().next().variant(), false);
         if (definition == null) throw new IllegalArgumentException("Campaign variant is unknown");
         dispatch = task -> plugin.getServer().getScheduler().runTask(plugin, task);
         fence = new PaperAwardSaveFence(plugin.getServer(), sessions, repository, dispatch::execute);
         witness = new PaperAwardSaveWitness(plugin.getServer(), sessions, dispatch, io, fence);
+        recovery = new PaperAwardRecovery(plugin.getServer(), sessions, fence, dispatch, io, this::javaReady);
         var inventory = new PaperAwardInventory(plugin.getServer(), sessions, new PaperItemIdentity(),
                 this::appearance, this::javaReady, fence);
         awards = new CampaignAwards(repository, catalog, campaigns, dispatch, inventory);
@@ -94,13 +97,11 @@ public final class PaperNativeGameplay implements AutoCloseable {
         });
     }
 
-    private CompletableFuture<CampaignAwards.Result> finishAward(CampaignAwards.Result result) {
-        return awards.confirmSave(result, expected -> witness.acknowledge(awards, expected)
-                .thenCompose(acknowledged -> acknowledged ? refreshFence() : CompletableFuture.completedFuture(false)));
-    }
-
-    private CompletableFuture<Boolean> refreshFence() {
-        return CompletableFuture.supplyAsync(fence::refresh, dispatch).thenCompose(result -> result);
+    private CompletableFuture<CampaignAwards.Result> finishAward(CampaignAwards.Result result, CommitPermit authority,
+            BooleanSupplier authorized) {
+        if (result.stop() == CampaignAwards.Stop.REVIEW)
+            return awards.recover(result, expected -> recovery.recover(awards, expected, authority, authorized));
+        return awards.confirmSave(result, expected -> witness.acknowledge(awards, expected));
     }
 
     private Definition activeDefinition(String variant) {

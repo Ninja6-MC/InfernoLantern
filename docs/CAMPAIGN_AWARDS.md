@@ -76,11 +76,12 @@ reissue decisions to their existing guarded paths. Direct inventory edits by oth
 A SQLite commit and a Minecraft player save are independent. The Paper inventory adapter
 supplies no durable witness. A live slot read, an operation receipt or a return from
 `Player.saveData` cannot prove that the exact item survived the save boundary. If the process
-stops after live activation, the receipt retains the same outstanding item for
-startup recovery or inspection. During the same recipient connection, repeating
-the command can retry the save witness for the exact active item. If the connection,
-slot or saved item has changed, the receipt stays held. Missing or mismatched save
-evidence never authorizes reissue.
+stops after live activation, startup reinstalls the fence for the same outstanding
+item. Repeat the award command while the recipient is connected and pack-ready.
+The runtime can acknowledge the exact active item after matching its saved slot,
+or recover the exact staged item in place. Before commit, a verified empty saved
+slot and absence of the award identity let the next attempt reuse the dormant
+identity. A missing or mismatched committed item stays held for inspection.
 
 A trusted reconciliation binding can read the exact completed receipt and submit fresh
 matched evidence from an independently inspected durable player checkpoint. The
@@ -110,7 +111,8 @@ saved slot or its recorded world position. It retains recipient login fences and
 verified world chunks until the gameplay owner registers all matched placements
 and drops. When towers reused a cell, the last verified release supplies its
 exact restored terrain. Conflicting historical releases without an authoritative
-order and receipts with unresolved delivery hold the store for inspection.
+order hold the store for inspection. Structurally verified unresolved deliveries
+stay pinned while settled custody resumes.
 
 Native configuration and fresh award registration accept one item in one award
 receipt. Configuring additional native awards requires recovery for interrupted
