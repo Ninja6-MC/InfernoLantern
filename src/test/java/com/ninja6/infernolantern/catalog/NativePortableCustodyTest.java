@@ -63,6 +63,96 @@ class NativePortableCustodyTest {
     @TempDir Path directory;
 
     @Test
+    void startupMatchesAllSettledInitialAwardSlotsAndPreservesPendingRegistrations() throws Exception {
+        UUID other = UUID.randomUUID();
+        var file = initialAwardCohort("initial-awards.db", other, 1);
+        assertPreservedHold(file, checkpoint -> fail("A per-item witness cannot admit a cohort"));
+
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var reopened = open(file, cohortWitness(observed, true));
+        try {
+            assertEquals(Set.of(ACTOR, other), observed.stream()
+                    .map(NativePortableCustody.Checkpoint::holder).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(3, observed.size());
+            assertEquals(Set.of(0, 1), observed.stream().filter(value -> ACTOR.equals(value.holder()))
+                    .map(NativePortableCustody.Checkpoint::slot).collect(java.util.stream.Collectors.toSet()));
+            var pending = get(reopened.campaignAward("later", ACTOR)).orElseThrow();
+            assertEquals(AwardStatus.PENDING, pending.award().status());
+            assertEquals(0, pending.delivered());
+            assertNotNull(pending.nextTower());
+            assertNull(pending.operation());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void startupHoldsCohortWhenOneSavedSlotCannotBeProved() throws Exception {
+        var file = initialAwardCohort("missing-award-slot.db", UUID.randomUUID(), 1);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        assertPreservedHold(file, cohortWitness(observed, false));
+        assertEquals(3, observed.size());
+    }
+
+    @Test
+    void startupRejectsTwoIdentitiesInOnePlayerSlotBeforeWitnessing() throws Exception {
+        var file = initialAwardCohort("duplicate-award-slot.db", UUID.randomUUID(), 0);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        assertPreservedHold(file, cohortWitness(observed, true));
+        assertTrue(observed.isEmpty());
+    }
+
+    private Path initialAwardCohort(String name, UUID other, int secondSlot) throws Exception {
+        var file = directory.resolve(name);
+        var nativeStore = open(file, checkpoint -> fail("Expected empty native storage"));
+        get(nativeStore.closeAsync());
+        int nativeApplication;
+        try (var database = SqliteTestConnections.open(file);
+             var statement = database.createStatement();
+             var row = statement.executeQuery("PRAGMA application_id")) {
+            assertTrue(row.next());
+            nativeApplication = row.getInt(1);
+        }
+
+        var synthetic = directory.resolve(name + ".fixture");
+        var repo = get(SqliteRepository.open(synthetic, 8));
+        try {
+            var candidate = CatalogConfig.parse(config());
+            var definition = CatalogCodec.definition(candidate.variants().get("test"));
+            long revision = get(repo.publishCatalog(get(repo.catalog()), CatalogCodec.candidate(candidate),
+                    Map.of("test", definition), Set.of())).revision();
+            var pair = get(repo.recordCampaignAward("welcome", ACTOR, "test", 2, revision, permit()));
+            deliver(repo, pair, true, 0);
+            deliver(repo, get(repo.campaignAward(pair.award().id())).orElseThrow(), true, secondSlot);
+            deliver(repo, get(repo.recordCampaignAward("welcome", other, "test", 1, revision, permit())), true, 0);
+            cancel(repo, get(repo.recordCampaignAward("later", ACTOR, "test", 2, revision, permit())));
+        } finally {
+            get(repo.closeAsync());
+        }
+        try (var database = SqliteTestConnections.open(synthetic); var statement = database.createStatement()) {
+            statement.execute("PRAGMA application_id=" + nativeApplication);
+        }
+        Files.copy(synthetic, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        return file;
+    }
+
+    private static NativePortableCustody.Witness cohortWitness(List<NativePortableCustody.Checkpoint> observed,
+            boolean matched) {
+        return new NativePortableCustody.Witness() {
+            @Override
+            public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return fail("Expected a single cohort witness");
+            }
+
+            @Override
+            public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints) {
+                observed.addAll(checkpoints);
+                return matched;
+            }
+        };
+    }
+
+    @Test
     void nativeSwitchesAndExactLightReceiptsSurviveRestartAndRetirement() throws Exception {
         var file = directory.resolve("capabilities.db");
         var position = new Position(WORLD, 4, 70, 4, "NORTH");
@@ -2695,7 +2785,7 @@ class NativePortableCustodyTest {
 
     private static CampaignDelivery delivery(CampaignProgress progress, int slot) {
         return new CampaignDelivery(progress.award().id(), progress.plannedTower(), UUID.randomUUID(),
-                ACTOR, SESSION, slot, new ResourceBytes(new byte[]{1}), ACTIVE);
+                progress.award().recipient(), SESSION, slot, new ResourceBytes(new byte[]{1}), ACTIVE);
     }
 
     private static CampaignDelivery deliver(SqliteRepository repo, CampaignProgress progress,
@@ -2707,7 +2797,7 @@ class NativePortableCustodyTest {
         if (acknowledge) {
             var awaiting = get(repo.awaitingCampaignSave(progress.award().id())).orElseThrow();
             get(repo.acknowledgeSavedCampaignDelivery(new CampaignDelivery.SaveEvidence(awaiting,
-                    Coverage.MATCHED_COMPLETE, "a".repeat(64), ACTOR, slot, ACTIVE), permit()));
+                    Coverage.MATCHED_COMPLETE, "a".repeat(64), progress.award().recipient(), slot, ACTIVE), permit()));
         }
         return delivery;
     }

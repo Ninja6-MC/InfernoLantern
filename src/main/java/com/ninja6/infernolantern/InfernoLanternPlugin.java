@@ -189,7 +189,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             if (worldCustody) holdCompactStartup();
             return;
         }
-        if (!worldCustody) startup.close();
+        if (!worldCustody && !startup.retainsPlayerCustody()) startup.close();
         try {
             gameplay = new PaperNativeGameplay(this, nativeCatalog.owner(), nativeScheduler, override, awards,
                     () -> javaPacks, compactSettings.campaigns(), compactSettings.protectionProvider(),

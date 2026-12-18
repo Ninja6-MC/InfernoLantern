@@ -55,6 +55,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private final PaperHeldReservationGuard guard;
     private final GroundPolicy groundPolicy;
     private volatile Set<UUID> fencedPlayers = Set.of();
+    private volatile boolean settledAwards;
     private volatile boolean closed;
     private volatile ObservedRecovery observedRecovery;
     private final Set<UUID> expiredDuringStartup = new HashSet<>();
@@ -100,6 +101,40 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         if (observed == null) return false;
         if (pickup != null || repair != null) observedRecovery = observed;
         return !closed;
+    }
+
+    @Override
+    public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints) throws Exception {
+        if (closed) return false;
+        var holders = new HashSet<UUID>();
+        for (var checkpoint : checkpoints) {
+            if (checkpoint.placed() != null || checkpoint.dropped() != null || checkpoint.history().size() != 1
+                    || !checkpoint.rollbacks().isEmpty() || !checkpoint.pickupRollbacks().isEmpty()
+                    || checkpoint.interruptedPickup() != null || checkpoint.interruptedRepair() != null
+                    || !checkpoint.expandedHistory().isEmpty()) return false;
+            holders.add(checkpoint.holder());
+        }
+        fencedPlayers = Set.copyOf(holders);
+        settledAwards = true;
+        var expected = awaitOwner(() -> CompletableFuture.completedFuture(inspectInitialAwards(checkpoints)));
+        if (closed || expected == null) return false;
+        for (int index = 0; index < checkpoints.size(); index++) {
+            if (!matchesSaves(checkpoints.get(index), expected.get(index))) return false;
+        }
+        return !closed;
+    }
+
+    private List<Expected> inspectInitialAwards(List<NativePortableCustody.Checkpoint> checkpoints) {
+        if (closed || !playersOffline()) return null;
+        var expected = new ArrayList<Expected>();
+        var server = plugin.getServer();
+        for (var checkpoint : checkpoints) {
+            Path file = PaperAwardSaveWitness.playerDataFile(server, checkpoint.holder()).orElse(null);
+            var item = verifyItems(checkpoint, new ArrayList<>(), null);
+            if (file == null || item == null) return null;
+            expected.add(new Expected(file, item, null));
+        }
+        return expected;
     }
 
     @Override
@@ -494,7 +529,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     /** Recheck on the owner immediately before handing world custody to the gameplay routes. */
     public boolean recheckWorldCustody() {
-        if (active == null) return true;
+        if (active == null) return !settledAwards || playersOffline();
         Ground drop = active.current() == null ? null : active.current().drop();
         if (!playersOffline() || drop != null && expiredDuringStartup.contains(drop.entity())) return false;
         for (var checked : active.pinned()) {
@@ -505,6 +540,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     public boolean hasWorldCustody() { return active != null; }
+
+    public boolean retainsPlayerCustody() { return settledAwards && !fencedPlayers.isEmpty(); }
 
     public Item groundItem() {
         if (active == null || active.current() == null || active.current().drop() == null) return null;

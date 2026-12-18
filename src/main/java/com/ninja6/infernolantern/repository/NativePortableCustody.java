@@ -32,9 +32,10 @@ import java.util.stream.Collectors;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 
-/** Read-only expectation for the native single-award structure lifecycle. */
+/** Read-only custody verification for the native award and structure journal. */
 public final class NativePortableCustody {
     private static final List<String> COMPACT_CYCLE = List.of("structure-place", "structure-break", "item-pickup");
+    private static final int MAX_AWARD_ITEMS = MAX_PAGE;
     private static final int MAX_COMPENSATED_PLACEMENTS = 16;
     private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
     private static final int MAX_EXPANSION_ATTEMPTS = 8;
@@ -127,6 +128,9 @@ public final class NativePortableCustody {
     public interface Witness {
         boolean matches(Checkpoint checkpoint) throws Exception;
 
+        /** Verify all saved slots under one retained startup fence. */
+        default boolean matchesSettledAwards(List<Checkpoint> checkpoints) throws Exception { return false; }
+
         default boolean recheckInterruptedPickup(Checkpoint checkpoint) throws Exception { return false; }
 
         default boolean recheckInterruptedRepair(Checkpoint checkpoint) throws Exception { return false; }
@@ -137,6 +141,13 @@ public final class NativePortableCustody {
     static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingRecovery) {
         try {
             byte[] before = fingerprint(file);
+            if (!pendingRecovery && hasMultipleAwardItems(connection)) {
+                var checkpoints = readSettledAwards(connection);
+                if (witness.matchesSettledAwards(checkpoints) && Arrays.equals(before, fingerprint(file))) {
+                    return Optional.of(new Match(null));
+                }
+                return Optional.empty();
+            }
             var checkpoint = read(connection, pendingRecovery).orElse(null);
             if (checkpoint != null) {
                 if (!witness.matches(checkpoint)) return Optional.empty();
@@ -435,6 +446,110 @@ public final class NativePortableCustody {
         return digest.digest();
     }
 
+    private static boolean hasMultipleAwardItems(Connection connection) throws SQLException, IOException {
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT quantity FROM awards LIMIT 2")) {
+            return rows.next() && (integer(rows, "quantity") > 1 || rows.next());
+        }
+    }
+
+    /**
+     * Match a bounded portfolio through initial delivery. Physical transitions need
+     * a separate world-custody handoff and cannot enter this path.
+     */
+    private static List<Checkpoint> readSettledAwards(Connection connection) throws Exception {
+        verifyManagedVariants(connection);
+        requireNoSpatialState(connection);
+        verifyGroundRow(connection, null);
+        require(countRepairEscrows(connection) == 0);
+        require(NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new).isEmpty());
+
+        var checkpoints = new ArrayList<Checkpoint>();
+        var allocated = new HashSet<UUID>();
+        var occupiedSlots = new HashSet<SavedSlot>();
+        int configuredItems = 0;
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT * FROM awards ORDER BY id LIMIT " + (MAX_AWARD_ITEMS + 1))) {
+            while (rows.next()) {
+                var award = campaignAward(rows);
+                configuredItems = Math.addExact(configuredItems, Math.toIntExact(award.quantity()));
+                require(configuredItems <= MAX_AWARD_ITEMS);
+                verifyAwardHold(connection, award);
+                var progress = settledProgress(connection, award);
+                long cancellations = 0;
+                var definition = managedDefinition(connection, award.variantId());
+                for (long index = 0; index < progress.delivered(); index++) {
+                    UUID id = CampaignDelivery.towerId(award.id(), index);
+                    var verified = verifyInitialAwardTower(connection, award, definition, id, false);
+                    require(allocated.add(id));
+                    var checkpoint = verified.checkpoint();
+                    require(occupiedSlots.add(new SavedSlot(checkpoint.holder(), checkpoint.slot())));
+                    checkpoints.add(checkpoint);
+                    cancellations = Math.addExact(cancellations, verified.cancellations());
+                }
+                if (progress.nextTower() != null) {
+                    UUID id = progress.nextTower();
+                    var verified = verifyInitialAwardTower(connection, award, definition, id, true);
+                    require(allocated.add(id));
+                    cancellations = Math.addExact(cancellations, verified.cancellations());
+                }
+                requireAwardVersion(award, Math.multiplyExact(2, Math.addExact(cancellations, progress.delivered())));
+            }
+        }
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT id FROM towers LIMIT " + (MAX_AWARD_ITEMS + 1))) {
+            while (rows.next()) require(allocated.remove(uuid(rows, "id")));
+        }
+        require(allocated.isEmpty());
+        return List.copyOf(checkpoints);
+    }
+
+    private record SavedSlot(UUID holder, int slot) {}
+
+    private static CampaignProgress settledProgress(Connection connection, Award award) throws Exception {
+        var id = award.id().toString();
+        try (var progress = connection.prepareStatement("SELECT * FROM campaign_progress WHERE award_id=?");
+             var links = connection.prepareStatement("SELECT count(*) FROM award_towers WHERE award_id=?")) {
+            progress.setString(1, id);
+            links.setString(1, id);
+            try (var row = progress.executeQuery(); var linked = links.executeQuery()) {
+                require(row.next() && row.getObject("operation_id") == null && linked.next());
+                Object next = row.getObject("next_tower");
+                var receipt = new CampaignProgress(award, integer(row, "delivered"),
+                        next == null ? null : uuid(row, "next_tower"), null);
+                require(receipt.nextTower() == null || receipt.nextTower()
+                        .equals(CampaignDelivery.towerId(award.id(), receipt.delivered())));
+                require(linked.getLong(1) == receipt.delivered() + (next == null ? 0 : 1));
+                return receipt;
+            }
+        }
+    }
+
+    private record InitialAwardTower(Checkpoint checkpoint, long cancellations) {}
+
+    private static InitialAwardTower verifyInitialAwardTower(Connection connection, Award award, Definition definition,
+            UUID towerId, boolean dormant) throws Exception {
+        try (var link = connection.prepareStatement("SELECT 1 FROM award_towers WHERE award_id=? AND tower_id=?")) {
+            link.setString(1, award.id().toString());
+            link.setString(2, towerId.toString());
+            try (var row = link.executeQuery()) { require(row.next()); }
+        }
+        var tower = SqliteRepository.loadTower(connection, towerId);
+        require(tower != null && tower.mutationReady() && tower.state().tower().variantId().equals(award.variantId())
+                && tower.state().tower().form() == (dormant ? Form.LOST : Form.PORTABLE));
+        var history = readTowerHistory(connection, tower, award, definition, false, 0, dormant);
+        require(history.rollbacks().isEmpty() && history.pickupRollbacks().isEmpty()
+                && history.expandedHistory().isEmpty() && history.completed().size() == (dormant ? 0 : 1));
+        if (dormant) return new InitialAwardTower(null, history.cancellations());
+
+        var operation = history.completed().getFirst();
+        var delivery = verifyCampaignTransition(operation, award, operation.before());
+        require(operation.evidence().matches("Exact active item in matched player checkpoint [0-9a-f]{64}"));
+        var checkpoint = new Checkpoint(delivery.recipient(), delivery.slot(), delivery.active(), tower,
+                history.completed(), List.of(), List.of(), null, null, null, List.of(), null, List.of());
+        return new InitialAwardTower(checkpoint, history.cancellations());
+    }
+
     static Optional<Checkpoint> read(Connection connection, boolean pendingRecovery) throws Exception {
         long repairEscrows = countRepairEscrows(connection);
         try (var query = connection.createStatement()) {
@@ -444,11 +559,8 @@ public final class NativePortableCustody {
             try (var rows = query.executeQuery("PRAGMA foreign_key_check")) {
                 require(!rows.next());
             }
-            try (var rows = query.executeQuery("SELECT 1 FROM variants v WHERE NOT EXISTS ("
-                    + "SELECT 1 FROM catalog_managed_variants m WHERE m.variant_id=v.id) LIMIT 1")) {
-                require(!rows.next());
-            }
         }
+        verifyManagedVariants(connection);
 
         UUID towerId;
         try (var query = connection.createStatement();
@@ -489,24 +601,8 @@ public final class NativePortableCustody {
                 && towerId.equals(CampaignDelivery.towerId(award.id(), 0)));
         verifyAwardLink(connection, award, towerId);
         var definition = verifyProgress(connection, award, pending ? 0 : 1, pending ? towerId : null);
-        double initialMaximum;
-        try (var query = connection.prepareStatement("""
-                SELECT before_state FROM operations
-                WHERE expected_version=0 AND kind=? AND typeof(before_state)='blob'
-                    AND length(before_state) BETWEEN 1 AND ? LIMIT 2
-                """)) {
-            query.setString(1, CampaignDelivery.KIND);
-            query.setInt(2, MAX_PAYLOAD);
-            try (var rows = query.executeQuery()) {
-                require(rows.next());
-                initialMaximum = SnapshotCodec.decode(rows.getBytes("before_state")).tower().maximumHp();
-                require(!rows.next());
-            }
-        }
-        require(tower.state().tower().form() == Form.LOST || tower.state().tower().maximumHp() == definition.maximumHp());
-        var dormant = new State(new Tower(towerId, definition.id(), 0, initialMaximum, Form.LOST,
-                0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
-        var journal = readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows, definition);
+        var journal = readTowerHistory(connection, tower, award, definition, pendingRecovery, repairEscrows, pending);
+        requireAwardVersion(award, Math.addExact(Math.multiplyExact(2, journal.cancellations()), pending ? 0 : 2));
         if (pending) return Optional.empty();
 
         if (!journal.expandedHistory().isEmpty() || journal.completed().stream().anyMatch(op -> isBlast(op.intent().kind()))) {
@@ -559,8 +655,40 @@ public final class NativePortableCustody {
                 journal.interruptedPickup(), journal.pickupRollbacks(), journal.interruptedRepair(), List.of()));
     }
 
+    private static History readTowerHistory(Connection connection, TowerSnapshot tower, Award award, Definition definition,
+            boolean pendingRecovery, long repairEscrows, boolean dormantTower) throws Exception {
+        var towerId = tower.state().tower().id();
+        double initialMaximum;
+        try (var query = connection.prepareStatement("""
+                SELECT before_state FROM operations
+                WHERE tower_id=? AND expected_version=0 AND kind=? AND typeof(before_state)='blob'
+                    AND length(before_state) BETWEEN 1 AND ? LIMIT 2
+                """)) {
+            query.setString(1, towerId.toString());
+            query.setString(2, CampaignDelivery.KIND);
+            query.setInt(3, MAX_PAYLOAD);
+            try (var rows = query.executeQuery()) {
+                require(rows.next());
+                initialMaximum = SnapshotCodec.decode(rows.getBytes("before_state")).tower().maximumHp();
+                require(!rows.next());
+            }
+        }
+        require(tower.state().tower().form() == Form.LOST || tower.state().tower().maximumHp() == definition.maximumHp());
+        var dormant = new State(new Tower(towerId, definition.id(), 0, initialMaximum, Form.LOST,
+                0, 0, null, null, definition.defaultLight(), definition.defaultDefence(), 0, 0), null, List.of());
+        return readHistory(connection, tower, award, dormant, pendingRecovery, repairEscrows, definition, dormantTower);
+    }
+
     private static boolean includesEntity(State state, UUID entity) {
         return state.components().stream().anyMatch(component -> entity.equals(component.entity()));
+    }
+
+    private static void verifyManagedVariants(Connection connection) throws SQLException, IOException {
+        try (var query = connection.createStatement();
+             var rows = query.executeQuery("SELECT 1 FROM variants v WHERE NOT EXISTS ("
+                     + "SELECT 1 FROM catalog_managed_variants m WHERE m.variant_id=v.id) LIMIT 1")) {
+            require(!rows.next());
+        }
     }
 
     private static void requireNoSpatialState(Connection connection) throws SQLException, IOException {
@@ -984,18 +1112,27 @@ public final class NativePortableCustody {
         try (var query = connection.createStatement();
              var row = query.executeQuery("SELECT * FROM awards LIMIT 2")) {
             require(row.next());
-            var award = new Award(uuid(row, "id"), text(row, "source_key"), uuid(row, "recipient"),
-                    text(row, "variant_id"), integer(row, "quantity"),
-                    AwardStatus.valueOf(text(row, "status")), integer(row, "row_version"));
-            require(integer(row, "payload_version") == 1 && !row.next());
-            require(award.quantity() == 1 && CampaignDelivery.matches(award));
-            try (var holds = connection.prepareStatement("SELECT 1 FROM catalog_award_holds WHERE award_id=?")) {
-                holds.setString(1, award.id().toString());
-                try (var hold = holds.executeQuery()) {
-                    require(hold.next() == (award.status() == AwardStatus.PAUSED));
-                }
-            }
+            var award = campaignAward(row);
+            require(award.quantity() == 1 && !row.next());
+            verifyAwardHold(connection, award);
             return award;
+        }
+    }
+
+    private static Award campaignAward(ResultSet row) throws SQLException, IOException {
+        var award = new Award(uuid(row, "id"), text(row, "source_key"), uuid(row, "recipient"),
+                text(row, "variant_id"), integer(row, "quantity"),
+                AwardStatus.valueOf(text(row, "status")), integer(row, "row_version"));
+        require(integer(row, "payload_version") == 1 && CampaignDelivery.matches(award));
+        return award;
+    }
+
+    private static void verifyAwardHold(Connection connection, Award award) throws SQLException, IOException {
+        try (var holds = connection.prepareStatement("SELECT 1 FROM catalog_award_holds WHERE award_id=?")) {
+            holds.setString(1, award.id().toString());
+            try (var hold = holds.executeQuery()) {
+                require(hold.next() == (award.status() == AwardStatus.PAUSED));
+            }
         }
     }
 
@@ -1046,10 +1183,11 @@ public final class NativePortableCustody {
     }
 
     private record History(List<Operation> completed, List<Operation> rollbacks, InterruptedPickup interruptedPickup,
-                           List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair, List<Operation> expandedHistory) {}
+                           List<InterruptedPickup> pickupRollbacks, InterruptedRepair interruptedRepair,
+                           List<Operation> expandedHistory, long cancellations) {}
 
     private static History readHistory(Connection connection, TowerSnapshot tower, Award award, State dormant,
-                                       boolean pendingRecovery, long repairEscrows, Definition definition) throws Exception {
+                                       boolean pendingRecovery, long repairEscrows, Definition definition, boolean dormantTower) throws Exception {
         var operations = new ArrayList<Operation>();
         var rollbacks = new ArrayList<Operation>();
         var expandedHistory = new ArrayList<Operation>();
@@ -1071,7 +1209,8 @@ public final class NativePortableCustody {
                      + "typeof(after_state) AS after_type,typeof(effects) AS effects_type,typeof(evidence) AS evidence_type,"
                      + "length(before_state) AS before_size,length(after_state) AS after_size,"
                      + "length(CAST(effects AS BLOB)) AS effects_size,length(CAST(evidence AS BLOB)) AS evidence_size"
-                     + " FROM operations ORDER BY expected_version")) {
+                     + " FROM operations WHERE tower_id=? ORDER BY expected_version")) {
+            query.setString(1, tower.state().tower().id().toString());
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     require(interrupted == null && interruptedRepair == null);
@@ -1251,19 +1390,17 @@ public final class NativePortableCustody {
                 }
             }
         }
-        boolean pending = award.status() == AwardStatus.PENDING || award.status() == AwardStatus.PAUSED;
         int finalStep = switch (tower.state().tower().form()) {
             case COMPACT, EXPANDED -> 1;
             case GROUND -> 2;
             default -> 0;
         };
-        require(pending ? cancellations > 0 && operations.isEmpty()
+        require(dormantTower ? cancellations > 0 && operations.isEmpty()
                 : !operations.isEmpty() && (operations.size() - 1) % COMPACT_CYCLE.size() == finalStep);
-        requireAwardVersion(award, Math.addExact(Math.multiplyExact(2, cancellations), pending ? 0 : 2));
         require(tower.state().equals(state) && expectedVersion == tower.rowVersion()
                 && pendingRecovery == (interrupted != null || interruptedRepair != null)
                 && repairs == repairEscrows);
-        return new History(operations, rollbacks, interrupted, pickupRollbacks, interruptedRepair, expandedHistory);
+        return new History(operations, rollbacks, interrupted, pickupRollbacks, interruptedRepair, expandedHistory, cancellations);
     }
 
     private static void requireAwardVersion(Award award, long minimum) throws IOException {

@@ -105,10 +105,14 @@ Java pack readiness, the Paper inventory fence, and an independent player-save
 reader on the pinned Paper build. Catalog-only and prototype modes leave campaign
 awards unavailable.
 
-Native startup verifies one award, one tower and one settled custody history.
-Until startup can validate independent award receipts and tower histories together,
-the native writer accepts only one item in one award receipt. The campaign service
-and journal already support larger quantities and distinct recipients outside
-this native mode. See [core startup and recovery](https://github.com/Ninja6-MC/InfernoLantern/issues/27)
-for the native dependency. Local SQLite and Paper-adapter tests do not establish
-live crash recovery or client acceptance.
+For stores with multiple award items, startup verifies a bounded set of recorded
+awards through initial delivery. It checks every settled item in its exact saved
+slot while holding recipient logins until startup completes. The same check verifies pending registrations
+and dormant identities retained after a proved no-write. A changed slot, a
+missing save, an unresolved delivery, or evidence of world operations holds the
+award set for inspection.
+
+The native writer accepts one item in one award receipt. Enabling additional
+native awards also requires startup validation and runtime registration of each
+tower that has been placed or dropped. The campaign service and journal already
+support larger quantities and distinct recipients outside this native mode.
