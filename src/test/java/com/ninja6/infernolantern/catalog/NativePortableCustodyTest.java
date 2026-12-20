@@ -224,6 +224,120 @@ class NativePortableCustodyTest {
         return position;
     }
 
+    @Test
+    void heldPrecommitAwardCanReturnOnlyItsProvedEmptyIdentityForRetry() throws Exception {
+        var file = directory.resolve("empty-award-restart.db");
+        var created = open(file, checkpoint -> fail("Expected an empty native store"));
+        CampaignDelivery proof;
+        try {
+            var progress = register(created);
+            proof = delivery(progress, 0);
+            get(created.beginCampaignDelivery(progress, proof, 1, permit()));
+        } finally {
+            get(created.closeAsync());
+        }
+
+        var resumed = open(file, heldAwardWitness(proof));
+        try {
+            var expected = get(resumed.pendingCampaignRecovery(proof.award())).orElseThrow();
+            assertEquals(Phase.INTENT, expected.phase());
+            var empty = new CampaignDelivery.RecoveryEvidence(expected, "a".repeat(64), new ResourceBytes(new byte[0]));
+            var revoked = permit();
+            revoked.revoke();
+            assertThrows(ExecutionException.class, () -> get(resumed.recoverEmptyCampaignDelivery(empty, revoked)));
+            assertEquals(expected, get(resumed.pendingCampaignRecovery(proof.award())).orElseThrow());
+            var result = get(resumed.recoverEmptyCampaignDelivery(empty, permit()));
+            assertEquals(0, result.delivered());
+            assertEquals(proof.tower(), result.nextTower());
+            assertNull(result.operation());
+            assertEquals(Form.LOST, get(resumed.tower(proof.tower())).orElseThrow().state().tower().form());
+        } finally {
+            get(resumed.closeAsync());
+        }
+        var next = open(file, checkpoint -> fail("Proved empty award must remain dormant"));
+        try {
+            var pending = get(next.campaignAward(proof.award())).orElseThrow();
+            var retried = deliver(next, pending, true);
+            assertEquals(proof.tower(), retried.tower());
+            assertNotEquals(proof.operation(), retried.operation());
+        } finally {
+            get(next.closeAsync());
+        }
+    }
+
+    @Test
+    void interruptedStageCommitsOnlyItsExactReceiptAndReopensAfterAcknowledgment() throws Exception {
+        var file = directory.resolve("staged-award-restart.db");
+        var created = open(file, checkpoint -> fail("Expected an empty native store"));
+        CampaignDelivery proof;
+        try {
+            var progress = register(created);
+            proof = delivery(progress, 2);
+            get(created.beginCampaignDelivery(progress, proof, 1, permit()));
+            get(created.advanceOperation(proof.operation(), 0, Phase.INTENT, Phase.RECONCILING,
+                    "Inventory evidence uncertain; no replay or replacement"));
+        } finally {
+            get(created.closeAsync());
+        }
+
+        var resumed = open(file, heldAwardWitness(proof));
+        try {
+            var expected = get(resumed.pendingCampaignRecovery(proof.award())).orElseThrow();
+            assertEquals(Phase.RECONCILING, expected.phase());
+            var wrong = new CampaignDelivery.RecoveryEvidence(expected, "b".repeat(64), proof.active());
+            assertThrows(ExecutionException.class, () -> get(resumed.recoverStagedCampaignDelivery(wrong, 1, permit())));
+            var staged = new CampaignDelivery.RecoveryEvidence(expected, "b".repeat(64), proof.staged());
+            var awaiting = get(resumed.recoverStagedCampaignDelivery(staged, 1, permit()));
+            assertEquals(proof, awaiting.delivery());
+            assertEquals(0, get(resumed.campaignAward(proof.award())).orElseThrow().delivered());
+            assertThrows(ExecutionException.class, () -> get(resumed.recoverStagedCampaignDelivery(staged, 1, permit())));
+        } finally {
+            get(resumed.closeAsync());
+        }
+        var committed = open(file, heldAwardWitness(proof));
+        try {
+            var expected = get(committed.pendingCampaignRecovery(proof.award())).orElseThrow();
+            assertEquals(Phase.COMPLETE, expected.phase());
+            var empty = new CampaignDelivery.RecoveryEvidence(expected, "c".repeat(64), new ResourceBytes(new byte[0]));
+            assertThrows(ExecutionException.class, () -> get(committed.recoverEmptyCampaignDelivery(empty, permit())));
+            assertEquals(expected, get(committed.pendingCampaignRecovery(proof.award())).orElseThrow());
+            var saved = new CampaignDelivery.SaveEvidence(expected.awaitingSave(), Coverage.MATCHED_COMPLETE,
+                    "d".repeat(64), ACTOR, proof.slot(), proof.active());
+            var receipt = get(committed.acknowledgeSavedCampaignDelivery(saved, permit()));
+            assertEquals(AwardStatus.DELIVERED, receipt.award().status());
+            assertEquals(1, receipt.delivered());
+            assertTrue(get(committed.pendingCampaignRecovery(proof.award())).isEmpty());
+            assertEquals(java.util.List.of(proof.tower()), get(committed.awardTowerIds(proof.award(), null, 2)));
+        } finally {
+            get(committed.closeAsync());
+        }
+        var observed = new AtomicReference<NativePortableCustody.Checkpoint>();
+        var settled = open(file, checkpoint -> { observed.set(checkpoint); return true; });
+        try {
+            assertEquals(proof.tower(), observed.get().tower().state().tower().id());
+        } finally {
+            get(settled.closeAsync());
+        }
+    }
+
+    private static NativePortableCustody.Witness heldAwardWitness(CampaignDelivery expected) {
+        return new NativePortableCustody.Witness() {
+            @Override
+            public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return fail("Held award cannot be projected as settled inventory");
+            }
+
+            @Override
+            public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
+                    Map<Cell, String> restoredTerrain, List<CampaignDelivery> heldDeliveries) {
+                assertTrue(checkpoints.isEmpty());
+                assertTrue(restoredTerrain.isEmpty());
+                assertEquals(List.of(expected), heldDeliveries);
+                return true;
+            }
+        };
+    }
+
     private Path initialAwardCohort(String name, UUID other, int secondSlot) throws Exception {
         var file = directory.resolve(name);
         var nativeStore = open(file, checkpoint -> fail("Expected empty native storage"));

@@ -54,6 +54,33 @@ public record CampaignDelivery(UUID award, UUID tower, UUID operation, UUID reci
         }
     }
 
+    /** Current held operation; its original connection remains immutable provenance. */
+    public record Recovery(CampaignDelivery delivery, Phase phase, long operationVersion, long towerVersion,
+                           String variant) {
+        public Recovery {
+            Objects.requireNonNull(delivery);
+            Objects.requireNonNull(phase);
+            nonnegative(operationVersion);
+            nonnegative(towerVersion);
+            identifier(variant);
+        }
+
+        public AwaitingSave awaitingSave() {
+            if (phase != Phase.COMPLETE) throw new IllegalStateException("Campaign delivery is not committed");
+            return new AwaitingSave(delivery, operationVersion, towerVersion);
+        }
+    }
+
+    /** Durable observation of the selected slot on a fresh, independently fenced connection. */
+    public record RecoveryEvidence(Recovery expected, String checkpointSha256, ResourceBytes savedItem) {
+        public RecoveryEvidence {
+            Objects.requireNonNull(expected);
+            Objects.requireNonNull(savedItem);
+            if (checkpointSha256 == null || !checkpointSha256.matches("[0-9a-f]{64}"))
+                throw new IllegalArgumentException("Invalid recovered campaign checkpoint");
+        }
+    }
+
     public static String source(String campaign) {
         identifier(campaign);
         return SOURCE + campaign;
