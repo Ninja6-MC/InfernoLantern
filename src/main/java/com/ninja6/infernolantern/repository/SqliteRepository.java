@@ -1,6 +1,7 @@
 package com.ninja6.infernolantern.repository;
 
 import com.ninja6.infernolantern.catalog.CatalogCodec;
+import com.ninja6.infernolantern.catalog.CatalogConfig.Candidate;
 import com.ninja6.infernolantern.catalog.CatalogConfig.RepairPolicy;
 import com.ninja6.infernolantern.repair.RepairQuote;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
@@ -422,14 +423,7 @@ public final class SqliteRepository {
         return submit(()->transaction(()->{
             CatalogSnapshot current=loadCatalog();require(current.equals(expected),"Catalog publication changed");
             if (portableWitness != null && !configuration.equals(current.configuration())) {
-                try (var query = connection.createStatement(); var rows = query.executeQuery("SELECT * FROM towers LIMIT 2")) {
-                    if (rows.next()) {
-                        var variant = loadVariant(rows.getString("variant_id"));
-                        require(!rows.next() && variant != null && NativePortableCustody.compatibleCatalog(
-                                CatalogCodec.definition(variant.lastValidDefinition()), candidate.variants().get(variant.id())),
-                                "Catalog change needs portable custody review");
-                    }
-                }
+                requireNativeCatalogCompatibility(candidate);
             }
             observationCatalog=new Object();
             var existing=new HashMap<String,Variant>();for(Variant v:current.variants())existing.put(v.id(),v);
@@ -472,6 +466,23 @@ public final class SqliteRepository {
             return loadCatalog();
         },permit));
     }
+    private void requireNativeCatalogCompatibility(Candidate candidate) throws Exception {
+        var checked = new HashSet<String>();
+        int towers = 0;
+        try (var query = statement("SELECT variant_id FROM towers ORDER BY id LIMIT ?",
+                NativePortableCustody.MAX_AWARD_ITEMS + 1); var rows = query.executeQuery()) {
+            while (rows.next()) {
+                require(++towers <= NativePortableCustody.MAX_AWARD_ITEMS, "Catalog custody cohort exceeds inspection bound");
+                String id = rows.getString("variant_id");
+                if (!checked.add(id)) continue;
+                var variant = loadVariant(id);
+                require(variant != null && NativePortableCustody.compatibleCatalog(
+                        CatalogCodec.definition(variant.lastValidDefinition()), candidate.variants().get(id)),
+                        "Catalog change needs portable custody review");
+            }
+        }
+    }
+
     /** Clamp live rows only. The caller already owns the catalog publication transaction. */
     private void migrateMaximumHp(String id,double maximum)throws Exception{
         require(!pendingRepresentation(id,false),"Pending maximum HP change needs resolution");
@@ -479,11 +490,10 @@ public final class SqliteRepository {
             require(!rows.next(),"Maximum HP migration blocked by tower ownership or exhausted revision");
         }
         if (portableWitness != null) {
-            try (var query = statement("SELECT id FROM towers WHERE variant_id=? AND form<>'LOST' AND maximum_hp<>?", id, maximum);
+            try (var query = statement("SELECT id FROM towers WHERE variant_id=? AND form<>'LOST' AND maximum_hp<>? ORDER BY id", id, maximum);
                  var rows = query.executeQuery()) {
-                if (rows.next()) {
+                while (rows.next()) {
                     TowerSnapshot old = loadTower(UUID.fromString(rows.getString(1)));
-                    require(!rows.next(), "Native maximum HP migration requires one tower");
                     Tower t = old.state().tower();
                     Tower migrated = new Tower(t.id(), t.variantId(), Math.min(t.hp(), maximum), maximum,
                             t.form(), t.generation(), t.deploymentRevision(), t.controller(), t.position(),

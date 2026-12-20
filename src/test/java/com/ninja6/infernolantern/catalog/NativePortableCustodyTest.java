@@ -132,6 +132,141 @@ class NativePortableCustodyTest {
     }
 
     @Test
+    void cohortCatalogRetiresAndReactivatesWithoutChangingTowerOrAwardCustody() throws Exception {
+        var file = initialAwardCohort("cohort-catalog-retirement.db", UUID.randomUUID(), 1, "other");
+        var checkpoints = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(checkpoints, true));
+        Map<UUID, TowerSnapshot> towers = new LinkedHashMap<>();
+        CampaignProgress pending;
+        try (var catalog = cohortCatalog(repo)) {
+            for (var checkpoint : checkpoints) {
+                var row = checkpoint.tower();
+                towers.put(row.state().tower().id(), row);
+            }
+            pending = get(repo.campaignAward("later", ACTOR)).orElseThrow();
+            var published = get(catalog.reload(config(Map.of("other", variant())))).snapshot();
+            assertEquals(VariantStatus.RETIRED, published.entries().get("test").status());
+            assertEquals(VariantStatus.ACTIVE, published.entries().get("other").status());
+            var held = get(repo.campaignAward("later", ACTOR)).orElseThrow();
+            assertEquals(AwardStatus.PAUSED, held.award().status());
+            assertEquals(pending.nextTower(), held.nextTower());
+            assertEquals(pending.delivered(), held.delivered());
+            assertNull(held.operation());
+            assertEquals(towers.values().stream().filter(row -> row.state().tower().variantId().equals("test")).count(),
+                    get(repo.campaignAward("welcome", ACTOR)).orElseThrow().delivered());
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var reopened = open(file, cohortWitness(new ArrayList<>(), true));
+        try (var catalog = cohortCatalog(reopened)) {
+            assertEquals(AwardStatus.PAUSED, get(reopened.campaignAward("later", ACTOR)).orElseThrow().award().status());
+            var published = get(catalog.reload(config(Map.of("test", variant(), "other", variant())))).snapshot();
+            assertEquals(VariantStatus.ACTIVE, published.entries().get("test").status());
+            var resumed = get(reopened.campaignAward("later", ACTOR)).orElseThrow();
+            assertEquals(AwardStatus.PENDING, resumed.award().status());
+            assertEquals(pending.award().id(), resumed.award().id());
+            assertEquals(pending.nextTower(), resumed.nextTower());
+            assertEquals(pending.delivered(), resumed.delivered());
+            assertNull(resumed.operation());
+            for (var entry : towers.entrySet())
+                assertEquals(entry.getValue(), get(reopened.tower(entry.getKey())).orElseThrow());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void cohortCatalogRejectsUnsafeOrRevokedPublicationAndJournalsEveryHpChange() throws Exception {
+        UUID other = UUID.randomUUID();
+        var file = initialAwardCohort("cohort-catalog-compatibility.db", other, 1, "other");
+        var checkpoints = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(checkpoints, true));
+        Map<UUID, TowerSnapshot> migrated = new LinkedHashMap<>();
+        try (var catalog = cohortCatalog(repo)) {
+            var active = config(Map.of("test", variant(), "other", variant()));
+            var original = get(catalog.reload(active)).snapshot();
+            var stored = get(repo.catalog());
+            var pending = get(repo.campaignAward("later", ACTOR)).orElseThrow();
+
+            var invalid = variant();
+            invalid.put("maximum-hp", -1);
+            assertInstanceOf(IllegalArgumentException.class, assertThrows(ExecutionException.class,
+                    () -> get(catalog.reload(config(Map.of("other", invalid))))).getCause());
+            var incompatible = variant();
+            incompatible.put("player-switches", Map.of("light", false, "defence", true));
+            assertInstanceOf(RepositoryException.Conflict.class, assertThrows(ExecutionException.class,
+                    () -> get(catalog.reload(config(Map.of("other", incompatible))))).getCause());
+            var revoked = permit();
+            revoked.revoke();
+            assertInstanceOf(RepositoryException.CommitRevoked.class, assertThrows(ExecutionException.class,
+                    () -> get(catalog.reloadYaml("schema: 1\nvariants: {}\n", revoked))).getCause());
+            assertEquals(stored, get(repo.catalog()));
+            assertEquals(original, catalog.current().orElseThrow());
+            assertEquals(pending, get(repo.campaignAward("later", ACTOR)).orElseThrow());
+            for (var checkpoint : checkpoints) {
+                var row = checkpoint.tower();
+                assertEquals(row, get(repo.tower(row.state().tower().id())).orElseThrow());
+            }
+
+            var adjusted = variant();
+            adjusted.put("maximum-hp", 200);
+            var change = config(Map.of("test", adjusted, "other", variant()));
+            var delivery = delivery(pending, 2);
+            get(repo.beginCampaignDelivery(pending, delivery, stored.revision(), permit()));
+            get(repo.completeCampaignDelivery(delivery, stored.revision(), permit()));
+            assertInstanceOf(RepositoryException.Conflict.class, assertThrows(ExecutionException.class,
+                    () -> get(catalog.reload(change))).getCause());
+            assertEquals(stored, get(repo.catalog()));
+            assertEquals(original, catalog.current().orElseThrow());
+            var saved = get(repo.awaitingCampaignSave(pending.award().id())).orElseThrow();
+            get(repo.acknowledgeSavedCampaignDelivery(new CampaignDelivery.SaveEvidence(saved, Coverage.MATCHED_COMPLETE,
+                    "e".repeat(64), ACTOR, delivery.slot(), delivery.active()), permit()));
+            var resumed = get(repo.campaignAward("later", ACTOR)).orElseThrow();
+            assertEquals(1, resumed.delivered());
+
+            get(catalog.reload(change));
+            for (var checkpoint : checkpoints) {
+                var prior = checkpoint.tower();
+                var id = prior.state().tower().id();
+                var updated = get(repo.tower(id)).orElseThrow();
+                if (checkpoint.holder().equals(other)) {
+                    assertEquals(prior, updated);
+                } else {
+                    var tower = updated.state().tower();
+                    assertEquals(prior.rowVersion() + 1, updated.rowVersion());
+                    assertEquals(200, tower.maximumHp());
+                    assertEquals(prior.state().tower().hp(), tower.hp());
+                    assertEquals(prior.state().tower().generation(), tower.generation());
+                }
+                migrated.put(id, updated);
+            }
+            assertEquals(resumed, get(repo.campaignAward("later", ACTOR)).orElseThrow());
+            var added = get(repo.tower(delivery.tower())).orElseThrow();
+            assertEquals(200, added.state().tower().maximumHp());
+            migrated.put(delivery.tower(), added);
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        checkpoints.clear();
+        var reopened = open(file, cohortWitness(checkpoints, true));
+        try {
+            assertEquals(4, checkpoints.size());
+            for (var checkpoint : checkpoints) {
+                var row = checkpoint.tower();
+                assertEquals(migrated.get(row.state().tower().id()), row);
+            }
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    private static CatalogService cohortCatalog(SqliteRepository repo) {
+        return new CatalogService(repo, new Owner(), definition -> {}, snapshot -> CompletableFuture.completedFuture(null));
+    }
+
+    @Test
     void settledAwardCohortReopensAfterNativePlacementAndBreak() throws Exception {
         var file = initialAwardCohort("world-awards.db", UUID.randomUUID(), 1);
         var observed = new ArrayList<NativePortableCustody.Checkpoint>();
@@ -368,6 +503,10 @@ class NativePortableCustodyTest {
     }
 
     private Path initialAwardCohort(String name, UUID other, int secondSlot) throws Exception {
+        return initialAwardCohort(name, other, secondSlot, "test");
+    }
+
+    private Path initialAwardCohort(String name, UUID other, int secondSlot, String otherVariant) throws Exception {
         var file = directory.resolve(name);
         var nativeStore = open(file, checkpoint -> fail("Expected empty native storage"));
         get(nativeStore.closeAsync());
@@ -382,14 +521,18 @@ class NativePortableCustodyTest {
         var synthetic = directory.resolve(name + ".fixture");
         var repo = get(SqliteRepository.open(synthetic, 8));
         try {
-            var candidate = CatalogConfig.parse(config());
-            var definition = CatalogCodec.definition(candidate.variants().get("test"));
+            var variants = new LinkedHashMap<String, Map<String, Object>>();
+            variants.put("test", variant());
+            variants.put(otherVariant, variant());
+            var candidate = CatalogConfig.parse(config(variants));
+            var definitions = new LinkedHashMap<String, Document>();
+            candidate.variants().forEach((id, definition) -> definitions.put(id, CatalogCodec.definition(definition)));
             long revision = get(repo.publishCatalog(get(repo.catalog()), CatalogCodec.candidate(candidate),
-                    Map.of("test", definition), Set.of())).revision();
+                    definitions, Set.of())).revision();
             var pair = get(repo.recordCampaignAward("welcome", ACTOR, "test", 2, revision, permit()));
             deliver(repo, pair, true, 0);
             deliver(repo, get(repo.campaignAward(pair.award().id())).orElseThrow(), true, secondSlot);
-            deliver(repo, get(repo.recordCampaignAward("welcome", other, "test", 1, revision, permit())), true, 0);
+            deliver(repo, get(repo.recordCampaignAward("welcome", other, otherVariant, 1, revision, permit())), true, 0);
             cancel(repo, get(repo.recordCampaignAward("later", ACTOR, "test", 2, revision, permit())));
         } finally {
             get(repo.closeAsync());
