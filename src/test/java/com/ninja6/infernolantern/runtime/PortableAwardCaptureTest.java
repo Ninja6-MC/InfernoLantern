@@ -50,7 +50,7 @@ class PortableAwardCaptureTest {
         registration.set(provider);
         lease.valid = false;
         assertFalse(held.current(registration::get));
-        held.close();
+        assertTrue(held.release());
         assertTrue(lease.closed);
     }
 
@@ -83,6 +83,21 @@ class PortableAwardCaptureTest {
         assertTrue(PortableAwardCapture.acquire(request, () -> null).isEmpty());
     }
 
+    @Test void leaseReleaseFailureCannotAdmitAnInvalidCaptureOrCompleteHandoff() {
+        var rejected = new Lease(new Capture(database, Map.of(), List.of()));
+        rejected.failRelease = true;
+        PaperPortableAwardProvider invalidProvider = ignored -> Optional.of(rejected);
+        assertTrue(PortableAwardCapture.acquire(request, () -> invalidProvider).isEmpty());
+        assertTrue(rejected.closed);
+
+        var admitted = new Lease(capture());
+        admitted.failRelease = true;
+        PaperPortableAwardProvider provider = ignored -> Optional.of(admitted);
+        var held = PortableAwardCapture.acquire(request, () -> provider).orElseThrow();
+        assertFalse(held.release());
+        assertTrue(admitted.closed);
+    }
+
     private static Expected issued(UUID id, long generation, long version, int bytes) {
         var tower = new Tower(id, "test", 0, 100, Form.PORTABLE, generation, 0, null, null, false, false, 0, 0);
         return new Expected(new TowerSnapshot(new State(tower, null, List.of()), version, null),
@@ -108,10 +123,14 @@ class PortableAwardCaptureTest {
         private final Capture capture;
         private boolean valid = true;
         private boolean closed;
+        private boolean failRelease;
 
         private Lease(Capture capture) { this.capture = capture; }
         @Override public Capture capture() { return capture; }
         @Override public boolean current() { return valid && !closed; }
-        @Override public void close() { closed = true; }
+        @Override public void close() {
+            closed = true;
+            if (failRelease) throw new IllegalStateException("Provider failed to release its lease");
+        }
     }
 }

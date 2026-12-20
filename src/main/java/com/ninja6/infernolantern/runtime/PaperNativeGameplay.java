@@ -87,9 +87,10 @@ public final class PaperNativeGameplay implements AutoCloseable {
             if (closed || !installed || !startup.recheckWorldCustody()) return false;
             var dropped = startup.groundItems();
             compact.start(startup.placedStates());
+            manager.registerEvents(ground, plugin);
+            if (!startup.handoffAdditionalCustody()) return false;
             ground.inspectExistingDrops(dropped.stream().map(Item::getUniqueId)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet()));
-            manager.registerEvents(ground, plugin);
             dropped.forEach(ground::resumeCommittedDrop);
             command.bind(awards, this::finishAward);
             ready = true;

@@ -15,13 +15,12 @@ import java.util.function.Supplier;
 final class PortableAwardCapture {
     private PortableAwardCapture() {}
 
-    record Held(PaperPortableAwardProvider provider, PaperPortableAwardProvider.Lease lease, Set<UUID> players)
-            implements AutoCloseable {
+    record Held(PaperPortableAwardProvider provider, PaperPortableAwardProvider.Lease lease, Set<UUID> players) {
         boolean current(Supplier<PaperPortableAwardProvider> registration) {
             return provider == registration.get() && lease.current();
         }
 
-        @Override public void close() { lease.close(); }
+        boolean release() { return PortableAwardCapture.release(lease); }
     }
 
     static Optional<Held> acquire(Request request, Supplier<PaperPortableAwardProvider> registration) {
@@ -37,7 +36,16 @@ final class PortableAwardCapture {
             retained = held.current(registration);
             return retained ? Optional.of(held) : Optional.empty();
         } finally {
-            if (!retained) lease.close();
+            if (!retained) release(lease);
+        }
+    }
+
+    private static boolean release(PaperPortableAwardProvider.Lease lease) {
+        try {
+            lease.close();
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
         }
     }
 

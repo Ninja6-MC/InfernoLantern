@@ -188,14 +188,13 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         var startup = custodyStartup;
         boolean worldCustody = startup != null && startup.hasWorldCustody();
         boolean heldCustody = worldCustody || startup != null && startup.hasAdditionalCustody();
-        if (startup == null || compactSettings == null || javaPacks == null || gameplay != null) {
-            if (startup != null) startup.close();
-            if (heldCustody) holdCompactStartup();
+        if (gameplay != null) return;
+        if (startup == null || compactSettings == null || javaPacks == null) {
+            rejectCompactStartup(startup, heldCustody);
             return;
         }
         if (!startup.configuredProviderAvailable()) {
-            startup.close();
-            if (heldCustody) holdCompactStartup();
+            rejectCompactStartup(startup, heldCustody);
             getLogger().warning("The configured portable award evidence provider is unavailable.");
             return;
         }
@@ -207,23 +206,32 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             var dispatch = catalogDispatch;
             var guard = nativeHeldGuard;
             gameplay.start(startup).whenComplete((ready, failure) -> dispatch.check(() -> {
-                startup.close();
                 if (failure == null && Boolean.TRUE.equals(ready)) {
+                    startup.close();
                     if (worldCustody && guard.publish(Set.of())) retryStartupFluidTicks();
                 } else {
-                    gameplay.close();
-                    gameplay = null;
-                    if (heldCustody) holdCompactStartup();
+                    rejectCompactStartup(startup, heldCustody);
                     getLogger().warning("Native compact gameplay startup failed.");
                 }
                 return true;
             }));
         } catch (RuntimeException unavailable) {
-            startup.close();
-            if (heldCustody) holdCompactStartup();
-            if (gameplay != null) gameplay.close();
-            gameplay = null;
+            rejectCompactStartup(startup, heldCustody);
             getLogger().warning("Native compact gameplay could not start.");
+        }
+    }
+
+    private void rejectCompactStartup(PaperPortableStartup startup, boolean heldCustody) {
+        var rejected = gameplay;
+        gameplay = null;
+        try {
+            if (heldCustody) holdCompactStartup();
+        } finally {
+            try {
+                if (rejected != null) rejected.close();
+            } finally {
+                if (startup != null) startup.close();
+            }
         }
     }
 

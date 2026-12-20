@@ -208,7 +208,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 portableLease = lease;
                 return CompletableFuture.completedFuture(true);
             } finally {
-                if (portableLease != lease) lease.close();
+                if (portableLease != lease) releasePortableLease(lease);
             }
         });
     }
@@ -646,6 +646,24 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         return portableProvider.isEmpty() || currentPortableProvider() != null;
     }
 
+    /** Hand off custody on the owner once the native safeguards are installed. */
+    boolean handoffAdditionalCustody() {
+        var lease = portableLease;
+        return lease == null || lease.current(this::currentPortableProvider) && releaseAdditionalCustody();
+    }
+
+    private boolean releaseAdditionalCustody() {
+        var lease = portableLease;
+        portableLease = null;
+        return lease == null || releasePortableLease(lease);
+    }
+
+    private boolean releasePortableLease(PortableAwardCapture.Held lease) {
+        boolean released = lease.release();
+        if (!released) plugin.getLogger().warning("The portable award evidence provider failed to release startup custody.");
+        return released;
+    }
+
     @Override public boolean permitsRelocatedPortableAwards() { return !portableProvider.isEmpty(); }
 
     @Override public boolean hasAdditionalCustody() { return portableLease != null; }
@@ -688,19 +706,20 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     @Override
     public void close() {
         closed = true;
-        fencedPlayers = Set.of();
-        observedRecovery = null;
-        expiredDuringStartup.clear();
-        if (inspection != null) finishInspection(inspection);
-        active.clear();
-        for (var chunk : retainedTickets.values()) chunk.removePluginChunkTicket(plugin);
-        retainedTickets.clear();
-        guardedCells.clear();
-        currentCohortCells = Map.of();
-        cohortRestorations = Map.of();
-        HandlerList.unregisterAll(this);
-        var lease = portableLease;
-        portableLease = null;
-        if (lease != null) lease.close();
+        try {
+            fencedPlayers = Set.of();
+            observedRecovery = null;
+            expiredDuringStartup.clear();
+            if (inspection != null) finishInspection(inspection);
+            active.clear();
+            for (var chunk : retainedTickets.values()) chunk.removePluginChunkTicket(plugin);
+            retainedTickets.clear();
+            guardedCells.clear();
+            currentCohortCells = Map.of();
+            cohortRestorations = Map.of();
+            HandlerList.unregisterAll(this);
+        } finally {
+            releaseAdditionalCustody();
+        }
     }
 }
