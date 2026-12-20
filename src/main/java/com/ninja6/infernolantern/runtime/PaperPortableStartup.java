@@ -115,7 +115,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         var repair = checkpoint.interruptedRepair();
         UUID actor = repair != null ? repair.payment().contributor()
                 : pickup == null ? holder : pickup.destination().actor();
-        fencedPlayers = holder.equals(actor) ? Set.of(holder) : Set.of(holder, actor);
+        fencedPlayers = usesConfirmedAwardHandoff(checkpoint) ? Set.of()
+                : holder.equals(actor) ? Set.of(holder) : Set.of(holder, actor);
         Expected expected = awaitOwner(() -> inspect(checkpoint));
         if (closed || expected == null) return false;
         if (needsPortableProvider(checkpoint)) {
@@ -148,7 +149,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         var current = new HashMap<Cell, UUID>();
         for (var checkpoint : checkpoints) {
             if (checkpoint.interruptedPickup() != null || checkpoint.interruptedRepair() != null) return false;
-            holders.add(checkpoint.holder());
+            if (!usesConfirmedAwardHandoff(checkpoint)) holders.add(checkpoint.holder());
             if (checkpoint.placed() != null) {
                 var tower = checkpoint.tower().state();
                 for (var component : tower.components()) {
@@ -176,6 +177,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private boolean needsPortableProvider(NativePortableCustody.Checkpoint checkpoint) {
         return !portableProvider.isEmpty() && checkpoint.tower().state().tower().form() == Form.PORTABLE
                 && checkpoint.placed() == null && checkpoint.dropped() == null;
+    }
+
+    private boolean usesConfirmedAwardHandoff(NativePortableCustody.Checkpoint checkpoint) {
+        return portableProvider.isEmpty() && checkpoint.confirmedInitialAward();
     }
 
     private static PaperPortableAwardProvider.Expected portableAward(NativePortableCustody.Checkpoint checkpoint,
@@ -246,7 +251,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         return expected.get(30, TimeUnit.SECONDS);
     }
 
-    private static ObservedRecovery observeSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
+    private ObservedRecovery observeSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
         var repair = checkpoint.interruptedRepair();
         if (repair == null || !repair.debitObserved()) {
             return matchesSaves(checkpoint, expected) ? new ObservedRecovery(checkpoint, expected, null) : null;
@@ -262,9 +267,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 .map(save -> new ObservedRecovery(checkpoint, expected, save.sha256())).orElse(null);
     }
 
-    private static boolean matchesSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
+    private boolean matchesSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
         if (checkpoint.placed() == null && checkpoint.dropped() == null) {
-            return PaperAwardSaveWitness.matchesSavedSlot(expected.holderFile(), checkpoint.holder(),
+            return usesConfirmedAwardHandoff(checkpoint)
+                    || PaperAwardSaveWitness.matchesSavedSlot(expected.holderFile(), checkpoint.holder(),
                     checkpoint.slot(), expected.item());
         }
         UUID tower = checkpoint.tower().state().tower().id();
@@ -296,8 +302,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private CompletableFuture<Expected> inspect(NativePortableCustody.Checkpoint checkpoint) {
         var server = plugin.getServer();
         if (closed || !playersOffline()) return CompletableFuture.completedFuture(null);
-        Path file = PaperAwardSaveWitness.playerDataFile(server, checkpoint.holder()).orElse(null);
-        if (file == null && !needsPortableProvider(checkpoint)) return CompletableFuture.completedFuture(null);
+        boolean needsFile = requiresRecordedPortableSlot(checkpoint);
+        Path file = needsFile ? PaperAwardSaveWitness.playerDataFile(server, checkpoint.holder()).orElse(null) : null;
+        if (needsFile && file == null) return CompletableFuture.completedFuture(null);
 
         var pickup = checkpoint.interruptedPickup();
         var repair = checkpoint.interruptedRepair();
@@ -664,7 +671,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         return released;
     }
 
-    @Override public boolean permitsRelocatedPortableAwards() { return !portableProvider.isEmpty(); }
+    @Override
+    public boolean requiresRecordedPortableSlot(NativePortableCustody.Checkpoint checkpoint) {
+        return !needsPortableProvider(checkpoint) && !usesConfirmedAwardHandoff(checkpoint);
+    }
 
     @Override public boolean hasAdditionalCustody() { return portableLease != null; }
 

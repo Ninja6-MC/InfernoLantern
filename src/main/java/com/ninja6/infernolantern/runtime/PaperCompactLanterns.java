@@ -249,7 +249,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 new RepairService(repository, catalog, scheduler, System::currentTimeMillis), paymentAvailable, slots, io);
     }
 
-    /** Register before the general marked-item interaction guard. */
+    /** Register the native interaction routes and guard marked item use. */
     public void start(List<State> resumed) {
         requireOwner();
         if (closed || started) throw new IllegalStateException("Compact routes are already started or closed");

@@ -40,7 +40,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
                             Function<String, GroundPolicy> policies) {
         this(plugin, repository, lifecycle, scheduler, policies, true);
     }
-    /** Lets a shared runtime register the specific interaction router before the generic guard. */
+    /** When registration is deferred, the native interaction router owns the use guard. */
     public PaperGroundItems(JavaPlugin plugin, SqliteRepository repository, ItemLifecycle lifecycle, WorldScheduler scheduler,
                             Function<String, GroundPolicy> policies, boolean registerListener) {
         this.plugin = Objects.requireNonNull(plugin); this.lifecycle = Objects.requireNonNull(lifecycle);
@@ -48,7 +48,10 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         this.scheduler = Objects.requireNonNull(scheduler); this.policies = Objects.requireNonNull(policies);
         Bukkit.getOnlinePlayers().forEach(p -> sessions.put(p.getUniqueId(), UUID.randomUUID()));
         if (registerListener) {
-            plugin.getServer().getPluginManager().registerEvents(this, plugin);
+            var manager = plugin.getServer().getPluginManager();
+            manager.registerEvents(this, plugin);
+            manager.registerEvent(PlayerInteractEvent.class, this, EventPriority.HIGHEST,
+                    (listener, event) -> vanillaUse((PlayerInteractEvent) event), plugin, true);
             inspectExistingDrops(Set.of());
         }
         pulse = Bukkit.getScheduler().runTaskTimer(plugin, this::physics, 1, 1);
@@ -471,8 +474,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
             if (!item.getPersistentDataContainer().has(STAGED)) inspectLoaded(item);
         }
     }
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void vanillaUse(PlayerInteractEvent event) {
+    private void vanillaUse(PlayerInteractEvent event) {
         if (identity.marked(event.getItem())) event.setCancelled(true);
     }
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

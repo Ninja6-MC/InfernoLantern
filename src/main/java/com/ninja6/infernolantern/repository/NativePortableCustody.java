@@ -121,6 +121,13 @@ public final class NativePortableCustody {
         public boolean retrieved() {
             return !cycles.isEmpty();
         }
+
+        /** A verified initial award handoff with no later inventory or world operation. */
+        public boolean confirmedInitialAward() {
+            var value = tower.state().tower();
+            return value.form() == Form.PORTABLE && value.generation() == 1 && history.size() == 1
+                    && rollbacks.isEmpty() && expandedHistory.isEmpty();
+        }
     }
 
     /** Runs on the repository worker under the owner lock. The caller independently matches durable Paper saves. */
@@ -151,6 +158,11 @@ public final class NativePortableCustody {
         /** Opt into proving current locations instead of requiring unique historical slots. */
         default boolean permitsRelocatedPortableAwards() { return false; }
 
+        /** Whether this portable checkpoint claims its historical player slot at startup. */
+        default boolean requiresRecordedPortableSlot(Checkpoint checkpoint) {
+            return !permitsRelocatedPortableAwards();
+        }
+
         /** Retain native startup ownership until the owner accepts the provider handoff. */
         default boolean hasAdditionalCustody() { return false; }
 
@@ -170,7 +182,7 @@ public final class NativePortableCustody {
             byte[] before = fingerprint(file);
             String databaseSha256 = java.util.HexFormat.of().formatHex(before);
             if (hasOutstandingAwards(connection) || !pendingRecovery && hasMultipleAwardItems(connection)) {
-                var cohort = readSettledAwards(connection, witness.permitsRelocatedPortableAwards());
+                var cohort = readSettledAwards(connection, witness);
                 var checkpoints = cohort.checkpoints();
                 if (witness.matchesAwardCustody(checkpoints, cohort.restoredTerrain(), cohort.heldDeliveries(), databaseSha256)
                         && Arrays.equals(before, fingerprint(file))) {
@@ -509,7 +521,7 @@ public final class NativePortableCustody {
     private record SettledAwards(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain,
                                  List<CampaignDelivery> heldDeliveries) {}
 
-    private static SettledAwards readSettledAwards(Connection connection, boolean permitRelocation) throws Exception {
+    private static SettledAwards readSettledAwards(Connection connection, Witness witness) throws Exception {
         verifyManagedVariants(connection);
         var actualReservations = NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new);
         var expectedReservations = new HashSet<Cell>();
@@ -538,7 +550,8 @@ public final class NativePortableCustody {
                     require(allocated.add(id));
                     var checkpoint = verified.checkpoint();
                     require(addEntityIds(currentEntities, checkpoint.tower().state()));
-                    if (!permitRelocation && checkpoint.placed() == null && checkpoint.dropped() == null)
+                    if (checkpoint.placed() == null && checkpoint.dropped() == null
+                            && witness.requiresRecordedPortableSlot(checkpoint))
                         require(occupiedSlots.add(new SavedSlot(checkpoint.holder(), checkpoint.slot())));
                     for (Cell cell : settledReservations(checkpoint))
                         require(expectedReservations.add(cell));
