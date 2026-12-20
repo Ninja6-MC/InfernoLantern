@@ -98,22 +98,24 @@ public final class PaperAwardRecovery {
         if (attempt.observed().size() == 0) return awards.recoverEmpty(evidence, permit).thenApply(result -> true);
         if (attempt.observed().equals(expected.delivery().active()))
             return acknowledge(awards, expected.awaitingSave(), saved, permit);
-        return awards.recoverStage(evidence, permit).thenComposeAsync(
-                committed -> activate(awards, expected, committed, attempt, permit, authorized, saved), owner);
+        var delivery = expected.delivery();
+        return awards.recoverStage(evidence, permit, (committed, admission) ->
+                delivery.equals(committed.delivery())
+                        && current(expected, attempt, permit, authorized, saved, delivery.staged())
+                        && activate(attempt, delivery, admission))
+                .thenCompose(committed -> committed.map(receipt ->
+                        observe(delivery, attempt, delivery.active()).thenComposeAsync(activeSave ->
+                                current(expected, attempt, permit, authorized, activeSave, delivery.active())
+                                        ? acknowledge(awards, receipt, activeSave, permit) : unavailable(), owner))
+                        .orElseGet(PaperAwardRecovery::unavailable));
     }
 
-    private CompletableFuture<Boolean> activate(CampaignAwards awards, CampaignDelivery.Recovery expected,
-            CampaignDelivery.AwaitingSave committed, Attempt attempt, CommitPermit permit, BooleanSupplier authorized,
-            PaperAwardSaveWitness.SlotCheckpoint stagedSave) {
-        var delivery = expected.delivery();
-        if (!delivery.equals(committed.delivery())
-                || !current(expected, attempt, permit, authorized, stagedSave, delivery.staged())) return unavailable();
+    private boolean activate(Attempt attempt, CampaignDelivery delivery, BooleanSupplier admission) {
+        if (!admission.getAsBoolean()) return false;
         attempt.player().getInventory().setItem(delivery.slot(), attempt.active().clone());
-        if (!slot(attempt.player(), delivery).equals(delivery.active())) return unavailable();
+        if (!slot(attempt.player(), delivery).equals(delivery.active())) return false;
         attempt.player().saveData();
-        return observe(delivery, attempt, delivery.active()).thenComposeAsync(saved ->
-                current(expected, attempt, permit, authorized, saved, delivery.active())
-                        ? acknowledge(awards, committed, saved, permit) : unavailable(), owner);
+        return true;
     }
 
     private boolean current(CampaignDelivery.Recovery expected, Attempt attempt, CommitPermit permit,

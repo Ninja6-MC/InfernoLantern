@@ -9,12 +9,15 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -138,11 +141,23 @@ public final class CampaignAwards implements AutoCloseable {
         return repository.recoverEmptyCampaignDelivery(evidence, CommitPermit.allOf(lifetime, witness));
     }
 
-    CompletableFuture<CampaignDelivery.AwaitingSave> recoverStage(CampaignDelivery.RecoveryEvidence evidence,
-            CommitPermit witness) {
-        var current = catalog.current().orElse(null);
-        if (!published(current)) return CompletableFuture.failedFuture(new IllegalStateException("Campaign catalog unavailable"));
-        return repository.recoverStagedCampaignDelivery(evidence, current.revision(), CommitPermit.allOf(lifetime, witness));
+    CompletableFuture<Optional<CampaignDelivery.AwaitingSave>> recoverStage(CampaignDelivery.RecoveryEvidence evidence,
+            CommitPermit witness, BiPredicate<CampaignDelivery.AwaitingSave, BooleanSupplier> activation) {
+        var snapshot = catalog.current().orElse(null);
+        var variant = evidence.expected().variant();
+        if (!active(snapshot, variant)) return CompletableFuture.completedFuture(Optional.empty());
+        var permit = CommitPermit.allOf(lifetime, witness);
+        return repository.recoverStagedCampaignDelivery(evidence, snapshot.revision(), permit)
+                .thenCompose(committed -> repository.operation(committed.delivery().operation()).thenCompose(found -> {
+                    var operation = found.orElse(null);
+                    if (operation == null || operation.phase() != Phase.COMPLETE
+                            || operation.rowVersion() != committed.operationVersion())
+                        return CompletableFuture.completedFuture(Optional.empty());
+                    var expected = new TowerSnapshot(operation.intent().after(), committed.towerVersion(), null);
+                    return activateObserved(snapshot, variant, expected, permit,
+                            admission -> activation.test(committed, admission))
+                            .thenApply(activated -> activated ? Optional.of(committed) : Optional.empty());
+                }));
     }
 
     private CompletableFuture<Result> deliver(CampaignProgress progress) {
@@ -150,8 +165,8 @@ public final class CampaignAwards implements AutoCloseable {
         if(progress.award().status()==AwardStatus.DELIVERED)return done(Stop.DELIVERED,progress);
         if(progress.award().status()==AwardStatus.PAUSED)return done(Stop.PAUSED,progress);
         Snapshot snapshot=catalog.current().orElse(null);
-        if(!active(snapshot,progress))return done(Stop.PENDING,progress);
-        return onOwner(()->active(snapshot,progress)?inventory.prepare(progress,UUID.randomUUID()):null)
+        if(!active(snapshot,progress.award().variantId()))return done(Stop.PENDING,progress);
+        return onOwner(()->active(snapshot,progress.award().variantId())?inventory.prepare(progress,UUID.randomUUID()):null)
                 .thenCompose(prepared->{
                     if(prepared==null)return done(Stop.PENDING,progress);
                     CampaignDelivery proof=prepared.proof();
@@ -169,7 +184,7 @@ public final class CampaignAwards implements AutoCloseable {
             Prepared prepared,CommitPermit permit) {
         CampaignDelivery proof=prepared.proof();
         return onOwner(()->{
-            BooleanSupplier admission=()->active(snapshot,progress)&&authorized(permit);
+            BooleanSupplier admission=()->active(snapshot,progress.award().variantId())&&authorized(permit);
             if(!admission.getAsBoolean())return Stage.NO_WRITE;
             Stage staged=prepared.stage(admission);
             return staged==Stage.VERIFIED&&!prepared.verify()?Stage.UNCERTAIN:staged;
@@ -186,12 +201,17 @@ public final class CampaignAwards implements AutoCloseable {
 
     private CompletableFuture<Boolean> activate(CampaignProgress progress,Snapshot snapshot,Operation operation,Prepared prepared) {
         var expected=new TowerSnapshot(operation.intent().after(),operation.intent().expectedRowVersion()+2,null);
+        return activateObserved(snapshot, progress.award().variantId(), expected, prepared.permit(), prepared::activate);
+    }
+
+    private CompletableFuture<Boolean> activateObserved(Snapshot snapshot, String variant, TowerSnapshot expected,
+            CommitPermit permit, Predicate<BooleanSupplier> activation) {
         return repository.observeTower(expected).thenCompose(observed->{
             if(observed.isEmpty())return CompletableFuture.completedFuture(false);
             var observation=observed.get();
             return onOwner(()->{
-                BooleanSupplier admission=()->active(snapshot,progress)&&authorized(prepared.permit())&&observation.current();
-                return admission.getAsBoolean()&&prepared.activate(admission);
+                BooleanSupplier admission=()->active(snapshot,variant)&&authorized(permit)&&observation.current();
+                return admission.getAsBoolean()&&activation.test(admission);
             }).whenComplete((value,failure)->observation.close());
         });
     }
@@ -219,9 +239,9 @@ public final class CampaignAwards implements AutoCloseable {
     }
 
     private boolean published(Snapshot snapshot) { return !closed&&snapshot!=null&&catalog.isPublished(snapshot); }
-    private boolean active(Snapshot snapshot,CampaignProgress progress) {
+    private boolean active(Snapshot snapshot,String variant) {
         if(!published(snapshot))return false;
-        var entry=snapshot.entries().get(progress.award().variantId());
+        var entry=snapshot.entries().get(variant);
         return entry!=null&&entry.status()==VariantStatus.ACTIVE;
     }
     private <T> CompletableFuture<T> onOwner(Supplier<T> action) {
