@@ -201,6 +201,30 @@ class CampaignAwardsTest {
         assertTrue(get(repository.operation(save.delivery().operation())).orElseThrow().evidence().contains("a".repeat(64)));
     }
 
+    @Test void distinctCampaignsCannotHoldTheSameRecipientSlot() throws Exception {
+        var revision = get(repository.catalog()).revision();
+        var first = get(repository.recordCampaignAward("welcome", recipient, "test", 1, revision, new CommitPermit()));
+        var second = get(repository.recordCampaignAward("repeat", recipient, "test", 1, revision, new CommitPermit()));
+        var staged = new ResourceBytes(new byte[]{1});
+        var active = new ResourceBytes(new byte[]{2});
+        var one = new CampaignDelivery(first.award().id(), first.plannedTower(), UUID.randomUUID(),
+                recipient, UUID.randomUUID(), 2, staged, active);
+        var two = new CampaignDelivery(second.award().id(), second.plannedTower(), UUID.randomUUID(),
+                recipient, UUID.randomUUID(), 2, staged, active);
+        var attempts = java.util.List.of(repository.beginCampaignDelivery(first, one, revision, new CommitPermit()),
+                repository.beginCampaignDelivery(second, two, revision, new CommitPermit()));
+        get(CompletableFuture.allOf(attempts.stream().map(attempt -> attempt.handle((value, error) -> null))
+                .toArray(CompletableFuture[]::new)));
+        boolean firstWon = !attempts.getFirst().isCompletedExceptionally();
+        assertNotEquals(firstWon, !attempts.getLast().isCompletedExceptionally());
+        assertEquals(firstWon ? first.plannedTower() : second.plannedTower(),
+                get(firstWon ? attempts.getFirst() : attempts.getLast()).intent().towerId());
+        assertNull(get(repository.campaignAward((firstWon ? second : first).award().id())).orElseThrow().nextTower());
+        get(repository.cancelCampaignDelivery(firstWon ? one : two));
+        assertEquals((firstWon ? two : one).operation(), get(repository.beginCampaignDelivery(
+                firstWon ? second : first, firstWon ? two : one, revision, new CommitPermit())).intent().id());
+    }
+
     @Test void explicitRetryCanConfirmTheExistingSaveWithoutWritingAnotherItem() throws Exception {
         var service = service(2);
         slots.free = 2;

@@ -8,6 +8,8 @@ native-catalog:
     protection-mode: named
     # Name of the plugin providing native structure protection decisions in named mode.
     protection-provider: ""
+    # Optional plugin providing complete matched custody for moved or gifted portable awards.
+    portable-award-provider: ""
     campaigns: {}
     ground-policy:
       survives-fire-lava: true

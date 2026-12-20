@@ -97,7 +97,8 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(nativeHeldFluids, this);
         getServer().getPluginManager().registerEvents(new PaperPistonGuard(heldGuard::reserved), this);
         if (compactSettings != null) {
-            custodyStartup = new PaperPortableStartup(this, heldGuard, compactSettings.groundPolicy());
+            custodyStartup = new PaperPortableStartup(this, heldGuard, compactSettings.groundPolicy(),
+                    compactSettings.portableAwardProvider());
             getServer().getPluginManager().registerEvents(custodyStartup, this);
         }
         Path directory = getDataFolder().toPath();
@@ -133,7 +134,7 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     }
 
     private record CompactSettings(Map<String, CampaignAwards.Campaign> campaigns, String protectionProvider,
-                                   GroundPolicy groundPolicy) {}
+                                   GroundPolicy groundPolicy, String portableAwardProvider) {}
 
     /** Empty selects built-in protection only after the operator explicitly chose stock-paper. */
     static String compactProtectionProvider(Object mode, Object provider) {
@@ -165,9 +166,12 @@ public final class InfernoLanternPlugin extends JavaPlugin {
                 throw new IllegalArgumentException("Compact ground policy requires a configuration section");
             var groundPolicy = parseCompactGroundPolicy(policy instanceof ConfigurationSection section
                     ? section.getValues(false) : Map.of());
-            return new CompactSettings(campaigns, provider, groundPolicy);
+            Object custody = getConfig().get(key + ".portable-award-provider", "");
+            if (!(custody instanceof String name) || !name.isEmpty() && !name.matches("[A-Za-z0-9_.-]{1,64}"))
+                throw new IllegalArgumentException("Portable award evidence requires a valid plugin name");
+            return new CompactSettings(campaigns, provider, groundPolicy, name);
         } catch (IllegalArgumentException invalid) {
-            getLogger().warning("Native compact gameplay configuration rejected. Check Java pack, protection, campaign and ground settings.");
+            getLogger().warning("Native compact gameplay configuration rejected. Check Java pack, protection, campaign, ground and portable award evidence settings.");
             return null;
         }
     }
@@ -183,9 +187,15 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     private void startCompactGameplay() {
         var startup = custodyStartup;
         boolean worldCustody = startup != null && startup.hasWorldCustody();
-        if (startup == null || compactSettings == null || javaPacks == null || gameplay != null) {
-            if (startup != null) startup.close();
-            if (worldCustody) holdCompactStartup();
+        boolean heldCustody = worldCustody || startup != null && startup.hasAdditionalCustody();
+        if (gameplay != null) return;
+        if (startup == null || compactSettings == null || javaPacks == null) {
+            rejectCompactStartup(startup, heldCustody);
+            return;
+        }
+        if (!startup.configuredProviderAvailable()) {
+            rejectCompactStartup(startup, heldCustody);
+            getLogger().warning("The configured portable award evidence provider is unavailable.");
             return;
         }
         if (!startup.hasCustody()) startup.close();
@@ -196,23 +206,32 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             var dispatch = catalogDispatch;
             var guard = nativeHeldGuard;
             gameplay.start(startup).whenComplete((ready, failure) -> dispatch.check(() -> {
-                startup.close();
                 if (failure == null && Boolean.TRUE.equals(ready)) {
+                    startup.close();
                     if (worldCustody && guard.publish(Set.of())) retryStartupFluidTicks();
                 } else {
-                    gameplay.close();
-                    gameplay = null;
-                    if (worldCustody) holdCompactStartup();
+                    rejectCompactStartup(startup, heldCustody);
                     getLogger().warning("Native compact gameplay startup failed.");
                 }
                 return true;
             }));
         } catch (RuntimeException unavailable) {
-            startup.close();
-            if (worldCustody) holdCompactStartup();
-            if (gameplay != null) gameplay.close();
-            gameplay = null;
+            rejectCompactStartup(startup, heldCustody);
             getLogger().warning("Native compact gameplay could not start.");
+        }
+    }
+
+    private void rejectCompactStartup(PaperPortableStartup startup, boolean heldCustody) {
+        var rejected = gameplay;
+        gameplay = null;
+        try {
+            if (heldCustody) holdCompactStartup();
+        } finally {
+            try {
+                if (rejected != null) rejected.close();
+            } finally {
+                if (startup != null) startup.close();
+            }
         }
     }
 
