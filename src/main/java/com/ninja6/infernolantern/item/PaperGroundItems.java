@@ -3,6 +3,7 @@ package com.ninja6.infernolantern.item;
 import com.ninja6.infernolantern.repository.*;
 import com.ninja6.infernolantern.repository.NativePortableCustody.GroundLossPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
+import com.ninja6.infernolantern.structure.PaperStockPlacement;
 import org.bukkit.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
@@ -479,7 +480,10 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     }
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void vanillaPlace(org.bukkit.event.block.BlockPlaceEvent event) {
-        if (identity.marked(event.getItemInHand())) { event.setCancelled(true); privateRejection(event.getPlayer()); }
+        if (!PaperStockPlacement.isProbe(event) && identity.marked(event.getItemInHand())) {
+            event.setCancelled(true);
+            privateRejection(event.getPlayer());
+        }
     }
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void consume(PlayerItemConsumeEvent event) {
