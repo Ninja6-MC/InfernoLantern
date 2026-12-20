@@ -103,6 +103,35 @@ class NativePortableCustodyTest {
     }
 
     @Test
+    void portableLocationWitnessReceivesTheDatabaseDigestAndCanResolveHistoricalSlotReuse() throws Exception {
+        var file = initialAwardCohort("relocated-award-slot.db", UUID.randomUUID(), 0);
+        String digest = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+        var witness = new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return fail("Expected one matched capture for the cohort");
+            }
+            @Override public boolean permitsRelocatedPortableAwards() { return true; }
+            @Override public boolean hasAdditionalCustody() { return true; }
+            @Override public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
+                    Map<Cell, String> restored, List<CampaignDelivery> held, String databaseSha256) {
+                assertEquals(digest, databaseSha256);
+                assertEquals(3, checkpoints.size());
+                assertEquals(2, checkpoints.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0).count());
+                return true;
+            }
+        };
+        var reopened = open(file, witness);
+        try {
+            assertTrue(reopened.resumedWorldCustody());
+            reopened.holdResumedWorldCustody();
+            assertThrows(ExecutionException.class, () -> get(reopened.catalog()));
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
     void settledAwardCohortReopensAfterNativePlacementAndBreak() throws Exception {
         var file = initialAwardCohort("world-awards.db", UUID.randomUUID(), 1);
         var observed = new ArrayList<NativePortableCustody.Checkpoint>();

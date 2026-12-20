@@ -119,3 +119,23 @@ receipt. Configuring additional native awards requires recovery for interrupted
 initial delivery. The campaign
 service and journal support larger quantities and distinct recipients outside
 this native mode.
+
+### Saved custody after a move or gift
+
+Set `native-catalog.compact-gameplay.portable-award-provider` to the name of the enabled
+Paper plugin that registers the `PaperPortableAwardProvider` service. The provider must
+have its capture ready by the native startup check. When configured, the service is required
+for settled portable awards, including awards still in their original slots.
+
+The service matches the exact native database digest and current tower rows to a single
+independently captured view of player inventories, ender storage, world containers, and
+world entities. Capture coverage includes offline players, unloaded regions and nested
+storage. It reports every occurrence by tower identity, including stale generations and
+conflicting item bytes. The provider retains a custody lease through gameplay handoff and
+withdraws it if storage changes, evidence is incomplete, or the scope cannot stay fenced.
+
+A complete capture can verify a gift in a different player's slot or a transferred item in
+a container. Missing, stale, and ambiguous evidence keeps startup held. The built-in Paper
+slot witness remains the default when no provider is configured. A live provider and its
+saved scope must be verified on the target server before relying on relocated custody.
+Native campaign issuance retains the current single-item limit.

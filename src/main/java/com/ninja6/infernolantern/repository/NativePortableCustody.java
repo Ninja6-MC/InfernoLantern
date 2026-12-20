@@ -128,6 +128,11 @@ public final class NativePortableCustody {
     public interface Witness {
         boolean matches(Checkpoint checkpoint) throws Exception;
 
+        /** Match against the fingerprint of the exact read-only database inspection. */
+        default boolean matches(Checkpoint checkpoint, String databaseSha256) throws Exception {
+            return matches(checkpoint);
+        }
+
         /** Verify the saved slots and authoritative shared terrain under one retained startup fence. */
         default boolean matchesSettledAwards(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain)
                 throws Exception { return false; }
@@ -137,6 +142,17 @@ public final class NativePortableCustody {
                 List<CampaignDelivery> heldDeliveries) throws Exception {
             return heldDeliveries.isEmpty() && matchesSettledAwards(checkpoints, restoredTerrain);
         }
+
+        default boolean matchesAwardCustody(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain,
+                List<CampaignDelivery> heldDeliveries, String databaseSha256) throws Exception {
+            return matchesAwardCustody(checkpoints, restoredTerrain, heldDeliveries);
+        }
+
+        /** Opt into proving current locations instead of requiring unique historical slots. */
+        default boolean permitsRelocatedPortableAwards() { return false; }
+
+        /** Retain native startup ownership until the owner accepts the provider handoff. */
+        default boolean hasAdditionalCustody() { return false; }
 
         default boolean recheckInterruptedPickup(Checkpoint checkpoint) throws Exception { return false; }
 
@@ -152,27 +168,28 @@ public final class NativePortableCustody {
     static Optional<Match> match(Path file, Connection connection, Witness witness, boolean pendingRecovery) {
         try {
             byte[] before = fingerprint(file);
+            String databaseSha256 = java.util.HexFormat.of().formatHex(before);
             if (hasOutstandingAwards(connection) || !pendingRecovery && hasMultipleAwardItems(connection)) {
-                var cohort = readSettledAwards(connection);
+                var cohort = readSettledAwards(connection, witness.permitsRelocatedPortableAwards());
                 var checkpoints = cohort.checkpoints();
-                if (witness.matchesAwardCustody(checkpoints, cohort.restoredTerrain(), cohort.heldDeliveries())
+                if (witness.matchesAwardCustody(checkpoints, cohort.restoredTerrain(), cohort.heldDeliveries(), databaseSha256)
                         && Arrays.equals(before, fingerprint(file))) {
                     boolean worldCustody = checkpoints.stream().anyMatch(checkpoint -> hasWorldCustody(checkpoint)
                             || !checkpoint.cycles().isEmpty() || !checkpoint.rollbacks().isEmpty());
-                    return Optional.of(new Match(null, worldCustody));
+                    return Optional.of(new Match(null, worldCustody || witness.hasAdditionalCustody()));
                 }
                 return Optional.empty();
             }
             var checkpoint = read(connection, pendingRecovery).orElse(null);
             if (checkpoint != null) {
-                if (!witness.matches(checkpoint)) return Optional.empty();
+                if (!witness.matches(checkpoint, databaseSha256)) return Optional.empty();
                 // Debit diagnostics never enter the writer transaction. Repeat both checks here.
                 var repair = checkpoint.interruptedRepair();
                 if (repair != null && repair.debitObserved() && !witness.recheckInterruptedRepair(checkpoint))
                     return Optional.empty();
             }
             if (Arrays.equals(before, fingerprint(file)))
-                return Optional.of(new Match(checkpoint, checkpoint != null && hasWorldCustody(checkpoint)));
+                return Optional.of(new Match(checkpoint, checkpoint != null && (hasWorldCustody(checkpoint) || witness.hasAdditionalCustody())));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception unavailable) { /* Preserve an unrecognized or unavailable checkpoint. */ }
@@ -492,7 +509,7 @@ public final class NativePortableCustody {
     private record SettledAwards(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain,
                                  List<CampaignDelivery> heldDeliveries) {}
 
-    private static SettledAwards readSettledAwards(Connection connection) throws Exception {
+    private static SettledAwards readSettledAwards(Connection connection, boolean permitRelocation) throws Exception {
         verifyManagedVariants(connection);
         var actualReservations = NativeReservationSnapshot.inspect(connection).orElseThrow(IOException::new);
         var expectedReservations = new HashSet<Cell>();
@@ -521,7 +538,7 @@ public final class NativePortableCustody {
                     require(allocated.add(id));
                     var checkpoint = verified.checkpoint();
                     require(addEntityIds(currentEntities, checkpoint.tower().state()));
-                    if (checkpoint.placed() == null && checkpoint.dropped() == null)
+                    if (!permitRelocation && checkpoint.placed() == null && checkpoint.dropped() == null)
                         require(occupiedSlots.add(new SavedSlot(checkpoint.holder(), checkpoint.slot())));
                     for (Cell cell : settledReservations(checkpoint))
                         require(expectedReservations.add(cell));

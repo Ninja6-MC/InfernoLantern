@@ -13,6 +13,7 @@ import com.ninja6.infernolantern.repository.NativePortableCustody.SettledDrop;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ComponentKind;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Ground;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
@@ -56,6 +57,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private final JavaPlugin plugin;
     private final PaperHeldReservationGuard guard;
     private final GroundPolicy groundPolicy;
+    private final String portableProvider;
+    private volatile PortableAwardCapture.Held portableLease;
     private volatile Set<UUID> fencedPlayers = Set.of();
     private volatile boolean closed;
     private volatile ObservedRecovery observedRecovery;
@@ -69,9 +72,15 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private volatile boolean cohort;
 
     public PaperPortableStartup(JavaPlugin plugin, PaperHeldReservationGuard guard, GroundPolicy groundPolicy) {
+        this(plugin, guard, groundPolicy, "");
+    }
+
+    public PaperPortableStartup(JavaPlugin plugin, PaperHeldReservationGuard guard, GroundPolicy groundPolicy,
+            String portableProvider) {
         this.plugin = plugin;
         this.guard = guard;
         this.groundPolicy = groundPolicy;
+        this.portableProvider = portableProvider;
     }
 
     private record Expected(Path holderFile, ResourceBytes item, Path destinationFile) {}
@@ -95,6 +104,11 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     @Override
     public boolean matches(NativePortableCustody.Checkpoint checkpoint) throws Exception {
+        return matches(checkpoint, "");
+    }
+
+    @Override
+    public boolean matches(NativePortableCustody.Checkpoint checkpoint, String databaseSha256) throws Exception {
         if (closed) return false;
         var pickup = checkpoint.interruptedPickup();
         UUID holder = checkpoint.holder();
@@ -104,6 +118,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         fencedPlayers = holder.equals(actor) ? Set.of(holder) : Set.of(holder, actor);
         Expected expected = awaitOwner(() -> inspect(checkpoint));
         if (closed || expected == null) return false;
+        if (needsPortableProvider(checkpoint)) {
+            return acquirePortableLease(databaseSha256, List.of(portableAward(checkpoint, expected)));
+        }
         var observed = observeSaves(checkpoint, expected);
         if (observed == null) return false;
         if (pickup != null || repair != null) observedRecovery = observed;
@@ -119,6 +136,12 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     @Override
     public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
             Map<Cell, String> restoredTerrain, List<CampaignDelivery> heldDeliveries) throws Exception {
+        return matchesAwardCustody(checkpoints, restoredTerrain, heldDeliveries, "");
+    }
+
+    @Override
+    public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
+            Map<Cell, String> restoredTerrain, List<CampaignDelivery> heldDeliveries, String databaseSha256) throws Exception {
         if (closed) return false;
         var holders = new HashSet<UUID>();
         for (var held : heldDeliveries) holders.add(held.recipient());
@@ -139,11 +162,55 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         currentCohortCells = Map.copyOf(current);
         cohortRestorations = restoredTerrain;
         cohort = true;
+        var portable = new ArrayList<PaperPortableAwardProvider.Expected>();
         for (var checkpoint : checkpoints) {
             Expected expected = awaitOwner(() -> inspect(checkpoint));
-            if (closed || expected == null || !matchesSaves(checkpoint, expected)) return false;
+            if (closed || expected == null) return false;
+            if (needsPortableProvider(checkpoint)) portable.add(portableAward(checkpoint, expected));
+            else if (!matchesSaves(checkpoint, expected)) return false;
         }
+        if (!portable.isEmpty() && !acquirePortableLease(databaseSha256, portable)) return false;
         return awaitOwner(() -> CompletableFuture.completedFuture(!closed && recheckWorldCustody()));
+    }
+
+    private boolean needsPortableProvider(NativePortableCustody.Checkpoint checkpoint) {
+        return !portableProvider.isEmpty() && checkpoint.tower().state().tower().form() == Form.PORTABLE
+                && checkpoint.placed() == null && checkpoint.dropped() == null;
+    }
+
+    private static PaperPortableAwardProvider.Expected portableAward(NativePortableCustody.Checkpoint checkpoint,
+            Expected expected) {
+        return new PaperPortableAwardProvider.Expected(checkpoint.tower(), expected.item());
+    }
+
+    private PaperPortableAwardProvider currentPortableProvider() {
+        PaperPortableAwardProvider result = null;
+        for (var service : plugin.getServer().getServicesManager().getRegistrations(PaperPortableAwardProvider.class)) {
+            if (!service.getPlugin().isEnabled() || !portableProvider.equals(service.getPlugin().getName())) continue;
+            if (result != null) return null;
+            result = service.getProvider();
+        }
+        return result;
+    }
+
+    private boolean acquirePortableLease(String databaseSha256, List<PaperPortableAwardProvider.Expected> awards)
+            throws Exception {
+        var request = new PaperPortableAwardProvider.Request(databaseSha256, awards);
+        return awaitOwner(() -> {
+            if (closed || portableLease != null) return CompletableFuture.completedFuture(false);
+            var lease = PortableAwardCapture.acquire(request, this::currentPortableProvider).orElse(null);
+            if (lease == null) return CompletableFuture.completedFuture(false);
+            try {
+                var players = new HashSet<>(fencedPlayers);
+                players.addAll(lease.players());
+                fencedPlayers = Set.copyOf(players);
+                if (!playersOffline()) return CompletableFuture.completedFuture(false);
+                portableLease = lease;
+                return CompletableFuture.completedFuture(true);
+            } finally {
+                if (portableLease != lease) lease.close();
+            }
+        });
     }
 
     @Override
@@ -230,7 +297,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         var server = plugin.getServer();
         if (closed || !playersOffline()) return CompletableFuture.completedFuture(null);
         Path file = PaperAwardSaveWitness.playerDataFile(server, checkpoint.holder()).orElse(null);
-        if (file == null) return CompletableFuture.completedFuture(null);
+        if (file == null && !needsPortableProvider(checkpoint)) return CompletableFuture.completedFuture(null);
 
         var pickup = checkpoint.interruptedPickup();
         var repair = checkpoint.interruptedRepair();
@@ -560,7 +627,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     /** Recheck on the owner immediately before handing custody to the gameplay routes. */
     public boolean recheckWorldCustody() {
         if (!hasCustody()) return true;
-        if (!playersOffline()) return false;
+        if (!playersOffline() || portableLease != null
+                && !portableLease.current(this::currentPortableProvider)) return false;
         for (var state : active) {
             Ground drop = state.current() == null ? null : state.current().drop();
             if (drop != null && expiredDuringStartup.contains(drop.entity())) return false;
@@ -574,7 +642,15 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     public boolean hasWorldCustody() { return !active.isEmpty(); }
 
-    public boolean hasCustody() { return hasWorldCustody() || cohort && !fencedPlayers.isEmpty(); }
+    public boolean configuredProviderAvailable() {
+        return portableProvider.isEmpty() || currentPortableProvider() != null;
+    }
+
+    @Override public boolean permitsRelocatedPortableAwards() { return !portableProvider.isEmpty(); }
+
+    @Override public boolean hasAdditionalCustody() { return portableLease != null; }
+
+    public boolean hasCustody() { return hasWorldCustody() || hasAdditionalCustody() || cohort && !fencedPlayers.isEmpty(); }
 
     public List<Item> groundItems() {
         var items = new ArrayList<Item>();
@@ -623,5 +699,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         currentCohortCells = Map.of();
         cohortRestorations = Map.of();
         HandlerList.unregisterAll(this);
+        var lease = portableLease;
+        portableLease = null;
+        if (lease != null) lease.close();
     }
 }

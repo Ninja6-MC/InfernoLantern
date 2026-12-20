@@ -1392,6 +1392,17 @@ public final class SqliteRepository {
         }
     }
 
+    private void requireUnclaimedCampaignSlot(CampaignDelivery incoming)throws SQLException{
+        try(var query=statement("SELECT o.effects_version,o.effects FROM campaign_progress c "
+                + "JOIN awards a ON a.id=c.award_id JOIN operations o ON o.id=c.operation_id WHERE a.recipient=?",
+                incoming.recipient());var rows=query.executeQuery()){
+            while(rows.next()){
+                var held=CampaignDelivery.decode(new Document(rows.getInt("effects_version"),rows.getString("effects")));
+                require(held.slot()!=incoming.slot(),"Campaign recipient slot is already held for delivery");
+            }
+        }
+    }
+
     /** A fresh claim links the sole next identity and its exact slot intent atomically. */
     public CompletableFuture<Operation> beginCampaignDelivery(CampaignProgress expected,CampaignDelivery proof,
             long catalogRevision,CommitPermit permit){
@@ -1401,6 +1412,7 @@ public final class SqliteRepository {
             require(expected.equals(current)&&current.award().status()==AwardStatus.PENDING&&current.operation()==null
                     &&current.award().recipient().equals(proof.recipient())&&current.plannedTower().equals(proof.tower()),
                     "Stale campaign admission");
+            requireUnclaimedCampaignSlot(proof);
             require(loadCatalog().revision()==catalogRevision,"Catalog changed before delivery");
             Variant variant=loadVariant(current.award().variantId());
             require(variant!=null&&catalogManaged(variant.id())&&variant.status()==VariantStatus.ACTIVE,"Unavailable campaign variant");
