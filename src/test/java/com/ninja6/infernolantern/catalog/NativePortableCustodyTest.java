@@ -42,6 +42,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ninja6.infernolantern.catalog.CatalogTestSupport.*;
@@ -129,6 +130,78 @@ class NativePortableCustodyTest {
         } finally {
             get(reopened.closeAsync());
         }
+    }
+
+    @Test
+    void confirmedAwardSurvivesHandoffWithoutClaimingItsHistoricalSlotAgain() throws Exception {
+        var file = directory.resolve("confirmed-award-handoff.db");
+        var created = open(file, checkpoint -> fail("Expected an empty native store"));
+        CampaignDelivery delivery;
+        try {
+            delivery = deliver(created, register(created), true);
+        } finally {
+            get(created.closeAsync());
+        }
+
+        var receivedBy = UUID.randomUUID();
+        var base = new Position(WORLD, 4, 70, 4, "north");
+        var reopened = open(file, checkpoint -> {
+            assertTrue(checkpoint.confirmedInitialAward());
+            assertEquals(delivery.active(), checkpoint.item());
+            return true;
+        });
+        try {
+            var retry = get(reopened.recordCampaignAward("welcome", ACTOR, "test", 1,
+                    get(reopened.catalog()).revision(), permit()));
+            assertEquals(delivery.award(), retry.award().id());
+            assertEquals(1, retry.delivered());
+            assertNull(retry.nextTower());
+            assertTrue(get(reopened.pendingCampaignRecovery(delivery.award())).isEmpty());
+            assertEquals(List.of(delivery.tower()), get(reopened.awardTowerIds(delivery.award(), null, 2)));
+
+            var placement = nativePlacementIntent(reopened, delivery.tower(), base, ACTIVE, receivedBy, 2);
+            var duplicate = nativePlacementIntent(reopened, delivery.tower(), base, ACTIVE, ACTOR, 0);
+            completeNativeStructure(reopened, placement);
+            assertThrows(ExecutionException.class, () -> get(reopened.beginStructureIntent(duplicate, 1)));
+            assertEquals(2, get(reopened.tower(delivery.tower())).orElseThrow().state().tower().generation());
+        } finally {
+            get(reopened.closeAsync());
+        }
+
+        var placed = open(file, checkpoint -> {
+            assertFalse(checkpoint.confirmedInitialAward());
+            assertEquals(receivedBy, checkpoint.holder());
+            assertEquals(2, checkpoint.slot());
+            assertNotNull(checkpoint.placed());
+            return true;
+        });
+        get(placed.closeAsync());
+    }
+
+    @Test
+    void confirmedAwardsCanShareHistoricalSlotsWhenTheWitnessDoesNotClaimThem() throws Exception {
+        var file = initialAwardCohort("confirmed-awards-share-old-slot.db", UUID.randomUUID(), 0);
+        var admitted = new AtomicInteger();
+        var witness = new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return fail("Expected one matched cohort");
+            }
+
+            @Override public boolean requiresRecordedPortableSlot(NativePortableCustody.Checkpoint checkpoint) {
+                return !checkpoint.confirmedInitialAward();
+            }
+
+            @Override public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
+                    Map<Cell, String> restored, List<CampaignDelivery> held) {
+                assertEquals(3, checkpoints.size());
+                assertTrue(held.isEmpty());
+                for (var checkpoint : checkpoints) assertTrue(checkpoint.confirmedInitialAward());
+                admitted.set(checkpoints.size());
+                return true;
+            }
+        };
+        get(open(file, witness).closeAsync());
+        assertEquals(3, admitted.get());
     }
 
     @Test
@@ -479,6 +552,7 @@ class NativePortableCustodyTest {
         var settled = open(file, checkpoint -> { observed.set(checkpoint); return true; });
         try {
             assertEquals(proof.tower(), observed.get().tower().state().tower().id());
+            assertTrue(observed.get().confirmedInitialAward());
         } finally {
             get(settled.closeAsync());
         }

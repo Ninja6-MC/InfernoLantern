@@ -203,8 +203,12 @@ them before awarding the lantern. Startup checks the policy associated with
 existing custody and holds when the configuration differs.
 
 Clean restart admission covers settled compact or expanded placement, a
-settled structure-break, blast or expanded recovery drop, and a portable item in its
-exact recorded player slot. For a placed lantern, startup checks the
+settled structure-break, blast or expanded recovery drop, and verified portable
+custody. An independently acknowledged initial award may move before its first
+placement. Stock startup uses its durable delivery receipt and does not require
+the original player slot. Later portable custody after pickup or a compensated
+placement still requires its exact recorded slot on stock Paper. For a placed
+lantern, startup checks the
 reservations, recorded footprint and exact saved visual and helmet. The placer’s saved inventory must have no copy of that lantern. The
 startup uses the saved catalog configuration and rechecks the placed evidence
 before enabling gameplay. The player can then break and retrieve the same
@@ -241,9 +245,9 @@ not consume that physical history capacity. The runtime admits a new
 placement only if the remaining journal capacity can hold a full cycle.
 The separate expansion history budget reserves space for an exit when
 admitting an expansion.
-Leave the portable item in its recorded slot before stopping. A restart with
-an unacknowledged delivery, a moved portable item, or uncertain evidence holds
-the store for review. The compact runtime can
+Keep a recovered portable item in its recorded slot before stopping unless
+a configured provider can verify its current location. Unacknowledged deliveries
+remain fenced until the runtime can prove their exact outcome. The compact runtime can
 [roll back one interrupted pickup](RECONCILIATION.md#native-compact-pickup-interrupted-before-effects)
 when the original drop and empty destination are still independently verified.
 It can also release an unarmed repair reservation after verifying the source

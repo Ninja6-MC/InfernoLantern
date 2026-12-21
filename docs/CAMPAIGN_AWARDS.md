@@ -106,10 +106,10 @@ Java pack readiness, the Paper inventory fence, and an independent player-save
 reader on the pinned Paper build. Catalog-only and prototype modes leave campaign
 awards unavailable.
 
-For stores with multiple award items, startup checks each settled identity in its
-saved slot or its recorded world position. It retains recipient login fences and
-verified world chunks until the gameplay owner registers all matched placements
-and drops. When towers reused a cell, the last verified release supplies its
+For stores with multiple award items, startup verifies the award ledger alongside
+any player-slot or world custody that still requires separate evidence. It
+retains required recipient login fences and verified world chunks until the
+gameplay owner registers all matched placements and drops. When towers reused a cell, the last verified release supplies its
 exact restored terrain. Conflicting historical releases without an authoritative
 order hold the store for inspection. Structurally verified unresolved deliveries
 stay pinned while settled custody resumes.
@@ -122,7 +122,20 @@ this native mode.
 
 ### Saved custody after a move or gift
 
-Set `native-catalog.compact-gameplay.portable-award-provider` to the name of the enabled
+On stock Paper, after an initial award is independently acknowledged, it can
+move between inventories or into a container before its first placement. The
+confirmed delivery stays recorded across restart without requiring the original
+slot. Placing the lantern still requires the current tower identity and
+generation, an authorized player, and the exact held stack. At most one
+placement can advance that generation. The receipt never reissues the item if
+it is missing or destroyed.
+
+Interrupted deliveries still need exact save evidence. After a tower has been
+placed and retrieved, or a placement has been compensated, the stock startup
+check still requires the recorded portable slot and matching world evidence.
+
+Servers that require complete whereabouts evidence can set
+`native-catalog.compact-gameplay.portable-award-provider` to the name of the enabled
 Paper plugin that registers the `PaperPortableAwardProvider` service. The provider must
 have its capture ready by the native startup check. When configured, the service is required
 for settled portable awards, including awards still in their original slots.
@@ -135,7 +148,5 @@ conflicting item bytes. The provider retains a custody lease through gameplay ha
 withdraws it if storage changes, evidence is incomplete, or the scope cannot stay fenced.
 
 A complete capture can verify a gift in a different player's slot or a transferred item in
-a container. Missing, stale, and ambiguous evidence keeps startup held. The built-in Paper
-slot witness remains the default when no provider is configured. A live provider and its
-saved scope must be verified on the target server before relying on relocated custody.
+a container. Missing, stale, and ambiguous provider evidence keeps startup held.
 Native campaign issuance retains the current single-item limit.
