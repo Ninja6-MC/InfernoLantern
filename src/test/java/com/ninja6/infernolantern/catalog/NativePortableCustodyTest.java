@@ -448,6 +448,92 @@ class NativePortableCustodyTest {
     }
 
     @Test
+    void unarmedCohortRepairRequiresTheSameSaveAndPreservesOtherReservations() throws Exception {
+        var repairVariant = variant();
+        repairVariant.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 0));
+        var file = initialAwardCohort("interrupted-cohort-repair.db", UUID.randomUUID(), 1, "test", repairVariant);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        var base = new Position(WORLD, 4, 70, 4, "north");
+        var kept = new Position(WORLD, 24, 70, 24, "north");
+        var placer = UUID.randomUUID();
+        Operation pending;
+        TowerSnapshot retained;
+        try {
+            UUID repaired = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            UUID other = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 1)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            completeNativeStructure(repo, nativePlacementIntent(repo, repaired, base, ACTIVE, placer, 0));
+            completeNativeStructure(repo, nativePlacementIntent(repo, other, kept, ACTIVE, ACTOR, 1));
+            retained = get(repo.tower(other)).orElseThrow();
+            pending = beginRepair(repo, repaired);
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        byte[] before = Files.readAllBytes(file);
+        for (boolean finalSaveMatches : List.of(false, true)) {
+            var first = new AtomicReference<NativePortableCustody.Checkpoint>();
+            var hold = new AtomicReference<SqliteRepository.HeldReservations>();
+            var rechecked = new AtomicBoolean();
+            var witness = new NativePortableCustody.Witness() {
+                @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                    return fail("Expected complete cohort");
+                }
+                @Override public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints,
+                        Map<Cell, String> terrain) {
+                    assertEquals(3, checkpoints.size());
+                    assertTrue(checkpoints.stream().anyMatch(value -> retained.equals(value.tower())));
+                    var recovery = checkpoints.stream().filter(value -> value.interruptedRepair() != null)
+                            .findFirst().orElseThrow();
+                    assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE),
+                            recovery.interruptedRepair());
+                    assertEquals(placer, recovery.holder());
+                    first.set(recovery);
+                    return true;
+                }
+                @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) {
+                    assertSame(first.get(), checkpoint);
+                    assertTrue(rechecked.compareAndSet(false, true));
+                    return finalSaveMatches;
+                }
+            };
+            if (!finalSaveMatches) {
+                var failure = assertThrows(ExecutionException.class,
+                        () -> get(SqliteRepository.openNativePortable(file, 8, hold::set, witness)));
+                assertEquals(NativeStartupHold.Reason.PENDING_OPERATIONS,
+                        assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
+                try {
+                    assertTrue(hold.get().cells().contains(new Cell(WORLD, kept.x(), kept.y(), kept.z())));
+                    assertTrue(hold.get().cells().contains(new Cell(WORLD, base.x(), base.y(), base.z())));
+                    assertArrayEquals(before, Files.readAllBytes(file));
+                } finally {
+                    get(hold.get().closeAsync());
+                }
+            } else {
+                var recovered = open(file, witness);
+                try {
+                    assertTrue(recovered.resumedWorldCustody());
+                    assertEquals(retained, get(recovered.tower(retained.state().tower().id())).orElseThrow());
+                    var tower = get(recovered.tower(pending.intent().towerId())).orElseThrow();
+                    assertEquals(pending.before(), tower.state());
+                    assertTrue(tower.mutationReady());
+                    var id = pending.intent().id();
+                    assertEquals(Phase.ROLLED_BACK, get(recovered.operation(id)).orElseThrow().phase());
+                    var escrow = get(recovered.escrow(id)).orElseThrow();
+                    assertEquals(PaymentPhase.REFUNDED, escrow.payment());
+                    assertEquals(HpPhase.NOT_APPLIED, escrow.hpPhase());
+                } finally {
+                    get(recovered.closeAsync());
+                }
+            }
+            assertTrue(rechecked.get());
+        }
+        get(open(file, cohortWitness(new ArrayList<>(), true)).closeAsync());
+    }
+
+    @Test
     void reusedCohortCellUsesTheLatestCommittedTerrainRestoration() throws Exception {
         var file = initialAwardCohort("reused-award-cell.db", UUID.randomUUID(), 1);
         var position = recordSharedTerrainHistory(file);
@@ -658,6 +744,11 @@ class NativePortableCustodyTest {
     }
 
     private Path initialAwardCohort(String name, UUID other, int secondSlot, String otherVariant) throws Exception {
+        return initialAwardCohort(name, other, secondSlot, otherVariant, variant());
+    }
+
+    private Path initialAwardCohort(String name, UUID other, int secondSlot, String otherVariant,
+            Map<String, Object> firstVariant) throws Exception {
         var file = directory.resolve(name);
         var nativeStore = open(file, checkpoint -> fail("Expected empty native storage"));
         get(nativeStore.closeAsync());
@@ -673,8 +764,8 @@ class NativePortableCustodyTest {
         var repo = get(SqliteRepository.open(synthetic, 8));
         try {
             var variants = new LinkedHashMap<String, Map<String, Object>>();
-            variants.put("test", variant());
-            variants.put(otherVariant, variant());
+            variants.put("test", firstVariant);
+            variants.putIfAbsent(otherVariant, variant());
             var candidate = CatalogConfig.parse(config(variants));
             var definitions = new LinkedHashMap<String, Document>();
             candidate.variants().forEach((id, definition) -> definitions.put(id, CatalogCodec.definition(definition)));
