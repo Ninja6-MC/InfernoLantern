@@ -117,6 +117,18 @@ class PaperAwardSaveWitnessTest {
     }
 
     @Test
+    void placementSourceRequiresTheUniqueExactPortableItemAndFingerprintsItsSave() throws IOException {
+        Path file = save(markedPlayer(UUID.randomUUID(), false, false));
+        var expected = PaperAwardSaveWitness.savedSlot(file, PLAYER, SLOT).orElseThrow();
+        var saved = PaperAwardSaveWitness.syncPortablePlacementSlot(file, PLAYER, SLOT, expected).orElseThrow();
+        assertEquals(WORLD, saved.world());
+        assertTrue(saved.sha256().matches("[0-9a-f]{64}"));
+        assertTrue(PaperAwardSaveWitness.syncPortablePlacementSlot(file, PLAYER, SLOT + 1, expected).isEmpty());
+        assertTrue(PaperAwardSaveWitness.syncPortablePlacementSlot(save(markedPlayer(TOWER, true, true)),
+                PLAYER, SLOT, expected).isEmpty());
+    }
+
+    @Test
     void provesConsumedSourceOnlyInAValidSaveWithoutTheLantern() throws IOException {
         assertTrue(PaperAwardSaveWitness.matchesSavedAbsence(save(player(PLAYER, DATA_VERSION, out -> {
             name(out, 9, "Inventory");

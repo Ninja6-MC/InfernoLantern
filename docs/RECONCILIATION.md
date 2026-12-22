@@ -72,9 +72,16 @@ on hold with those files intact.
 Compact placement prepares its visual off-world. Native runtime records
 the detached visual identity, source slot and target reservations before
 arming the operation. Only the successful arm admits the visual to the
-world or allows terrain and slot changes. An interrupted placement remains
-held for review. A legacy intent or a durable arm does not prove that
-world or inventory effects are absent.
+world or allows terrain and slot changes.
+
+Startup can roll back a first placement of a confirmed initial award when
+the intent still has its unarmed marker. The exact item must remain in the
+saved source slot, the target terrain must match the original snapshot, and
+the staged visual and any local tower-tagged entity must be absent. Startup
+retains the holder and target fences, then rechecks the same save and world
+before releasing only the placement reservation. The award stays portable
+and can still move or be gifted. A legacy intent, durable arm, or missing
+or conflicting evidence holds the cohort for review.
 
 ## Native repair recovery matrix
 
