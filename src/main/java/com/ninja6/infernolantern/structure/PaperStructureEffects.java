@@ -175,6 +175,18 @@ public final class PaperStructureEffects implements WorldEffects {
     private boolean owned(Entity e,long revision){return componentOwned(e,request.base().world(),request.tower(),revision);}
     private boolean atStage(Entity e){Location expected=stageLocations.get(e.getUniqueId());Location actual=e.getLocation();return expected!=null&&expected.getWorld().equals(actual.getWorld())&&expected.getX()==actual.getX()&&expected.getY()==actual.getY()&&expected.getZ()==actual.getZ();}
     private boolean visualStage(ArmorStand e){return ours(e)&&atStage(e)&&e.isMarker()&&e.isInvisible()&&e.isInvulnerable()&&!e.hasGravity()&&bytes(e.getEquipment().getHelmet())==null;}
+    private boolean visualDetached(ArmorStand e){
+        return !e.isInWorld()&&!e.isValid()&&world().getEntity(e.getUniqueId())==null&&atStage(e)
+                &&e.isMarker()&&e.isInvisible()&&e.isInvulnerable()&&!e.hasGravity()
+                &&e.isPersistent()&&bytes(e.getEquipment().getHelmet())==null
+                &&request.tower().toString().equals(e.getPersistentDataContainer().get(TOWER,PersistentDataType.STRING))
+                &&Objects.equals(Math.incrementExact(request.revision()),e.getPersistentDataContainer().get(REVISION,PersistentDataType.LONG))
+                &&request.operation().toString().equals(e.getPersistentDataContainer().get(OPERATION,PersistentDataType.STRING));
+    }
+    private boolean removeStage(ArmorStand stand){
+        if(visualStage(stand)){stand.remove();return true;}
+        return request.action()==Action.PLACE&&visualDetached(stand);
+    }
     private boolean ours(Entity e){return owned(e,Math.incrementExact(request.revision()))&&request.operation().toString().equals(e.getPersistentDataContainer().get(OPERATION,PersistentDataType.STRING));}
     private boolean oldVisualExact(ArmorStand stand,boolean quiet){
         OldVisual captured=oldSnapshots.get(stand.getUniqueId());
@@ -246,6 +258,7 @@ public final class PaperStructureEffects implements WorldEffects {
             for(Entity e:world().getNearbyEntities(box))if(!own.contains(e.getUniqueId())&&e.getBoundingBox().overlaps(box))return false;
         }return true;
     }
+    @Override public boolean detachedPlacement(){return true;}
     @Override public Preparation prepare(Request r,TowerSnapshot snapshot){
         owner();if(request!=null)throw new IllegalStateException("Effects already captured");request=r;before=snapshot;
         if(!session(r)||r.action()==Action.BLAST&&!r.impact().matches(before.state())
@@ -305,12 +318,18 @@ public final class PaperStructureEffects implements WorldEffects {
             int i=0;
             for(Visual visual:layout.visuals()){
                 Cell c=cell(visual.x(),visual.y(),visual.z());available(c);
-                ArmorStand stand=world().spawn(new Location(world(),c.x()+.5,c.y(),c.z()+.5),ArmorStand.class,e->{
+                var location=new Location(world(),c.x()+.5,c.y(),c.z()+.5);
+                Consumer<ArmorStand> configure=e->{
                     e.setInvisible(true);e.setMarker(true);e.setGravity(false);e.setInvulnerable(true);e.setPersistent(true);
                     e.getPersistentDataContainer().set(TOWER,PersistentDataType.STRING,r.tower().toString());
                     e.getPersistentDataContainer().set(REVISION,PersistentDataType.LONG,Math.incrementExact(r.revision()));
                     e.getPersistentDataContainer().set(OPERATION,PersistentDataType.STRING,r.operation().toString());
-                });
+                };
+                ArmorStand stand;
+                if(r.action()==Action.PLACE){
+                    stand=world().createEntity(location,ArmorStand.class);
+                    configure.accept(stand);
+                }else stand=world().spawn(location,ArmorStand.class,configure);
                 stagedVisuals.add(stand);stageLocations.put(stand.getUniqueId(),stand.getLocation().clone());manifest.add(new Component("visual."+i++,ComponentKind.ENTITY,c.world(),c.x(),c.y(),c.z(),null,null,stand.getUniqueId(),"minecraft:armor_stand"));
             }
         }
@@ -363,10 +382,21 @@ public final class PaperStructureEffects implements WorldEffects {
                 &&identity.read(stagedDrop.getItemStack()).filter(t->t.tower().equals(request.tower())&&t.generation()==Math.incrementExact(request.generation())&&t.variant().equals(before.state().tower().variantId())).isPresent();
     }
     @Override public boolean apply(Claim claim){
-        owner();if(applied||!validate(claim)||!oldExact()||!stagedVisuals.stream().allMatch(this::visualStage)||!stageExact()||(request.action()==Action.PLACE&&!exactSource()))return false;
+        owner();boolean placing=request.action()==Action.PLACE;
+        if(applied||!validate(claim)||!oldExact()||!stageExact()
+                ||(placing?!exactSource()||!stagedVisuals.stream().allMatch(this::visualDetached)
+                           :!stagedVisuals.stream().allMatch(this::visualStage)))return false;
         for(var c:captured.entrySet())if(!state(c.getKey()).equals(c.getValue()))return false;
         var targetCells=preparation.manifest().stream().filter(c->c.kind()==ComponentKind.BLOCK).map(PaperStructureEffects::cell).toList();
         if(!spaceFree(targetCells)||!pistonFree(targetCells))return false;
+        if(placing){
+            for(ArmorStand stand:stagedVisuals){
+                world().addEntity(stand);
+                if(!visualStage(stand))return false;
+            }
+            if(!validate(claim)||!exactSource()||!spaceFree(targetCells)||!pistonFree(targetCells))return false;
+            for(var c:captured.entrySet())if(!state(c.getKey()).equals(c.getValue()))return false;
+        }
         var target=new LinkedHashMap<Cell,String>();
         for(Component c:before.state().components())if(c.kind()==ComponentKind.BLOCK&&ownsBlock(c))target.put(cell(c),c.originalState());
         for(Component c:preparation.manifest())if(c.kind()==ComponentKind.BLOCK)target.put(cell(c),c.expectedState());
@@ -456,7 +486,7 @@ public final class PaperStructureEffects implements WorldEffects {
             if(!mayRestore||!current.equals(entry.getValue())){restored=false;continue;}
             write(entry.getKey(),captured.get(entry.getKey()));
         }
-        for(ArmorStand stand:stagedVisuals){if(visualStage(stand))stand.remove();else restored=false;}
+        for(ArmorStand stand:stagedVisuals)if(!removeStage(stand))restored=false;
         for(ArmorStand stand:oldVisuals)if(quiesced.contains(stand.getUniqueId())){if(!mayRestore||!oldVisualExact(stand,true)){restored=false;continue;}stand.getEquipment().setHelmet(oldHelmets.get(stand.getUniqueId()));quiesced.remove(stand.getUniqueId());}
         if(stagedDrop!=null){if(stageExact())stagedDrop.remove();else restored=false;}
         if(consumed){if(mayRestore&&session(request)&&emptySource()){player.getInventory().setItem(sourceSlot,ItemStack.deserializeBytes(source));consumed=false;}else restored=false;}
@@ -468,7 +498,7 @@ public final class PaperStructureEffects implements WorldEffects {
         if(!exactPlacementClaim(claim)||consumed||world()!=probe.world())return false;
         boolean restored=rejected.restored();
         for(ArmorStand stand:stagedVisuals){
-            if(visualStage(stand))stand.remove();else restored=false;
+            if(!removeStage(stand))restored=false;
         }
         return restored&&state(probe.cell()).equals(probe.original())
                 &&rejected.sourceRetained()&&stockPlacementSourceExact();
@@ -476,7 +506,7 @@ public final class PaperStructureEffects implements WorldEffects {
 
     @Override public void discard(Request r,Preparation prepared){
         owner();if(r!=request||prepared!=preparation)throw new IllegalStateException("Preparation identity changed");
-        for(ArmorStand stand:stagedVisuals){if(!visualStage(stand))throw new IllegalStateException("Staged visual ownership changed");stand.remove();}
+        for(ArmorStand stand:stagedVisuals)if(!removeStage(stand))throw new IllegalStateException("Staged visual ownership changed");
         if(stagedDrop!=null){if(!stageExact())throw new IllegalStateException("Staged ground changed");stagedDrop.remove();}
     }
     @Override public boolean activate(Claim claim,TowerSnapshot completed){

@@ -67,6 +67,15 @@ interruption in that generation, or missing, altered, duplicate, or
 post-effect evidence, stays on hold. A store with SQLite sidecars also stays
 on hold with those files intact.
 
+## Native compact placement effect admission
+
+Compact placement prepares its visual off-world. Native runtime records
+the detached visual identity, source slot and target reservations before
+arming the operation. Only the successful arm admits the visual to the
+world or allows terrain and slot changes. An interrupted placement remains
+held for review. A legacy intent or a durable arm does not prove that
+world or inventory effects are absent.
+
 ## Native repair recovery matrix
 
 Paper can save a debit before the owner rechecks the menu, permissions, protection, combat and slot lease. Closing the menu during that interval can leave exactly the same player file and journal as an outstanding confirmation. A matching remainder therefore cannot authorize HP, a second charge or a refund.

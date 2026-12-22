@@ -50,6 +50,7 @@ public final class StructureLifecycle implements AutoCloseable {
     public interface WorldEffects {
         Preparation prepare(Request request,TowerSnapshot before);
         boolean validate(Claim claim);
+        default boolean detachedPlacement() { return false; }
         default CommitPermit commitPermit() { return null; }
         boolean apply(Claim claim);
         boolean verify(Claim claim);
@@ -131,8 +132,16 @@ public final class StructureLifecycle implements AutoCloseable {
                         Document recovery=recoveryEvidence(request,payload,context);
                         intent=new Intent(request.operation(),request.tower(),before.rowVersion(),request.generation(),request.revision(),kind(request),after,recovery);
                     } catch(RuntimeException invalid){return discard(request,effects,prepared,Outcome.REJECTED);}
-                    return repository.beginStructureIntent(intent,request.policy().revision()).handle((operation,failure)->{
-                        if(failure==null)return run(new Claim(request,operation,prepared),effects,policyCurrent);
+                    boolean detached=request.action()==Action.PLACE&&effects.detachedPlacement();
+                    var admission=detached?repository.beginDetachedPlacementIntent(intent,request.policy().revision())
+                            :repository.beginStructureIntent(intent,request.policy().revision());
+                    return admission.handle((operation,failure)->{
+                        if(failure==null){
+                            var armed=detached?repository.armDetachedPlacement(operation):CompletableFuture.completedFuture(operation);
+                            return armed.handle((ready,unavailable)->unavailable==null
+                                    ?run(new Claim(request,ready,prepared),effects,policyCurrent)
+                                    :discard(request,effects,prepared,Outcome.QUARANTINED)).thenCompose(result->result);
+                        }
                         // A known CAS conflict rolled back admission. An unknown I/O outcome may have persisted.
                         Throwable cause=unwrap(failure);
                         if (cause instanceof RepositoryException.Conflict && cause.getSuppressed().length == 0) {

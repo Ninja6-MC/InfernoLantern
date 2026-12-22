@@ -626,6 +626,63 @@ class NativePortableCustodyTest {
     }
 
     @Test
+    void detachedPlacementRequiresFreshArmAndReopensWithItsTerminalReceipt() throws Exception {
+        var file = directory.resolve("detached-placement.db");
+        var repo = open(file, checkpoint -> fail("Empty native database"));
+        Operation completed;
+        try {
+            var delivery = award(repo, true);
+            var position = new Position(WORLD, 4, 70, 4, "north");
+            var intent = nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0);
+            var pending = get(repo.beginDetachedPlacementIntent(intent, 1));
+            assertEquals(Phase.INTENT, pending.phase());
+            assertEquals(0, pending.rowVersion());
+            assertThrows(ExecutionException.class, () -> get(repo.advanceOperation(intent.id(), 0,
+                    Phase.INTENT, Phase.EFFECTS_APPLIED, "No effect authority")));
+            assertEquals(pending, get(repo.operation(intent.id())).orElseThrow());
+            var armed = get(repo.armDetachedPlacement(pending));
+            assertEquals(1, armed.rowVersion());
+            assertThrows(ExecutionException.class, () -> get(repo.armDetachedPlacement(pending)));
+            var applied = get(repo.advanceOperation(intent.id(), armed.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Owner verified placement"));
+            completed = get(repo.completeStructureOperation(intent.id(), applied.rowVersion(), 1,
+                    "Verified structure effects, not an atomic Minecraft save", permit()));
+            assertEquals(3, completed.rowVersion());
+        } finally {
+            get(repo.closeAsync());
+        }
+        var reopened = open(file, checkpoint -> {
+            assertEquals(completed, checkpoint.placed().placement());
+            return true;
+        });
+        get(reopened.closeAsync());
+    }
+
+    @Test
+    void armedDetachedPlacementAndLegacyIntentStayHeld() throws Exception {
+        for (boolean detached : List.of(false, true)) {
+            var file = directory.resolve("pending-place-" + detached + ".db");
+            var repo = open(file, checkpoint -> fail("Empty native database"));
+            try {
+                var delivery = award(repo, true);
+                var position = new Position(WORLD, 4, 70, 4, "north");
+                var intent = nativePlacementIntent(repo, delivery.tower(), position, ACTIVE, ACTOR, 0);
+                if (detached) {
+                    var pending = get(repo.beginDetachedPlacementIntent(intent, 1));
+                    get(repo.armDetachedPlacement(pending));
+                } else {
+                    var pending = get(repo.beginStructureIntent(intent, 1));
+                    assertThrows(ExecutionException.class, () -> get(repo.armDetachedPlacement(pending)));
+                }
+            } finally {
+                get(repo.closeAsync());
+            }
+            assertPreservedHold(file, checkpoint -> fail("Unproved placement must stay held"),
+                    NativeStartupHold.Reason.PENDING_OPERATIONS);
+        }
+    }
+
+    @Test
     void reusedCohortCellUsesTheLatestCommittedTerrainRestoration() throws Exception {
         var file = initialAwardCohort("reused-award-cell.db", UUID.randomUUID(), 1);
         var position = recordSharedTerrainHistory(file);
