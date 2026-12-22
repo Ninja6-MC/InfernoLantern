@@ -118,6 +118,10 @@ public final class NativePortableCustody {
             expandedHistory = List.copyOf(expandedHistory);
         }
 
+        boolean interrupted() {
+            return interruptedPickup != null || interruptedRepair != null;
+        }
+
         public boolean retrieved() {
             return !cycles.isEmpty();
         }
@@ -169,9 +173,23 @@ public final class NativePortableCustody {
         default boolean recheckInterruptedPickup(Checkpoint checkpoint) throws Exception { return false; }
 
         default boolean recheckInterruptedRepair(Checkpoint checkpoint) throws Exception { return false; }
+
+        default boolean recheckInterruptedCustody(List<Checkpoint> checkpoints) throws Exception {
+            for (var checkpoint : checkpoints) {
+                boolean matched = checkpoint.interruptedRepair() != null ? recheckInterruptedRepair(checkpoint)
+                        : recheckInterruptedPickup(checkpoint);
+                if (!matched) return false;
+            }
+            return true;
+        }
     }
 
     record Match(Checkpoint checkpoint, boolean worldCustody, AwardCohort cohort) {
+        List<Checkpoint> recoveries() {
+            if (cohort != null) return cohort.checkpoints().stream().filter(Checkpoint::interrupted).toList();
+            return checkpoint != null && checkpoint.interrupted() ? List.of(checkpoint) : List.of();
+        }
+
         boolean recheck(Connection connection, Witness witness) throws Exception {
             return cohort == null ? read(connection, true).filter(checkpoint::equals).isPresent()
                     : cohort.equals(readAwardCohort(connection, witness, true));
@@ -193,7 +211,7 @@ public final class NativePortableCustody {
                         && Arrays.equals(before, fingerprint(file))) {
                     boolean worldCustody = checkpoints.stream().anyMatch(checkpoint -> hasWorldCustody(checkpoint)
                             || !checkpoint.cycles().isEmpty() || !checkpoint.rollbacks().isEmpty());
-                    return Optional.of(new Match(cohort.recovery(), worldCustody || witness.hasAdditionalCustody(), cohort));
+                    return Optional.of(new Match(null, worldCustody || witness.hasAdditionalCustody(), cohort));
                 }
                 return Optional.empty();
             }
@@ -525,7 +543,7 @@ public final class NativePortableCustody {
     /** Project each custody history under the same validated native database snapshot. */
     record AwardCohort(List<Checkpoint> checkpoints, Map<Cell, String> restoredTerrain,
                        List<CampaignDelivery> heldDeliveries, List<Operation> heldOperations,
-                       Checkpoint recovery, Set<Cell> reservations) {}
+                       Set<Cell> reservations) {}
 
     private static AwardCohort readAwardCohort(Connection connection, Witness witness, boolean pendingRecovery)
             throws Exception {
@@ -542,7 +560,6 @@ public final class NativePortableCustody {
         var occupiedSlots = new HashSet<SavedSlot>();
         var currentEntities = new HashSet<UUID>();
         int configuredItems = 0;
-        Checkpoint recovery = null;
         try (var query = connection.createStatement();
              var rows = query.executeQuery("SELECT * FROM awards ORDER BY id LIMIT " + (MAX_AWARD_ITEMS + 1))) {
             while (rows.next()) {
@@ -558,10 +575,6 @@ public final class NativePortableCustody {
                     var verified = verifyAwardTower(connection, award, definition, id, false, pendingRecovery);
                     require(allocated.add(id));
                     var checkpoint = verified.checkpoint();
-                    if (checkpoint.interruptedPickup() != null || checkpoint.interruptedRepair() != null) {
-                        require(recovery == null);
-                        recovery = checkpoint;
-                    }
                     require(addEntityIds(currentEntities, checkpoint.tower().state()));
                     if (checkpoint.placed() == null && checkpoint.dropped() == null
                             && witness.requiresRecordedPortableSlot(checkpoint))
@@ -604,10 +617,11 @@ public final class NativePortableCustody {
             while (rows.next()) require(allocated.remove(uuid(rows, "id")));
         }
         boolean pendingAward = heldOperations.stream().anyMatch(operation -> operation.phase() != Phase.COMPLETE);
+        boolean pendingCustody = checkpoints.stream().anyMatch(Checkpoint::interrupted);
         require(allocated.isEmpty() && actualReservations.equals(expectedReservations)
-                && pendingRecovery == (recovery != null || pendingAward));
+                && pendingRecovery == (pendingCustody || pendingAward));
         return new AwardCohort(List.copyOf(checkpoints), TerrainSettlement.finalRestorations(connection, currentTerrain),
-                List.copyOf(heldDeliveries), List.copyOf(heldOperations), recovery, actualReservations);
+                List.copyOf(heldDeliveries), List.copyOf(heldOperations), actualReservations);
     }
 
     private record SavedSlot(UUID holder, int slot) {}

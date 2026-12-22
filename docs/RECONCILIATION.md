@@ -57,11 +57,12 @@ duplicate ground item. Startup keeps the players offline during verification.
 
 The rollback clears the pending operation in SQLite and retains the original
 ground generation. The player can then attempt a new pickup through the normal
-route. An award cohort can contain one interrupted pickup of this kind. Its
-other towers and held awards must also pass startup verification. Startup
-retains their player and chunk fences and preserves all current reservations
-while rechecking the cohort in the rollback transaction. Startup allows one
-such rollback per ground generation. A second
+route. A bounded award cohort can contain more than one recoverable pickup
+or unarmed repair. All towers and held awards must pass startup verification.
+Startup retains their player and chunk fences and rechecks every original
+save and the complete reservation set before writing any rollback. All
+rollbacks commit together. Startup allows one pickup rollback per ground
+generation. A second
 interruption in that generation, or missing, altered, duplicate, or
 post-effect evidence, stays on hold. A store with SQLite sidecars also stays
 on hold with those files intact.
@@ -83,11 +84,10 @@ Paper can save a debit before the owner rechecks the menu, permissions, protecti
 | Verified version-4 `ROLLED_BACK` row 4 after a saved debit and restoration, with `REFUNDED / NOT_APPLIED` escrow and matching custody | Keep the original HP. The source was already restored. Do not issue a second refund. |
 | Other supported terminal receipts with matching escrow and custody | Retain the recorded outcome without repeating inventory actions. |
 
-An otherwise verified award cohort can resume after rolling back one
-unarmed repair. Startup also verifies its other towers and held awards,
-retains the contributor’s and holders’ login fences and the chunk tickets,
-and matches the same cohort and original save before releasing the escrow
-reservation. A refused recheck retains all current tower reservations.
+An otherwise verified award cohort can resume after rolling back unarmed
+repairs and recoverable pickups together. Startup retains the contributors’
+and holders’ login fences and the chunk tickets. A refused recheck holds
+the whole cohort and retains all current tower reservations.
 
 The SQLite sidecar hold takes precedence over every receipt. On a store eligible for inspection, startup verifies the [terminal repair receipt](RESOURCE_REPAIR.md#recovery-scope-and-acceptance) against its journal and escrow. A lost callback does not reopen a settled payment. Later legitimate movement of the remaining items does not invalidate a terminal receipt.
 

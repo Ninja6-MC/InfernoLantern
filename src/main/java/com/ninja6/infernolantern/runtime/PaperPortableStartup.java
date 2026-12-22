@@ -61,7 +61,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private volatile PortableAwardCapture.Held portableLease;
     private volatile Set<UUID> fencedPlayers = Set.of();
     private volatile boolean closed;
-    private volatile ObservedRecovery observedRecovery;
+    private volatile Map<UUID, ObservedRecovery> observedRecoveries = Map.of();
     private final Set<UUID> expiredDuringStartup = new HashSet<>();
     private ChunkInspection inspection;
     private final List<Active> active = new ArrayList<>();
@@ -122,7 +122,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         }
         var observed = observeSaves(checkpoint, expected);
         if (observed == null) return false;
-        if (recoveryActor(checkpoint) != null) observedRecovery = observed;
+        if (recoveryActor(checkpoint) != null) observedRecoveries = Map.of(checkpoint.tower().state().tower().id(), observed);
         return !closed;
     }
 
@@ -163,6 +163,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         cohortRestorations = restoredTerrain;
         cohort = true;
         var portable = new ArrayList<PaperPortableAwardProvider.Expected>();
+        var recoveries = new HashMap<UUID, ObservedRecovery>();
         for (var checkpoint : checkpoints) {
             Expected expected = awaitOwner(() -> inspect(checkpoint));
             if (closed || expected == null) return false;
@@ -171,13 +172,11 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             } else {
                 var observed = observeSaves(checkpoint, expected);
                 if (observed == null) return false;
-                if (recoveryActor(checkpoint) != null) {
-                    if (observedRecovery != null) return false;
-                    observedRecovery = observed;
-                }
+                if (recoveryActor(checkpoint) != null) recoveries.put(checkpoint.tower().state().tower().id(), observed);
             }
         }
         if (!portable.isEmpty() && !acquirePortableLease(databaseSha256, portable)) return false;
+        observedRecoveries = Map.copyOf(recoveries);
         return awaitOwner(() -> CompletableFuture.completedFuture(!closed && recheckWorldCustody()));
     }
 
@@ -234,18 +233,23 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     @Override
     public boolean recheckInterruptedPickup(NativePortableCustody.Checkpoint checkpoint) throws Exception {
-        return checkpoint.interruptedPickup() != null && recheckRecovery(checkpoint);
+        return checkpoint.interruptedPickup() != null && recheckInterruptedCustody(List.of(checkpoint));
     }
 
     @Override
     public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) throws Exception {
-        return checkpoint.interruptedRepair() != null && recheckRecovery(checkpoint);
+        return checkpoint.interruptedRepair() != null && recheckInterruptedCustody(List.of(checkpoint));
     }
 
-    private boolean recheckRecovery(NativePortableCustody.Checkpoint checkpoint) throws Exception {
-        var observed = observedRecovery;
-        if (closed || observed == null || !observed.checkpoint().equals(checkpoint)
-                || !observed.equals(observeSaves(checkpoint, observed.expected()))) return false;
+    @Override
+    public boolean recheckInterruptedCustody(List<NativePortableCustody.Checkpoint> checkpoints) throws Exception {
+        var retained = observedRecoveries;
+        if (closed || retained.size() != checkpoints.size()) return false;
+        for (var checkpoint : checkpoints) {
+            var observed = retained.get(checkpoint.tower().state().tower().id());
+            if (observed == null || !observed.checkpoint().equals(checkpoint)
+                    || !observed.equals(observeSaves(checkpoint, observed.expected()))) return false;
+        }
         return awaitOwner(() -> CompletableFuture.completedFuture(
                 !closed && active.stream().anyMatch(Active::recovering) && recheckWorldCustody()));
     }
@@ -731,7 +735,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         closed = true;
         try {
             fencedPlayers = Set.of();
-            observedRecovery = null;
+            observedRecoveries = Map.of();
             expiredDuringStartup.clear();
             if (inspection != null) finishInspection(inspection);
             active.clear();
