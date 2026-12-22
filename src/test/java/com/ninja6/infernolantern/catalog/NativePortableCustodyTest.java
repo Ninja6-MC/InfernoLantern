@@ -371,6 +371,83 @@ class NativePortableCustodyTest {
     }
 
     @Test
+    void interruptedCohortPickupRechecksAndKeepsOtherTowerReservations() throws Exception {
+        var file = initialAwardCohort("interrupted-cohort-pickup.db", UUID.randomUUID(), 1);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        var base = new Position(WORLD, 4, 70, 4, "north");
+        var kept = new Position(WORLD, 24, 70, 24, "north");
+        var picker = UUID.randomUUID();
+        Operation pending;
+        TowerSnapshot retained;
+        try {
+            UUID source = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            UUID other = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 1)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            completeNativeStructure(repo, nativePlacementIntent(repo, source, base, ACTIVE, ACTOR, 0));
+            completeNativeStructure(repo, nativeBreakIntent(repo, source));
+            completeNativeStructure(repo, nativePlacementIntent(repo, other, kept, ACTIVE, ACTOR, 1));
+            retained = get(repo.tower(other)).orElseThrow();
+            pending = get(repo.beginIntent(pickupIntent(repo, source, base, GROUND, picker, 4)));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        byte[] before = Files.readAllBytes(file);
+        for (boolean release : List.of(false, true)) {
+            var first = new AtomicReference<NativePortableCustody.Checkpoint>();
+            var hold = new AtomicReference<SqliteRepository.HeldReservations>();
+            var witness = new NativePortableCustody.Witness() {
+                @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                    return fail("Expected complete cohort");
+                }
+                @Override public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints,
+                        Map<Cell, String> terrain) {
+                    assertEquals(3, checkpoints.size());
+                    assertTrue(checkpoints.stream().anyMatch(value -> retained.equals(value.tower())));
+                    var recovery = checkpoints.stream().filter(value -> value.interruptedPickup() != null)
+                            .findFirst().orElseThrow();
+                    assertEquals(pending, recovery.interruptedPickup().operation());
+                    assertEquals(picker, recovery.interruptedPickup().destination().actor());
+                    first.set(recovery);
+                    return true;
+                }
+                @Override public boolean recheckInterruptedPickup(NativePortableCustody.Checkpoint checkpoint) {
+                    assertSame(first.get(), checkpoint);
+                    return release;
+                }
+            };
+            if (!release) {
+                var failure = assertThrows(ExecutionException.class,
+                        () -> get(SqliteRepository.openNativePortable(file, 8, hold::set, witness)));
+                assertEquals(NativeStartupHold.Reason.PENDING_OPERATIONS,
+                        assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
+                try {
+                    assertTrue(hold.get().cells().contains(new Cell(WORLD, kept.x(), kept.y(), kept.z())));
+                    assertTrue(hold.get().cells().contains(new Cell(WORLD, base.x(), base.y(), base.z())));
+                    assertArrayEquals(before, Files.readAllBytes(file));
+                } finally {
+                    get(hold.get().closeAsync());
+                }
+            } else {
+                var recovered = open(file, witness);
+                try {
+                    assertTrue(recovered.resumedWorldCustody());
+                    assertEquals(retained, get(recovered.tower(retained.state().tower().id())).orElseThrow());
+                    var source = get(recovered.tower(pending.before().tower().id())).orElseThrow();
+                    assertEquals(pending.before(), source.state());
+                    assertTrue(source.mutationReady());
+                    assertEquals(Phase.ROLLED_BACK, get(recovered.operation(pending.intent().id())).orElseThrow().phase());
+                } finally {
+                    get(recovered.closeAsync());
+                }
+            }
+        }
+        get(open(file, cohortWitness(new ArrayList<>(), true)).closeAsync());
+    }
+
+    @Test
     void reusedCohortCellUsesTheLatestCommittedTerrainRestoration() throws Exception {
         var file = initialAwardCohort("reused-award-cell.db", UUID.randomUUID(), 1);
         var position = recordSharedTerrainHistory(file);

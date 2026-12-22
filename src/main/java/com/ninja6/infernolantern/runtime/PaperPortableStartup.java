@@ -148,7 +148,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         for (var held : heldDeliveries) holders.add(held.recipient());
         var current = new HashMap<Cell, UUID>();
         for (var checkpoint : checkpoints) {
-            if (checkpoint.interruptedPickup() != null || checkpoint.interruptedRepair() != null) return false;
+            if (checkpoint.interruptedRepair() != null) return false;
+            if (checkpoint.interruptedPickup() != null) holders.add(checkpoint.interruptedPickup().destination().actor());
             if (!usesConfirmedAwardHandoff(checkpoint)) holders.add(checkpoint.holder());
             if (checkpoint.placed() != null) {
                 var tower = checkpoint.tower().state();
@@ -167,8 +168,16 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         for (var checkpoint : checkpoints) {
             Expected expected = awaitOwner(() -> inspect(checkpoint));
             if (closed || expected == null) return false;
-            if (needsPortableProvider(checkpoint)) portable.add(portableAward(checkpoint, expected));
-            else if (!matchesSaves(checkpoint, expected)) return false;
+            if (needsPortableProvider(checkpoint)) {
+                portable.add(portableAward(checkpoint, expected));
+            } else {
+                var observed = observeSaves(checkpoint, expected);
+                if (observed == null) return false;
+                if (checkpoint.interruptedPickup() != null) {
+                    if (observedRecovery != null) return false;
+                    observedRecovery = observed;
+                }
+            }
         }
         if (!portable.isEmpty() && !acquirePortableLease(databaseSha256, portable)) return false;
         return awaitOwner(() -> CompletableFuture.completedFuture(!closed && recheckWorldCustody()));
