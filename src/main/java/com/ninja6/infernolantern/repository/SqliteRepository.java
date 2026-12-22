@@ -214,7 +214,7 @@ public final class SqliteRepository {
                         }else{
                             resumedWorldCustody=verified.get().worldCustody();
                             validateStoredRows();
-                            return new StartupInspection(null,pending&&checkpoint!=null?verified.get():null);
+                            return new StartupInspection(null,pending&&!verified.get().recoveries().isEmpty()?verified.get():null);
                         }
                     }
                 }
@@ -230,54 +230,52 @@ public final class SqliteRepository {
     }
 
     private static Set<Cell> recoveryFootprint(NativePortableCustody.Match match){
-        var recovery=match.checkpoint();
-        var placement=recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
-        var position=placement.placement().intent().after().tower().position();
         var footprint = new HashSet<Cell>();
         if(match.cohort()!=null)footprint.addAll(match.cohort().reservations());
-        footprint.add(new Cell(position.world(), position.x(), position.y(), position.z()));
-        footprint.add(new Cell(position.world(), position.x(), Math.addExact(position.y(), 1), position.z()));
-        for (var component : recovery.tower().state().components()) {
-            if (component.kind() == ComponentKind.BLOCK)
-                footprint.add(new Cell(component.world(), component.x(), component.y(), component.z()));
+        for(var recovery : match.recoveries()){
+            var placement=recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
+            var position=placement.placement().intent().after().tower().position();
+            footprint.add(new Cell(position.world(),position.x(),position.y(),position.z()));
+            footprint.add(new Cell(position.world(),position.x(),Math.addExact(position.y(),1),position.z()));
+            for(var component : recovery.tower().state().components()){
+                if(component.kind()==ComponentKind.BLOCK)
+                    footprint.add(new Cell(component.world(),component.x(),component.y(),component.z()));
+            }
         }
         return Set.copyOf(footprint);
     }
 
     private boolean rollbackInterruptedCustody(NativePortableCustody.Match match)throws Exception{
-        var recovery=match.checkpoint();
-        if(recovery.interruptedRepair()!=null&&recovery.interruptedRepair().debitObserved())return false;
+        var recoveries=match.recoveries();
+        if(recoveries.stream().anyMatch(row->row.interruptedRepair()!=null&&row.interruptedRepair().debitObserved()))
+            return false;
         return transaction(()->{
             try {
-                if(!match.recheck(connection,portableWitness))return false;
-            } catch(IOException|RuntimeException unavailable) {
-                return false;
-            }
-            try {
-                boolean matched=recovery.interruptedRepair()!=null?portableWitness.recheckInterruptedRepair(recovery)
-                        :portableWitness.recheckInterruptedPickup(recovery);
-                if(!matched)return false;
+                if(!match.recheck(connection,portableWitness)
+                        ||!portableWitness.recheckInterruptedCustody(recoveries))return false;
             } catch(InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return false;
             } catch(Exception unavailable) {
                 return false;
             }
-            if(recovery.interruptedRepair()!=null){
-                rollbackInterruptedRepair(recovery);
-                return true;
+            for(var recovery : recoveries){
+                if(recovery.interruptedRepair()!=null)rollbackInterruptedRepair(recovery);
+                else rollbackInterruptedPickup(recovery);
             }
-            var operation=recovery.interruptedPickup().operation();
-            var tower=recovery.tower();
-            require(update("UPDATE operations SET phase='ROLLED_BACK',row_version=2,evidence=?"
-                            +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
-                    NativePortableCustody.PICKUP_ROLLBACK,operation.intent().id(),NativePortableCustody.PICKUP_INTENT)==1,
-                    "Pickup recovery operation CAS lost");
-            require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
-                    next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),operation.intent().id())==1,
-                    "Pickup recovery tower CAS lost");
             return true;
         });
+    }
+    private void rollbackInterruptedPickup(NativePortableCustody.Checkpoint recovery)throws Exception{
+        var operation=recovery.interruptedPickup().operation();
+        var tower=recovery.tower();
+        require(update("UPDATE operations SET phase='ROLLED_BACK',row_version=2,evidence=?"
+                        +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                NativePortableCustody.PICKUP_ROLLBACK,operation.intent().id(),NativePortableCustody.PICKUP_INTENT)==1,
+                "Pickup recovery operation CAS lost");
+        require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
+                next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),operation.intent().id())==1,
+                "Pickup recovery tower CAS lost");
     }
     private void rollbackInterruptedRepair(NativePortableCustody.Checkpoint recovery)throws Exception{
         var repair=recovery.interruptedRepair();

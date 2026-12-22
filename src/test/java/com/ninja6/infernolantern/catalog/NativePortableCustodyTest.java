@@ -33,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -529,6 +530,97 @@ class NativePortableCustodyTest {
                 }
             }
             assertTrue(rechecked.get());
+        }
+        get(open(file, cohortWitness(new ArrayList<>(), true)).closeAsync());
+    }
+
+    @Test
+    void mixedCohortRecoveryRechecksEveryOperationBeforeWritingAnyRollback() throws Exception {
+        var repairVariant = variant();
+        repairVariant.put("repair", Map.of("resources", Map.of("minecraft:iron_ingot", 3), "cooling-ms", 0));
+        var file = initialAwardCohort("mixed-custody-recovery.db", UUID.randomUUID(), 1, "test", repairVariant);
+        var observed = new ArrayList<NativePortableCustody.Checkpoint>();
+        var repo = open(file, cohortWitness(observed, true));
+        var dropped = new Position(WORLD, 4, 70, 4, "north");
+        var placed = new Position(WORLD, 24, 70, 24, "north");
+        var picker = UUID.randomUUID();
+        Operation pickup;
+        Operation repair;
+        try {
+            UUID source = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 0)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            UUID other = observed.stream().filter(value -> ACTOR.equals(value.holder()) && value.slot() == 1)
+                    .findFirst().orElseThrow().tower().state().tower().id();
+            completeNativeStructure(repo, nativePlacementIntent(repo, source, dropped, ACTIVE, ACTOR, 0));
+            completeNativeStructure(repo, nativeBreakIntent(repo, source));
+            completeNativeStructure(repo, nativePlacementIntent(repo, other, placed, ACTIVE, ACTOR, 1));
+            pickup = get(repo.beginIntent(pickupIntent(repo, source, dropped, GROUND, picker, 4)));
+            repair = beginRepair(repo, other);
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        byte[] before = Files.readAllBytes(file);
+        for (boolean finalGroupMatches : List.of(false, true)) {
+            var initial = new ArrayList<NativePortableCustody.Checkpoint>();
+            var hold = new AtomicReference<SqliteRepository.HeldReservations>();
+            var checked = new HashSet<UUID>();
+            var witness = new NativePortableCustody.Witness() {
+                @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                    return fail("Expected complete cohort");
+                }
+                @Override public boolean matchesSettledAwards(List<NativePortableCustody.Checkpoint> checkpoints,
+                        Map<Cell, String> terrain) {
+                    assertEquals(3, checkpoints.size());
+                    initial.addAll(checkpoints);
+                    return true;
+                }
+                @Override public boolean recheckInterruptedPickup(NativePortableCustody.Checkpoint checkpoint) {
+                    assertTrue(initial.stream().anyMatch(row -> row == checkpoint));
+                    assertEquals(pickup, checkpoint.interruptedPickup().operation());
+                    assertEquals(picker, checkpoint.interruptedPickup().destination().actor());
+                    assertTrue(checked.add(pickup.intent().id()));
+                    return checked.size() == 1 || finalGroupMatches;
+                }
+                @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) {
+                    assertTrue(initial.stream().anyMatch(row -> row == checkpoint));
+                    assertEquals(new NativePortableCustody.InterruptedRepair(repair, PAYMENT, REPAIR_BEFORE),
+                            checkpoint.interruptedRepair());
+                    assertTrue(checked.add(repair.intent().id()));
+                    return checked.size() == 1 || finalGroupMatches;
+                }
+            };
+            if (!finalGroupMatches) {
+                var failure = assertThrows(ExecutionException.class,
+                        () -> get(SqliteRepository.openNativePortable(file, 8, hold::set, witness)));
+                assertEquals(NativeStartupHold.Reason.PENDING_OPERATIONS,
+                        assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
+                try {
+                    assertTrue(hold.get().cells().contains(new Cell(WORLD, placed.x(), placed.y(), placed.z())));
+                    assertTrue(hold.get().cells().contains(new Cell(WORLD, dropped.x(), dropped.y(), dropped.z())));
+                    assertArrayEquals(before, Files.readAllBytes(file));
+                } finally {
+                    get(hold.get().closeAsync());
+                }
+            } else {
+                var recovered = open(file, witness);
+                try {
+                    assertTrue(recovered.resumedWorldCustody());
+                    for (var operation : List.of(pickup, repair)) {
+                        var tower = get(recovered.tower(operation.intent().towerId())).orElseThrow();
+                        assertEquals(operation.before(), tower.state());
+                        assertTrue(tower.mutationReady());
+                        assertEquals(Phase.ROLLED_BACK,
+                                get(recovered.operation(operation.intent().id())).orElseThrow().phase());
+                    }
+                    var escrow = get(recovered.escrow(repair.intent().id())).orElseThrow();
+                    assertEquals(PaymentPhase.REFUNDED, escrow.payment());
+                    assertEquals(HpPhase.NOT_APPLIED, escrow.hpPhase());
+                } finally {
+                    get(recovered.closeAsync());
+                }
+            }
+            assertEquals(Set.of(pickup.intent().id(), repair.intent().id()), checked);
         }
         get(open(file, cohortWitness(new ArrayList<>(), true)).closeAsync());
     }
