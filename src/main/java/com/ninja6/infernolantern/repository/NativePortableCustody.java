@@ -59,6 +59,10 @@ public final class NativePortableCustody {
             Set.of(EXPAND, STRUCTURE_EXIT_COMPACT, STRUCTURE_EXIT_RECOVER, STRUCTURE_DEFEAT);
     private static final String NO_WRITE = "Dormant award identity retained";
     static final String COMPENSATED = "Owner proved source and original structure restored; only owned effects compensated";
+    static final String PLACEMENT_INTENT = "Detached native placement recorded before effect admission";
+    static final String PLACEMENT_ARMED = "Detached native placement effects admitted";
+    static final String PLACEMENT_APPLIED = "Detached native placement effects verified";
+    static final String PLACEMENT_COMPLETE = "Verified detached native placement effects";
     static final String VERIFIED_STRUCTURE = "Verified structure effects, not an atomic Minecraft save";
     static final String ITEM_PICKUP = "item-pickup";
     static final String PICKUP_INTENT = "Native pickup recorded before effect admission";
@@ -871,7 +875,8 @@ public final class NativePortableCustody {
     }
 
     private static Placed verifySettledPlacement(Operation placement) throws IOException {
-        require(VERIFIED_STRUCTURE.equals(placement.evidence()));
+        require(placement.rowVersion() == 2 && VERIFIED_STRUCTURE.equals(placement.evidence())
+                || placement.rowVersion() == 3 && PLACEMENT_COMPLETE.equals(placement.evidence()));
         var context = shape(placement);
         var source = context.inventory();
         require(source != null && source.slot() < 36 && source.deliveryOperation() == null);
@@ -1519,11 +1524,11 @@ public final class NativePortableCustody {
                     } else if (rolledBack) {
                         require(noWrite ? receiptVersion == 2
                                 : step == 0 && rollbacks.size() < MAX_COMPENSATED_PLACEMENTS
-                                        && (receiptVersion == 2 || receiptVersion == 3));
+                                        && (receiptVersion == 2 || receiptVersion == 3 || receiptVersion == 4));
                     } else {
                         require("COMPLETE".equals(rows.getObject("phase"))
                                 && (armedPickupReceipt || (index == 0 ? receiptVersion == 3 || receiptVersion == 4
-                                            : receiptVersion == 2)));
+                                            : receiptVersion == 2 || "structure-place".equals(kind) && receiptVersion == 3)));
                     }
                     var op = readOperation(connection, rows, index == 0 ? 1 : 2, expectedVersion);
                     require(state.equals(op.before()));

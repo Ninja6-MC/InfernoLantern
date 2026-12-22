@@ -743,6 +743,36 @@ public final class SqliteRepository {
     public CompletableFuture<Operation> beginCatalogIntent(Intent intent,long catalogRevision){if(catalogRevision<0)throw new IllegalArgumentException("Catalog revision");return beginIntent(intent,false,catalogRevision,false);}
     /** Managed structure policies bind to the catalog revision; legacy unmanaged definitions stay independent. */
     public CompletableFuture<Operation> beginStructureIntent(Intent intent,long policyRevision){if(policyRevision<0)throw new IllegalArgumentException("Policy revision");return beginIntent(intent,false,policyRevision,true);}
+    /** Admit a placement whose visual has been prepared off-world. */
+    public CompletableFuture<Operation> beginDetachedPlacementIntent(Intent intent,long policyRevision){
+        Objects.requireNonNull(intent);
+        if(!"structure-place".equals(intent.kind())||policyRevision<0)throw new IllegalArgumentException("Detached placement intent");
+        if(portableWitness==null)return beginStructureIntent(intent,policyRevision);
+        return submit(()->transaction(()->{
+            var operation=insertIntent(intent,false,policyRevision,true);
+            require(update("UPDATE operations SET evidence=? WHERE id=? AND phase='INTENT' AND row_version=0",
+                    NativePortableCustody.PLACEMENT_INTENT,intent.id())==1,"Placement intent CAS lost");
+            return loadOperation(operation.intent().id());
+        }));
+    }
+
+    /** Authorize the first world or inventory effect of the detached placement once. */
+    public CompletableFuture<Operation> armDetachedPlacement(Operation intent){
+        Objects.requireNonNull(intent);
+        if(portableWitness==null)return CompletableFuture.completedFuture(intent);
+        return submit(()->transaction(()->{
+            var id=intent.intent().id();
+            require("structure-place".equals(intent.intent().kind())&&intent.phase()==Phase.INTENT&&intent.rowVersion()==0
+                    &&NativePortableCustody.PLACEMENT_INTENT.equals(intent.evidence())
+                    &&intent.equals(requireOperation(id,0)),"Native placement has no fresh detached intent");
+            var owned=ownedTower(intent.intent().towerId(),next(intent.intent().expectedRowVersion()),id);
+            require(owned.state().equals(intent.before()),"Detached placement source changed");
+            require(update("UPDATE operations SET row_version=1,evidence=? WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                    NativePortableCustody.PLACEMENT_ARMED,id,NativePortableCustody.PLACEMENT_INTENT)==1,"Placement arm CAS lost");
+            return loadOperation(id);
+        }));
+    }
+
     private CompletableFuture<Operation> beginIntent(Intent intent,boolean allowReceipt,long catalogRevision,boolean managedOnly){
         Objects.requireNonNull(intent);
         if(RepairPayment.KIND.equals(intent.kind()))throw new IllegalArgumentException("Use atomic repair admission");
@@ -1025,6 +1055,13 @@ public final class SqliteRepository {
                     "Native pickup effects were not armed");
             recorded=NativePortableCustody.PICKUP_EFFECTS_APPLIED;
         }
+        if(to==Phase.EFFECTS_APPLIED&&"structure-place".equals(op.intent().kind())){
+            require(!NativePortableCustody.PLACEMENT_INTENT.equals(op.evidence()),"Native placement effects were not armed");
+            if(NativePortableCustody.PLACEMENT_ARMED.equals(op.evidence())){
+                require(from==Phase.INTENT&&expected==1,"Native placement arm changed");
+                recorded=NativePortableCustody.PLACEMENT_APPLIED;
+            }
+        }
         if(fencedNativeRepair(op.intent())&&to==Phase.EFFECTS_APPLIED){
             require(from==Phase.INTENT&&expected==1&&RepairPayment.ARMED.equals(op.evidence()),
                     "Native repair debit was not armed");
@@ -1153,6 +1190,11 @@ public final class SqliteRepository {
                         "Native pickup effects were not verified");
                 recorded=NativePortableCustody.PICKUP_COMPLETE;
             }
+        }
+        if(!rollback&&"structure-place".equals(op.intent().kind())
+                &&NativePortableCustody.PLACEMENT_APPLIED.equals(op.evidence())){
+            require(expected==2,"Detached placement verification changed");
+            recorded=NativePortableCustody.PLACEMENT_COMPLETE;
         }
         if(managedOnly&&catalogManaged(op.before().tower().variantId())&&loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
         Escrow escrow=loadEscrow(id);
