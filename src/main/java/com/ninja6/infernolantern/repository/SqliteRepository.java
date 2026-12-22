@@ -67,7 +67,7 @@ public final class SqliteRepository {
     }
 
     private record ExistingHold(NativeStartupHold failure, Set<Cell> cells) {}
-    private record StartupInspection(ExistingHold hold, NativePortableCustody.Checkpoint recovery) {}
+    private record StartupInspection(ExistingHold hold, NativePortableCustody.Match recovery) {}
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
     }
@@ -111,7 +111,7 @@ public final class SqliteRepository {
         FileChannel nativeOwner=null;
         Path registeredOwner=null;
         try {
-            NativePortableCustody.Checkpoint recovery=null;
+            NativePortableCustody.Match recovery=null;
             Path parent=file.getParent();
             boolean existingNative=nativeStore&&NativeStoreFiles.checkStartupPaths(file);
             if(parent!=null)Files.createDirectories(parent);
@@ -214,7 +214,7 @@ public final class SqliteRepository {
                         }else{
                             resumedWorldCustody=verified.get().worldCustody();
                             validateStoredRows();
-                            return new StartupInspection(null,pending?checkpoint:null);
+                            return new StartupInspection(null,pending&&checkpoint!=null?verified.get():null);
                         }
                     }
                 }
@@ -229,10 +229,12 @@ public final class SqliteRepository {
         }
     }
 
-    private static Set<Cell> recoveryFootprint(NativePortableCustody.Checkpoint recovery){
+    private static Set<Cell> recoveryFootprint(NativePortableCustody.Match match){
+        var recovery=match.checkpoint();
         var placement=recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
         var position=placement.placement().intent().after().tower().position();
         var footprint = new HashSet<Cell>();
+        if(match.cohort()!=null)footprint.addAll(match.cohort().reservations());
         footprint.add(new Cell(position.world(), position.x(), position.y(), position.z()));
         footprint.add(new Cell(position.world(), position.x(), Math.addExact(position.y(), 1), position.z()));
         for (var component : recovery.tower().state().components()) {
@@ -242,11 +244,12 @@ public final class SqliteRepository {
         return Set.copyOf(footprint);
     }
 
-    private boolean rollbackInterruptedCustody(NativePortableCustody.Checkpoint recovery)throws Exception{
+    private boolean rollbackInterruptedCustody(NativePortableCustody.Match match)throws Exception{
+        var recovery=match.checkpoint();
         if(recovery.interruptedRepair()!=null&&recovery.interruptedRepair().debitObserved())return false;
         return transaction(()->{
             try {
-                if(NativePortableCustody.read(connection,true).filter(recovery::equals).isEmpty())return false;
+                if(!match.recheck(connection,portableWitness))return false;
             } catch(IOException|RuntimeException unavailable) {
                 return false;
             }

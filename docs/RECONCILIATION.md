@@ -57,7 +57,11 @@ duplicate ground item. Startup keeps the players offline during verification.
 
 The rollback clears the pending operation in SQLite and retains the original
 ground generation. The player can then attempt a new pickup through the normal
-route. Startup allows one such rollback per ground generation. A second
+route. An award cohort can contain one interrupted pickup of this kind. Its
+other towers and held awards must also pass startup verification. Startup
+retains their player and chunk fences and preserves all current reservations
+while rechecking the cohort in the rollback transaction. Startup allows one
+such rollback per ground generation. A second
 interruption in that generation, or missing, altered, duplicate, or
 post-effect evidence, stays on hold. A store with SQLite sidecars also stays
 on hold with those files intact.
