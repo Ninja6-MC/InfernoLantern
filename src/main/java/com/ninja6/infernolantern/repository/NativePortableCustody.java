@@ -558,7 +558,7 @@ public final class NativePortableCustody {
                     var verified = verifyAwardTower(connection, award, definition, id, false, pendingRecovery);
                     require(allocated.add(id));
                     var checkpoint = verified.checkpoint();
-                    if (checkpoint.interruptedPickup() != null) {
+                    if (checkpoint.interruptedPickup() != null || checkpoint.interruptedRepair() != null) {
                         require(recovery == null);
                         recovery = checkpoint;
                     }
@@ -635,7 +635,7 @@ public final class NativePortableCustody {
     private record SettledAwardTower(Checkpoint checkpoint, long cancellations) {}
 
     private static SettledAwardTower verifyAwardTower(Connection connection, Award award, Definition definition,
-            UUID towerId, boolean dormant, boolean allowPickupRecovery) throws Exception {
+            UUID towerId, boolean dormant, boolean allowRecovery) throws Exception {
         try (var link = connection.prepareStatement("SELECT 1 FROM award_towers WHERE award_id=? AND tower_id=?")) {
             link.setString(1, award.id().toString());
             link.setString(2, towerId.toString());
@@ -645,11 +645,13 @@ public final class NativePortableCustody {
         require(tower != null && tower.state().tower().variantId().equals(award.variantId())
                 && (tower.state().tower().form() == Form.LOST) == dormant);
         boolean recovering = !tower.mutationReady();
-        require(!recovering || allowPickupRecovery && tower.state().tower().form() == Form.GROUND);
+        var state = tower.state().tower();
+        require(!recovering || allowRecovery && (state.form() == Form.GROUND || repairForm(state)));
         verifyGroundRow(connection, tower, towerId);
         var history = readTowerHistory(connection, tower, award, definition, recovering,
                 countRepairEscrows(connection, towerId), dormant);
-        require(!recovering || history.interruptedPickup() != null && history.interruptedRepair() == null);
+        var repair = history.interruptedRepair();
+        require(!recovering || history.interruptedPickup() != null || repair != null && !repair.debitObserved());
         var checkpoint = dormant ? null : settledCheckpoint(tower, award, history);
         return new SettledAwardTower(checkpoint, history.cancellations());
     }

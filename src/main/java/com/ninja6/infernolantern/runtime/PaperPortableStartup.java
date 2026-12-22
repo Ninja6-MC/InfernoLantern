@@ -110,11 +110,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     @Override
     public boolean matches(NativePortableCustody.Checkpoint checkpoint, String databaseSha256) throws Exception {
         if (closed) return false;
-        var pickup = checkpoint.interruptedPickup();
         UUID holder = checkpoint.holder();
-        var repair = checkpoint.interruptedRepair();
-        UUID actor = repair != null ? repair.payment().contributor()
-                : pickup == null ? holder : pickup.destination().actor();
+        UUID actor = recoveryActor(checkpoint);
+        if (actor == null) actor = holder;
         fencedPlayers = usesConfirmedAwardHandoff(checkpoint) ? Set.of()
                 : holder.equals(actor) ? Set.of(holder) : Set.of(holder, actor);
         Expected expected = awaitOwner(() -> inspect(checkpoint));
@@ -124,7 +122,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         }
         var observed = observeSaves(checkpoint, expected);
         if (observed == null) return false;
-        if (pickup != null || repair != null) observedRecovery = observed;
+        if (recoveryActor(checkpoint) != null) observedRecovery = observed;
         return !closed;
     }
 
@@ -148,8 +146,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         for (var held : heldDeliveries) holders.add(held.recipient());
         var current = new HashMap<Cell, UUID>();
         for (var checkpoint : checkpoints) {
-            if (checkpoint.interruptedRepair() != null) return false;
-            if (checkpoint.interruptedPickup() != null) holders.add(checkpoint.interruptedPickup().destination().actor());
+            UUID actor = recoveryActor(checkpoint);
+            if (actor != null) holders.add(actor);
             if (!usesConfirmedAwardHandoff(checkpoint)) holders.add(checkpoint.holder());
             if (checkpoint.placed() != null) {
                 var tower = checkpoint.tower().state();
@@ -173,7 +171,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             } else {
                 var observed = observeSaves(checkpoint, expected);
                 if (observed == null) return false;
-                if (checkpoint.interruptedPickup() != null) {
+                if (recoveryActor(checkpoint) != null) {
                     if (observedRecovery != null) return false;
                     observedRecovery = observed;
                 }
@@ -181,6 +179,13 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         }
         if (!portable.isEmpty() && !acquirePortableLease(databaseSha256, portable)) return false;
         return awaitOwner(() -> CompletableFuture.completedFuture(!closed && recheckWorldCustody()));
+    }
+
+    private static UUID recoveryActor(NativePortableCustody.Checkpoint checkpoint) {
+        var repair = checkpoint.interruptedRepair();
+        if (repair != null) return repair.payment().contributor();
+        var pickup = checkpoint.interruptedPickup();
+        return pickup == null ? null : pickup.destination().actor();
     }
 
     private boolean needsPortableProvider(NativePortableCustody.Checkpoint checkpoint) {
@@ -315,12 +320,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         Path file = needsFile ? PaperAwardSaveWitness.playerDataFile(server, checkpoint.holder()).orElse(null) : null;
         if (needsFile && file == null) return CompletableFuture.completedFuture(null);
 
-        var pickup = checkpoint.interruptedPickup();
-        var repair = checkpoint.interruptedRepair();
-        boolean recovering = pickup != null || repair != null;
+        UUID actor = recoveryActor(checkpoint);
+        boolean recovering = actor != null;
         Path destinationFile = null;
         if (recovering) {
-            var actor = repair != null ? repair.payment().contributor() : pickup.destination().actor();
             destinationFile = actor.equals(checkpoint.holder())
                     ? file : PaperAwardSaveWitness.playerDataFile(server, actor).orElse(null);
             if (destinationFile == null) return CompletableFuture.completedFuture(null);
@@ -334,6 +337,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         if (appearance != null && !PaperItemIdentity.matchesGroundPolicy(appearance, groundPolicy))
             return CompletableFuture.completedFuture(null);
         ResourceBytes stack = dropped == null ? null : expectedDrop(dropped, appearance);
+        var pickup = checkpoint.interruptedPickup();
         if (pickup != null && !pickup.destination().bytes().equals(stack))
             return CompletableFuture.completedFuture(null);
         var footprints = new ArrayList<Footprint>();
