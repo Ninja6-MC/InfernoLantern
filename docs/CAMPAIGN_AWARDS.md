@@ -9,8 +9,8 @@ offline recipient can become known by joining before the administrator submits t
 ## Definition and retries
 
 The shared runtime supplies an explicit mapping of campaign IDs to variant and quantity.
-The following example illustrates the mapping accepted by `CampaignAwards.parse`. It
-does not install a campaign or add a production configuration loader.
+Set the mapping under `native-catalog.compact-gameplay.campaigns` for the native
+Paper runtime.
 
 ```yaml
 welcome:
@@ -101,7 +101,7 @@ items. Older builds reject the future schema. Preserve the evidence before consi
 migration and do not open preserved test data with this candidate for live acceptance.
 
 The [native Java compact mode](CORE_RUNTIME.md#native-java-compact-flow) binds the
-command to one configured single-item campaign. It uses the published catalog,
+command to its configured campaigns. It uses the published catalog,
 Java pack readiness, the Paper inventory fence, and an independent player-save
 reader on the pinned Paper build. Catalog-only and prototype modes leave campaign
 awards unavailable.
@@ -114,11 +114,12 @@ exact restored terrain. Conflicting historical releases without an authoritative
 order hold the store for inspection. Structurally verified unresolved deliveries
 stay pinned while settled custody resumes.
 
-Native configuration and fresh award registration accept one item in one award
-receipt. Configuring additional native awards requires recovery for interrupted
-initial delivery. The campaign
-service and journal support larger quantities and distinct recipients outside
-this native mode.
+Native startup and the award fence cover at most 256 registered units in one
+store. Each new campaign/recipient registration reserves its full quantity
+against that capacity in SQLite before any inventory change. Pending, paused,
+and delivered receipts all count. Retrying an existing receipt uses its original
+quantity and requires no additional capacity. After each exact save
+acknowledgment, repeat the command to resume any remaining quantity.
 
 ### Saved custody after a move or gift
 
@@ -149,4 +150,3 @@ withdraws it if storage changes, evidence is incomplete, or the scope cannot sta
 
 A complete capture can verify a gift in a different player's slot or a transferred item in
 a container. Missing, stale, and ambiguous provider evidence keeps startup held.
-Native campaign issuance retains the current single-item limit.

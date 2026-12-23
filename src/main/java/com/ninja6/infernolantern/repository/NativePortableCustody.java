@@ -35,7 +35,8 @@ import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 /** Read-only custody verification for the native award and structure journal. */
 public final class NativePortableCustody {
     private static final List<String> COMPACT_CYCLE = List.of("structure-place", "structure-break", "item-pickup");
-    static final int MAX_AWARD_ITEMS = MAX_PAGE;
+    /** Maximum total registered units supported by startup and the award save fence. */
+    public static final int MAX_AWARD_ITEMS = MAX_PAGE;
     private static final int MAX_COMPENSATED_PLACEMENTS = 16;
     private static final int MAX_PHYSICAL_HISTORY = 1 + COMPACT_CYCLE.size() + MAX_COMPENSATED_PLACEMENTS;
     private static final int MAX_EXPANSION_ATTEMPTS = 8;

@@ -16,6 +16,7 @@ import com.ninja6.infernolantern.runtime.PaperHeldReservationGuard;
 import com.ninja6.infernolantern.runtime.PaperNativeGameplay;
 import com.ninja6.infernolantern.runtime.PaperPortableStartup;
 import com.ninja6.infernolantern.repository.CommitPermit;
+import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.RepositoryException.CommitRevoked;
 import com.ninja6.infernolantern.scheduling.PaperWorldScheduler;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
@@ -158,8 +159,9 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             configured.getValues(false).forEach((id, fields) -> campaignFields.put(id,
                     fields instanceof ConfigurationSection section ? section.getValues(false) : fields));
             var campaigns = CampaignAwards.parse(campaignFields);
-            if (campaigns.size() != 1 || campaigns.values().iterator().next().quantity() != 1) {
-                throw new IllegalArgumentException("Compact gameplay requires one single-item campaign");
+            if (campaigns.isEmpty() || campaigns.values().stream()
+                    .anyMatch(campaign -> campaign.quantity() > NativePortableCustody.MAX_AWARD_ITEMS)) {
+                throw new IllegalArgumentException("Compact gameplay requires campaigns within native award capacity");
             }
             Object policy = getConfig().get(key + ".ground-policy");
             if (policy != null && !(policy instanceof ConfigurationSection))

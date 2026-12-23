@@ -170,9 +170,11 @@ compact-gameplay:
       quantity: 1
 ```
 
-This opt-in mode supports one award receipt and repeated compact place, break,
-and pickup cycles for the same lantern. Use the existing award command after the target connects and
-loads the verified Java pack. The award stays fenced until an independent read
+This opt-in mode supports configured campaign quantities and distinct recipients
+within the [native capacity](CAMPAIGN_AWARDS.md#schema-and-runtime-boundary).
+Each lantern can go through repeated compact place, break, and pickup cycles.
+The award command records a pending receipt for a known offline recipient.
+Delivery requires the recipient to connect and load the verified Java pack. The award stays fenced until an independent read
 of the saved player slot matches the journaled active item. Right-click a
 supported surface with the selected lantern. The runtime guards the compact
 base and checks the air cell above it so the break drop can stage clear of the base.
