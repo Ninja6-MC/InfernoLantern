@@ -233,7 +233,8 @@ public final class SqliteRepository {
         var footprint = new HashSet<Cell>();
         if(match.cohort()!=null)footprint.addAll(match.cohort().reservations());
         for(var recovery : match.recoveries()){
-            var placement=recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
+            var placement=recovery.interruptedPlacement()!=null?recovery.interruptedPlacement()
+                    :recovery.placed()!=null?recovery.placed():recovery.dropped().placement();
             var position=placement.placement().intent().after().tower().position();
             footprint.add(new Cell(position.world(),position.x(),position.y(),position.z()));
             footprint.add(new Cell(position.world(),position.x(),Math.addExact(position.y(),1),position.z()));
@@ -261,6 +262,7 @@ public final class SqliteRepository {
             }
             for(var recovery : recoveries){
                 if(recovery.interruptedRepair()!=null)rollbackInterruptedRepair(recovery);
+                else if(recovery.interruptedPlacement()!=null)rollbackInterruptedPlacement(recovery);
                 else rollbackInterruptedPickup(recovery);
             }
             return true;
@@ -276,6 +278,22 @@ public final class SqliteRepository {
         require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
                 next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),operation.intent().id())==1,
                 "Pickup recovery tower CAS lost");
+    }
+    private void rollbackInterruptedPlacement(NativePortableCustody.Checkpoint recovery)throws Exception{
+        var operation=recovery.interruptedPlacement().placement();
+        var tower=recovery.tower();
+        var id=operation.intent().id();
+        validateCells(tower);
+        require(update("DELETE FROM structure_cells WHERE tower_id=? AND operation_id=?",
+                tower.state().tower().id(),id)==cells(List.of(operation.intent().after())).size(),
+                "Startup placement reservation CAS lost");
+        require(update("UPDATE operations SET phase='ROLLED_BACK',row_version=2,evidence=?"
+                        +" WHERE id=? AND phase='INTENT' AND row_version=0 AND evidence=?",
+                NativePortableCustody.PLACEMENT_ROLLBACK,id,NativePortableCustody.PLACEMENT_INTENT)==1,
+                "Startup placement operation CAS lost");
+        require(update("UPDATE towers SET active_operation=NULL,row_version=? WHERE id=? AND row_version=? AND active_operation=?",
+                next(tower.rowVersion()),tower.state().tower().id(),tower.rowVersion(),id)==1,
+                "Startup placement tower CAS lost");
     }
     private void rollbackInterruptedRepair(NativePortableCustody.Checkpoint recovery)throws Exception{
         var repair=recovery.interruptedRepair();
@@ -1191,6 +1209,8 @@ public final class SqliteRepository {
                 recorded=NativePortableCustody.PICKUP_COMPLETE;
             }
         }
+        if(rollback&&"structure-place".equals(op.intent().kind()))
+            require(!NativePortableCustody.PLACEMENT_ROLLBACK.equals(evidence),"Use startup placement settlement");
         if(!rollback&&"structure-place".equals(op.intent().kind())
                 &&NativePortableCustody.PLACEMENT_APPLIED.equals(op.evidence())){
             require(expected==2,"Detached placement verification changed");

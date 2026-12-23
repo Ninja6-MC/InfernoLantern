@@ -45,6 +45,19 @@ class PaperPortableStartupTest {
     }
 
     @Test
+    void unarmedPlacementRequiresOriginalTerrainAndNoStagedOrTaggedVisual() {
+        UUID world = UUID.randomUUID();
+        UUID tower = UUID.randomUUID();
+        UUID visual = UUID.randomUUID();
+        var footprint = new PaperPortableStartup.Footprint(2, placed(world, tower, visual, "minecraft:air"), null);
+        assertTrue(PaperPortableStartup.matchesUnarmedPlacement(footprint, chunk(world, "minecraft:air")));
+        assertFalse(PaperPortableStartup.matchesUnarmedPlacement(footprint, chunk(world, "minecraft:iron_block")));
+        assertFalse(PaperPortableStartup.matchesUnarmedPlacement(footprint, chunk(world, "minecraft:air", entity(visual))));
+        assertFalse(PaperPortableStartup.matchesUnarmedPlacement(footprint,
+                chunk(world, "minecraft:air", entity(UUID.randomUUID(), tower))));
+    }
+
+    @Test
     void reusedCellUsesLatestTerrainAndChecksEntitiesFromBothCycles() {
         UUID world = UUID.randomUUID();
         UUID tower = UUID.randomUUID();
@@ -273,13 +286,16 @@ class PaperPortableStartupTest {
     }
 
     private static Chunk chunk(UUID world, IntFunction<String> state, Entity... entities) {
-        var bukkitWorld = proxy(World.class, method -> switch (method) {
-            case "getUID" -> world;
-            default -> throw new AssertionError(method);
-        });
+        var bukkitWorld = World.class.cast(Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[]{World.class},
+                (instance, method, args) -> switch (method.getName()) {
+                    case "getUID" -> world;
+                    case "getEntity" -> java.util.Arrays.stream(entities)
+                            .filter(entity -> entity.getUniqueId().equals(args[0])).findFirst().orElse(null);
+                    default -> throw new AssertionError(method.getName());
+                }));
         return Chunk.class.cast(Proxy.newProxyInstance(Chunk.class.getClassLoader(), new Class<?>[]{Chunk.class},
                 (instance, method, args) -> switch (method.getName()) {
-                    case "isLoaded" -> true;
+                    case "isLoaded", "isEntitiesLoaded" -> true;
                     case "getX", "getZ" -> 0;
                     case "getBlock" -> block(state.apply((int) args[1]));
                     case "getEntities" -> entities;

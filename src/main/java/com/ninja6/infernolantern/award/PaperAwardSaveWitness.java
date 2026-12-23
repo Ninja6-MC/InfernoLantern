@@ -170,6 +170,12 @@ public final class PaperAwardSaveWitness {
         return saved != null && matches(saved, expected);
     }
 
+    /** Sync an exact, unique marked-item source with its enclosing player-save fingerprint. */
+    public static Optional<SlotCheckpoint> syncPortablePlacementSlot(Path file, UUID player, int slot,
+            ResourceBytes expected) {
+        return matchStorageSlot(observe(file, player, slot, true), expected);
+    }
+
     static Optional<SlotCheckpoint> syncAwardRecoverySlot(Path file, CampaignDelivery delivery, ResourceBytes bytes) {
         boolean empty = bytes.size() == 0;
         var saved = observe(file, delivery.recipient(), delivery.slot(), true, !empty, empty ? delivery.tower() : null);
