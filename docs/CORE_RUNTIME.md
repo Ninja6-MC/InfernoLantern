@@ -254,7 +254,12 @@ remain fenced until the runtime can prove their exact outcome. The compact runti
 when the original drop and empty destination are still independently verified.
 It can also release an unarmed repair reservation after verifying the source
 checkpoint and placed custody. A [matching saved repair remainder](RECONCILIATION.md#native-repair-recovery-matrix)
-is diagnostic only. The runtime keeps that repair on hold for review.
+is diagnostic only on stock Paper. The runtime keeps that repair on hold for
+review. The native startup writer can settle one observed debit when a trusted
+witness retains complete matched save coverage and current authorization for
+that exact repair through the commit. It rechecks the proof, reservations, and
+repair policy before committing escrow and HP together. The stock Paper slot
+check does not supply that authorization or complete save coverage.
 Right-click an expanded base to open its controls. Light and defence preferences
 are independent and unavailable actions are hidden. Compact bases emit no light.
 A variant with lighting enabled must declare a light voxel separate from its solid base.

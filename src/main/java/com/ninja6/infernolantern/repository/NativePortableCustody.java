@@ -3,6 +3,8 @@ package com.ninja6.infernolantern.repository;
 import com.ninja6.infernolantern.catalog.CatalogCodec;
 import com.ninja6.infernolantern.catalog.CatalogConfig.Definition;
 import com.ninja6.infernolantern.catalog.LightReconciler;
+import com.ninja6.infernolantern.recovery.PaperRecoveryPort.CoverageProof;
+import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 import com.ninja6.infernolantern.structure.BlastImpact;
@@ -24,6 +26,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -100,6 +103,24 @@ public final class NativePortableCustody {
     public record InterruptedPickup(Operation operation, RecoveryEnvelope.Inventory destination) {}
 
     /** Only an unarmed intent can roll back. An observed debit is evidence for inspection only. */
+    /** Exact saved debit under current authorization retained through startup settlement. */
+    public record AuthorizedRepair(long catalogRevision, RepairPayment.SaveEvidence debit, CoverageProof coverage,
+                                   CommitPermit permit) {
+        public AuthorizedRepair {
+            if (catalogRevision < 0) throw new IllegalArgumentException("Catalog revision");
+            Objects.requireNonNull(debit);
+            Objects.requireNonNull(coverage);
+            Objects.requireNonNull(permit);
+        }
+
+        boolean matches(InterruptedRepair repair) {
+            return coverage.coverage() == Coverage.MATCHED_COMPLETE && repair.debitObserved()
+                    && debit.matches(repair.operation().intent().id(), repair.operation().rowVersion(),
+                            repair.payment(), RepairPayment.SaveStage.DEBIT)
+                    && !debit.sha256().equals(repair.sourceCheckpoint());
+        }
+    }
+
     public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint) {
         public boolean debitObserved() { return operation.phase() == Phase.EFFECTS_APPLIED; }
     }
@@ -182,6 +203,13 @@ public final class NativePortableCustody {
 
         default boolean recheckInterruptedRepair(Checkpoint checkpoint) throws Exception { return false; }
 
+        /**
+         * Retain the complete independently matched saves and exact authorization for this repair.
+         * Return the same evidence and permit on recheck, or null when anything changed.
+         * Revoke the permit before losing coverage, changing authorization or releasing a fence.
+         */
+        default AuthorizedRepair authorizedRepair(Checkpoint checkpoint) throws Exception { return null; }
+
         default boolean recheckInterruptedPlacement(Checkpoint checkpoint) throws Exception { return false; }
 
         default boolean recheckInterruptedCustody(List<Checkpoint> checkpoints) throws Exception {
@@ -230,7 +258,7 @@ public final class NativePortableCustody {
             var checkpoint = read(connection, pendingRecovery).orElse(null);
             if (checkpoint != null) {
                 if (!witness.matches(checkpoint, databaseSha256)) return Optional.empty();
-                // Debit diagnostics never enter the writer transaction. Repeat both checks here.
+                // A remainder match alone never authorizes the writer.
                 var repair = checkpoint.interruptedRepair();
                 if (repair != null && repair.debitObserved() && !witness.recheckInterruptedRepair(checkpoint))
                     return Optional.empty();
