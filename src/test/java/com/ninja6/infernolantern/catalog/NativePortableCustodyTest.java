@@ -3,6 +3,7 @@ package com.ninja6.infernolantern.catalog;
 import com.ninja6.infernolantern.health.TowerHealth;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.prototype.PrototypeLedger.CleanupInspection;
+import com.ninja6.infernolantern.recovery.PaperRecoveryPort.CoverageProof;
 import com.ninja6.infernolantern.recovery.ReconciliationService.Coverage;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.repair.RepairService;
@@ -45,6 +46,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static com.ninja6.infernolantern.catalog.CatalogTestSupport.*;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
@@ -2218,6 +2220,87 @@ class NativePortableCustodyTest {
                     .closeAsync());
         }
         assertTrue(checked.get());
+    }
+
+    @Test
+    void observedRepairDebitRequiresCompleteRetainedAuthorityAndSettlesExactlyOnce() throws Exception {
+        var file = directory.resolve("authorized-interrupted-repair.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        Operation pending;
+        try {
+            var tower = awardForRepair(repo, 1).tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, tower, new Position(WORLD, 4, 70, 4, "NORTH"),
+                    ACTIVE, ACTOR, 0));
+            finishRepair(repo, tower, false, false);
+            completeNativeStructure(repo, expandedIntent(repo, tower, "EXPAND", false));
+            var armed = get(repo.armNativeRepairDebit(beginRepair(repo, tower), permit()));
+            pending = get(repo.advanceOperation(armed.intent().id(), armed.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Observed debit"));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var complete = new CoverageProof(
+                Coverage.MATCHED_COMPLETE, "matched-repair-save");
+        var incomplete = new CoverageProof(
+                Coverage.INCOMPLETE, "partial-repair-save");
+        var debit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT);
+        var wrongDebit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT, REPAIR_BEFORE);
+        var authorized = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit());
+
+        for (var unproved : List.of(new NativePortableCustody.AuthorizedRepair(1, debit, incomplete, permit()),
+                new NativePortableCustody.AuthorizedRepair(1, wrongDebit, complete, permit()),
+                new NativePortableCustody.AuthorizedRepair(2, debit, complete, permit()))) {
+            assertPreservedHold(file, authorizedRepairWitness(pending, () -> unproved),
+                    NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
+        }
+
+        var changed = new NativePortableCustody.AuthorizedRepair(1, debit,
+                new CoverageProof(Coverage.MATCHED_COMPLETE, "different-repair-save"), authorized.permit());
+        var rechecked = new AtomicBoolean();
+        assertPreservedHold(file, authorizedRepairWitness(pending,
+                () -> rechecked.getAndSet(true) ? changed : authorized), NativeStartupHold.Reason.PENDING_OPERATIONS);
+
+        var lost = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit());
+        var sawRepair = new AtomicBoolean();
+        assertPreservedHold(file, authorizedRepairWitness(pending, () -> {
+            if (sawRepair.getAndSet(true)) lost.permit().revoke();
+            return lost;
+        }), NativeStartupHold.Reason.PENDING_OPERATIONS);
+
+        var recovered = open(file, authorizedRepairWitness(pending, () -> authorized));
+        try {
+            var operation = get(recovered.operation(pending.intent().id())).orElseThrow();
+            assertEquals(Phase.COMPLETE, operation.phase());
+            assertEquals(3, operation.rowVersion());
+            var escrow = get(recovered.escrow(pending.intent().id())).orElseThrow();
+            assertEquals(PaymentPhase.COMMITTED, escrow.payment());
+            assertEquals(HpPhase.APPLIED, escrow.hpPhase());
+            var tower = get(recovered.tower(pending.intent().towerId())).orElseThrow();
+            assertEquals(pending.intent().after(), tower.state());
+            assertTrue(tower.mutationReady());
+        } finally {
+            get(recovered.closeAsync());
+        }
+        get(open(file, saved -> saved.interruptedRepair() == null && saved.tower().state().equals(pending.intent().after()))
+                .closeAsync());
+    }
+
+    private static NativePortableCustody.Witness authorizedRepairWitness(Operation pending,
+            Supplier<NativePortableCustody.AuthorizedRepair> authorization) {
+        return new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint saved) {
+                return saved.interruptedRepair().operation().equals(pending);
+            }
+
+            @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint saved) {
+                return matches(saved);
+            }
+
+            @Override public NativePortableCustody.AuthorizedRepair authorizedRepair(NativePortableCustody.Checkpoint saved) {
+                return matches(saved) ? authorization.get() : null;
+            }
+        };
     }
 
     private static final class RepairSlot implements RepairService.Inventory {

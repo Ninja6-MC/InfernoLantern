@@ -67,7 +67,8 @@ public final class SqliteRepository {
     }
 
     private record ExistingHold(NativeStartupHold failure, Set<Cell> cells) {}
-    private record StartupInspection(ExistingHold hold, NativePortableCustody.Match recovery) {}
+    private record StartupRecovery(NativePortableCustody.Match custody, NativePortableCustody.AuthorizedRepair repair) {}
+    private record StartupInspection(ExistingHold hold, StartupRecovery recovery) {}
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
     }
@@ -111,7 +112,7 @@ public final class SqliteRepository {
         FileChannel nativeOwner=null;
         Path registeredOwner=null;
         try {
-            NativePortableCustody.Match recovery=null;
+            StartupRecovery recovery=null;
             Path parent=file.getParent();
             boolean existingNative=nativeStore&&NativeStoreFiles.checkStartupPaths(file);
             if(parent!=null)Files.createDirectories(parent);
@@ -153,12 +154,12 @@ public final class SqliteRepository {
             else if(portableWitness!=null)Schema.initializeMatchedNative(connection);
             else Schema.initialize(connection,nativeStore?Schema.NATIVE_APPLICATION_ID:Schema.APPLICATION_ID);
             validateStoredRows();
-            if(recovery!=null&&!rollbackInterruptedCustody(recovery)){
+            if(recovery!=null&&!settleInterruptedCustody(recovery)){
                 connection.close();
                 connection=null;
                 // The Paper startup witness already guarded the verified footprint.
                 retainStartupHold(new ExistingHold(new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS),
-                        onHeld==null?null:recoveryFootprint(recovery)));
+                        onHeld==null?null:recoveryFootprint(recovery.custody())));
                 return;
             }
             ready.complete(this);
@@ -208,13 +209,17 @@ public final class SqliteRepository {
                     var verified=NativePortableCustody.match(file,inspection,portableWitness,pending);
                     if(verified.isPresent()){
                         var checkpoint=verified.get().checkpoint();
-                        if(checkpoint!=null&&checkpoint.interruptedRepair()!=null&&checkpoint.interruptedRepair().debitObserved()){
-                            // A matching remainder cannot prove final authorization. Keep the immutable hold.
+                        boolean debitedRepair=checkpoint!=null&&checkpoint.interruptedRepair()!=null
+                                &&checkpoint.interruptedRepair().debitObserved();
+                        var authorization=debitedRepair?readRepairAuthorization(checkpoint):null;
+                        if(debitedRepair&&authorization==null){
                             hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
                         }else{
                             resumedWorldCustody=verified.get().worldCustody();
                             validateStoredRows();
-                            return new StartupInspection(null,pending&&!verified.get().recoveries().isEmpty()?verified.get():null);
+                            var recovery=pending&&!verified.get().recoveries().isEmpty()
+                                    ?new StartupRecovery(verified.get(),authorization):null;
+                            return new StartupInspection(null,recovery);
                         }
                     }
                 }
@@ -246,27 +251,56 @@ public final class SqliteRepository {
         return Set.copyOf(footprint);
     }
 
-    private boolean rollbackInterruptedCustody(NativePortableCustody.Match match)throws Exception{
+    private NativePortableCustody.AuthorizedRepair readRepairAuthorization(NativePortableCustody.Checkpoint checkpoint){
+        try {
+            var verified=portableWitness.authorizedRepair(checkpoint);
+            if(verified==null||!verified.matches(checkpoint.interruptedRepair())
+                    ||loadCatalog().revision()!=verified.catalogRevision())return null;
+            verified.permit().requireValid();
+            return verified;
+        } catch(InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch(Exception unavailable) {
+            return null;
+        }
+    }
+
+    private boolean settleInterruptedCustody(StartupRecovery startup)throws Exception{
+        var match=startup.custody();
         var recoveries=match.recoveries();
-        if(recoveries.stream().anyMatch(row->row.interruptedRepair()!=null&&row.interruptedRepair().debitObserved()))
+        var authorization=startup.repair();
+        if(authorization==null&&recoveries.stream().anyMatch(row->row.interruptedRepair()!=null
+                &&row.interruptedRepair().debitObserved()))return false;
+        try {
+            return transaction(()->{
+                try {
+                    if(!match.recheck(connection,portableWitness)
+                            ||!portableWitness.recheckInterruptedCustody(recoveries))return false;
+                } catch(InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                } catch(Exception unavailable) {
+                    return false;
+                }
+                if(authorization!=null){
+                    var checkpoint=match.checkpoint();
+                    if(recoveries.size()!=1||!authorization.equals(readRepairAuthorization(checkpoint)))return false;
+                    var op=checkpoint.interruptedRepair().operation();
+                    settleRepairOperation(op.intent().id(),op.rowVersion(),authorization.catalogRevision(),
+                            false,System::currentTimeMillis,authorization.debit());
+                    return true;
+                }
+                for(var recovery : recoveries){
+                    if(recovery.interruptedRepair()!=null)rollbackInterruptedRepair(recovery);
+                    else if(recovery.interruptedPlacement()!=null)rollbackInterruptedPlacement(recovery);
+                    else rollbackInterruptedPickup(recovery);
+                }
+                return true;
+            },authorization==null?null:authorization.permit());
+        } catch(RepositoryException.Conflict|RepositoryException.CatalogSuperseded|RepositoryException.CommitRevoked unavailable){
             return false;
-        return transaction(()->{
-            try {
-                if(!match.recheck(connection,portableWitness)
-                        ||!portableWitness.recheckInterruptedCustody(recoveries))return false;
-            } catch(InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return false;
-            } catch(Exception unavailable) {
-                return false;
-            }
-            for(var recovery : recoveries){
-                if(recovery.interruptedRepair()!=null)rollbackInterruptedRepair(recovery);
-                else if(recovery.interruptedPlacement()!=null)rollbackInterruptedPlacement(recovery);
-                else rollbackInterruptedPickup(recovery);
-            }
-            return true;
-        });
+        }
     }
     private void rollbackInterruptedPickup(NativePortableCustody.Checkpoint recovery)throws Exception{
         var operation=recovery.interruptedPickup().operation();
@@ -940,63 +974,67 @@ public final class SqliteRepository {
             Objects.requireNonNull(clock);
             Objects.requireNonNull(permit);
         }
-        return submit(()->transaction(()->{
-            Operation operation=requireOperation(id,operationVersion);
-            Intent intent=operation.intent();
-            require(RepairPayment.KIND.equals(intent.kind()),"Not a repair operation");
-            State before=operation.before();
-            Tower tower=before.tower();
-            Escrow old=loadEscrow(id);
-            require(old!=null&&old.payment()==PaymentPhase.RESERVED&&old.hpPhase()==HpPhase.NOT_APPLIED
-                    &&old.rowVersion()==0&&old.towerId().equals(tower.id())
-                    &&old.deploymentRevision()==tower.deploymentRevision(),"Repair escrow does not match the active operation");
-            require(intent.expectedGeneration()==tower.generation()
-                    &&intent.expectedDeploymentRevision()==tower.deploymentRevision()
-                    &&before.equals(ownedTower(tower.id(),next(intent.expectedRowVersion()),id).state()),
-                    "Repair source changed after admission");
-            String sourceHash=RepairPayment.witnessedBefore(intent.effects(),old,catalogRevision);
-            require(evidence==null?intent.effects().equals(new Document(1,"repair-v1:"+catalogRevision))
-                    ||intent.effects().equals(RepairPayment.journal(old,catalogRevision)):sourceHash!=null,
-                    "Repair escrow does not match admission or requires player save evidence");
-            RepairPayment payment;
-            try {
-                payment=RepairPayment.decode(old);
-            } catch (IllegalArgumentException invalid) {
-                throw new RepositoryException.Conflict("Invalid repair payment evidence");
-            }
-            if(evidence!=null){
-                var stage=restored?RepairPayment.SaveStage.RESTORED:RepairPayment.SaveStage.DEBIT;
-                require(evidence.matches(id,operationVersion,payment,stage)&&(restored||!evidence.sha256().equals(sourceHash)),
-                        "Repair checkpoint does not match the exact settlement");
-            }
-            double resultingHp=intent.after().tower().hp();
-            require(RepairPayment.changesOnlyHp(before,intent.after()),"Repair may only increase health");
-            if(portableWitness!=null){
-                require(evidence!=null&&RepairPayment.nativeTerminalVersion(operation,restored,next(operationVersion)),
-                        "Native repair settlement requires the exact witnessed phase");
-                if(fencedNativeRepair(intent)&&!restored)require(RepairPayment.DEBIT_OBSERVED.equals(operation.evidence()),
-                        "Native repair debit was not verified");
-            }
-            if(!restored){
-                if(loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
-                long now=clock.getAsLong();
-                nonnegative(now);
-                require(repairable(tower,now),"Repair target or cooling changed");
-                Double rate=activeRepairPolicy(tower).resources().get(payment.resource());
-                require(rate!=null,"Unconfigured repair resource");
-                var quote=RepairQuote.calculate(tower.hp(),tower.maximumHp(),rate,payment.items()).orElse(null);
-                require(quote!=null&&quote.items()==payment.items()&&quote.resultingHp()==resultingHp,
-                        "Repair effects do not match the exact quote");
-            }
-            require(update("UPDATE repair_escrows SET payment=?,hp_phase=?,row_version=? WHERE operation_id=? AND row_version=?",
-                    (restored?PaymentPhase.REFUNDED:PaymentPhase.COMMITTED).name(),
-                    (restored?HpPhase.NOT_APPLIED:HpPhase.APPLIED).name(),next(old.rowVersion()),id,old.rowVersion())==1,
-                    "Repair escrow CAS lost");
-            String receipt=evidence==null?(restored?"Exact source restored":"Exact debit and HP settled together")
-                    :portableWitness!=null?RepairPayment.nativeReceipt(operation,restored,next(operationVersion),evidence.sha256())
-                    :"repair-save-v1:"+(restored?"restored:":"debit:")+evidence.sha256();
-            return finishOperation(id,operationVersion,receipt,restored,false,-1,false,null);
-        },permit));
+        return submit(()->transaction(()->settleRepairOperation(id,operationVersion,catalogRevision,
+                restored,clock,evidence),permit));
+    }
+
+    private Operation settleRepairOperation(UUID id,long operationVersion,long catalogRevision,
+            boolean restored,LongSupplier clock,RepairPayment.SaveEvidence evidence)throws Exception{
+        Operation operation=requireOperation(id,operationVersion);
+        Intent intent=operation.intent();
+        require(RepairPayment.KIND.equals(intent.kind()),"Not a repair operation");
+        State before=operation.before();
+        Tower tower=before.tower();
+        Escrow old=loadEscrow(id);
+        require(old!=null&&old.payment()==PaymentPhase.RESERVED&&old.hpPhase()==HpPhase.NOT_APPLIED
+                &&old.rowVersion()==0&&old.towerId().equals(tower.id())
+                &&old.deploymentRevision()==tower.deploymentRevision(),"Repair escrow does not match the active operation");
+        require(intent.expectedGeneration()==tower.generation()
+                &&intent.expectedDeploymentRevision()==tower.deploymentRevision()
+                &&before.equals(ownedTower(tower.id(),next(intent.expectedRowVersion()),id).state()),
+                "Repair source changed after admission");
+        String sourceHash=RepairPayment.witnessedBefore(intent.effects(),old,catalogRevision);
+        require(evidence==null?intent.effects().equals(new Document(1,"repair-v1:"+catalogRevision))
+                ||intent.effects().equals(RepairPayment.journal(old,catalogRevision)):sourceHash!=null,
+                "Repair escrow does not match admission or requires player save evidence");
+        RepairPayment payment;
+        try {
+            payment=RepairPayment.decode(old);
+        } catch (IllegalArgumentException invalid) {
+            throw new RepositoryException.Conflict("Invalid repair payment evidence");
+        }
+        if(evidence!=null){
+            var stage=restored?RepairPayment.SaveStage.RESTORED:RepairPayment.SaveStage.DEBIT;
+            require(evidence.matches(id,operationVersion,payment,stage)&&(restored||!evidence.sha256().equals(sourceHash)),
+                    "Repair checkpoint does not match the exact settlement");
+        }
+        double resultingHp=intent.after().tower().hp();
+        require(RepairPayment.changesOnlyHp(before,intent.after()),"Repair may only increase health");
+        if(portableWitness!=null){
+            require(evidence!=null&&RepairPayment.nativeTerminalVersion(operation,restored,next(operationVersion)),
+                    "Native repair settlement requires the exact witnessed phase");
+            if(fencedNativeRepair(intent)&&!restored)require(RepairPayment.DEBIT_OBSERVED.equals(operation.evidence()),
+                    "Native repair debit was not verified");
+        }
+        if(!restored){
+            if(loadCatalog().revision()!=catalogRevision)throw new RepositoryException.CatalogSuperseded();
+            long now=clock.getAsLong();
+            nonnegative(now);
+            require(repairable(tower,now),"Repair target or cooling changed");
+            Double rate=activeRepairPolicy(tower).resources().get(payment.resource());
+            require(rate!=null,"Unconfigured repair resource");
+            var quote=RepairQuote.calculate(tower.hp(),tower.maximumHp(),rate,payment.items()).orElse(null);
+            require(quote!=null&&quote.items()==payment.items()&&quote.resultingHp()==resultingHp,
+                    "Repair effects do not match the exact quote");
+        }
+        require(update("UPDATE repair_escrows SET payment=?,hp_phase=?,row_version=? WHERE operation_id=? AND row_version=?",
+                (restored?PaymentPhase.REFUNDED:PaymentPhase.COMMITTED).name(),
+                (restored?HpPhase.NOT_APPLIED:HpPhase.APPLIED).name(),next(old.rowVersion()),id,old.rowVersion())==1,
+                "Repair escrow CAS lost");
+        String receipt=evidence==null?(restored?"Exact source restored":"Exact debit and HP settled together")
+                :portableWitness!=null?RepairPayment.nativeReceipt(operation,restored,next(operationVersion),evidence.sha256())
+                :"repair-save-v1:"+(restored?"restored:":"debit:")+evidence.sha256();
+        return finishOperation(id,operationVersion,receipt,restored,false,-1,false,null);
     }
 
     /** Call for an owner-authorized valid damaging attack, with the exact ready row. */
