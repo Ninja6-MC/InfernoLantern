@@ -1359,12 +1359,7 @@ public final class SqliteRepository {
                         "Campaign receipt identity mismatch");
                 return existing;
             }
-            if(portableWitness!=null){
-                require(quantity==1,"Native portable custody supports one award item");
-                try(var query=connection.createStatement();var rows=query.executeQuery("SELECT 1 FROM awards LIMIT 1")){
-                    require(!rows.next(),"Native portable custody already has an award");
-                }
-            }
+            if(portableWitness!=null)requireNativeAwardCapacity(quantity);
             require(loadCatalog().revision()==catalogRevision,"Catalog changed before award registration");
             Variant variant=loadVariant(variantId);
             require(variant!=null&&catalogManaged(variantId),"Missing managed campaign variant");
@@ -1377,8 +1372,18 @@ public final class SqliteRepository {
             update("INSERT INTO awards VALUES(?,?,?,?,?,?,0,1)",id,source,recipient,variantId,quantity,status.name());
             update("INSERT INTO campaign_progress VALUES(?,0,NULL,NULL)",id);
             if(status==AwardStatus.PAUSED)update("INSERT INTO catalog_award_holds VALUES(?)",id);
+            if(portableWitness!=null)NativePortableCustody.requireFileBudget(connection,NativePortableCustody.OPTIONAL_DB_BYTES);
             return loadCampaign(id);
         },Objects.requireNonNull(permit)));
+    }
+
+    private void requireNativeAwardCapacity(long quantity)throws SQLException{
+        int maximum=NativePortableCustody.MAX_AWARD_ITEMS;
+        require(quantity<=maximum,"Native award quantity exceeds startup capacity");
+        try(var query=statement("SELECT coalesce(sum(quantity),0) FROM (SELECT quantity FROM awards LIMIT ?)",maximum+1);
+                var rows=query.executeQuery()){
+            require(rows.next()&&rows.getLong(1)<=maximum-quantity,"Native award capacity is full");
+        }
     }
 
     /** Bounded recipient resume; held or completed receipts require no new delivery. */

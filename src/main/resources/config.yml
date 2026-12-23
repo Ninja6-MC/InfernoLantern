@@ -2,7 +2,7 @@
 native-catalog:
   enabled: false
   compact-gameplay:
-    # One explicitly configured Java campaign with reusable compact lantern custody.
+    # Explicit Java campaigns share the native recovery capacity of 256 registered units.
     enabled: false
     # Keep named protection or explicitly choose stock-paper without a claims provider.
     protection-mode: named

@@ -1698,14 +1698,106 @@ class NativePortableCustodyTest {
                 kind, new State(tower, ground, expected), effects);
     }
 
+    @Test
+    void nativeAwardsShareOneAtomicCapacityWithoutChargingRetries() throws Exception {
+        var file = directory.resolve("award-capacity.db");
+        var repo = open(file, checkpoint -> fail("Empty native database"));
+        var first = UUID.randomUUID();
+        var recipientA = UUID.randomUUID();
+        var recipientB = UUID.randomUUID();
+        CampaignProgress existing;
+        try {
+            register(repo);
+            var capacity = NativePortableCustody.MAX_AWARD_ITEMS;
+            assertThrows(ExecutionException.class,
+                    () -> get(repo.recordCampaignAward("oversize", first, "test", capacity + 1, 1, permit())));
+            existing = get(repo.recordCampaignAward("bulk", first, "test", capacity - 2, 1, permit()));
+            var a = repo.recordCampaignAward("final", recipientA, "test", 1, 1, permit());
+            var b = repo.recordCampaignAward("final", recipientB, "test", 1, 1, permit());
+            assertTrue(get(a.handle((value, error) -> value != null)) ^ get(b.handle((value, error) -> value != null)));
+            assertEquals(existing, get(repo.recordCampaignAward("bulk", first, "test", capacity, 1, permit())));
+            assertThrows(ExecutionException.class,
+                    () -> get(repo.recordCampaignAward("too-late", first, "test", 1, 1, permit())));
+        } finally {
+            get(repo.closeAsync());
+        }
+        var reopened = open(file, cohortWitness(new ArrayList<>(), true));
+        try {
+            assertEquals(existing, get(reopened.campaignAward("bulk", first)).orElseThrow());
+            assertEquals(0, existing.delivered());
+            assertTrue(get(reopened.awardTowerIds(existing.award().id(), null, 2)).isEmpty());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test
+    void nativeQuantityAndSecondRecipientKeepTheirExactPendingReceiptsAcrossRestart() throws Exception {
+        var file = directory.resolve("native-award-quantity.db");
+        var other = UUID.randomUUID();
+        var repo = open(file, checkpoint -> fail("Empty native database"));
+        CampaignProgress first;
+        CampaignProgress second;
+        CampaignDelivery firstItem;
+        CampaignDelivery held;
+        try {
+            register(repo);
+            first = get(repo.recordCampaignAward("pair", ACTOR, "test", 2, 1, permit()));
+            second = get(repo.recordCampaignAward("pair", other, "test", 2, 1, permit()));
+            assertEquals(AwardStatus.PENDING, second.award().status());
+            assertTrue(get(repo.awardTowerIds(second.award().id(), null, 3)).isEmpty());
+            firstItem = deliver(repo, first, true, 0);
+            held = deliver(repo, get(repo.campaignAward(first.award().id())).orElseThrow(), false, 1);
+            var conflict = get(repo.recordCampaignAward("later", ACTOR, "test", 1, 1, permit()));
+            var conflicting = delivery(conflict, held.slot());
+            assertThrows(ExecutionException.class,
+                    () -> get(repo.beginCampaignDelivery(conflict, conflicting, 1, permit())));
+        } finally {
+            get(repo.closeAsync());
+        }
+
+        var reopened = open(file, new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return fail("Expected complete award cohort");
+            }
+            @Override public boolean matchesAwardCustody(List<NativePortableCustody.Checkpoint> checkpoints,
+                    Map<Cell, String> terrain, List<CampaignDelivery> pending) {
+                assertEquals(List.of(held), pending);
+                assertEquals(firstItem.tower(), checkpoints.getFirst().tower().state().tower().id());
+                return true;
+            }
+        });
+        try {
+            var retry = get(reopened.recordCampaignAward("pair", ACTOR, "test", 1, 1, permit()));
+            assertEquals(first.award().id(), retry.award().id());
+            assertEquals(2, retry.award().quantity());
+            assertEquals(1, retry.delivered());
+            assertEquals(held.operation(), retry.operation());
+            var awaiting = get(reopened.awaitingCampaignSave(first.award().id())).orElseThrow();
+            var wrong = new CampaignDelivery.SaveEvidence(awaiting, Coverage.MATCHED_COMPLETE,
+                    "b".repeat(64), ACTOR, 3, ACTIVE);
+            assertThrows(ExecutionException.class,
+                    () -> get(reopened.acknowledgeSavedCampaignDelivery(wrong, permit())));
+            var done = get(reopened.acknowledgeSavedCampaignDelivery(new CampaignDelivery.SaveEvidence(awaiting,
+                    Coverage.MATCHED_COMPLETE, "b".repeat(64), ACTOR, held.slot(), ACTIVE), permit()));
+            assertEquals(AwardStatus.DELIVERED, done.award().status());
+            assertEquals(Set.of(firstItem.tower(), held.tower()),
+                    Set.copyOf(get(reopened.awardTowerIds(first.award().id(), null, 3))));
+            var otherItem = deliver(reopened, second, true, 0);
+            assertNotEquals(firstItem.tower(), otherItem.tower());
+            assertEquals(1, get(reopened.campaignAward(second.award().id())).orElseThrow().delivered());
+        } finally {
+            get(reopened.closeAsync());
+        }
+        get(open(file, cohortWitness(new ArrayList<>(), true)).closeAsync());
+    }
+
     @Test void reopensAwardOnlyAndPreservesIdempotence() throws Exception {
         var file = directory.resolve("lanterns.db");
         var repo = open(file, checkpoint -> fail("An empty store has no portable witness"));
         CampaignDelivery delivery;
         try {
             delivery = award(repo, true);
-            assertThrows(ExecutionException.class,
-                    () -> get(repo.recordCampaignAward("welcome", UUID.randomUUID(), "test", 1, 1, permit())));
         } finally {
             get(repo.closeAsync());
         }

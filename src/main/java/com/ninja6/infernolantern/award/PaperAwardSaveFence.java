@@ -8,7 +8,7 @@ import com.ninja6.infernolantern.repository.CampaignDelivery;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 
-import static com.ninja6.infernolantern.repository.RepositoryRecords.MAX_PAGE;
+import static com.ninja6.infernolantern.repository.NativePortableCustody.MAX_AWARD_ITEMS;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,7 +52,7 @@ import org.bukkit.inventory.ShapelessRecipe;
 
 /** Owner-side movement protection for unresolved campaign deliveries. It supplies no save witness. */
 public final class PaperAwardSaveFence implements PaperAwardInventory.SaveFence, Listener, AutoCloseable {
-    private static final int CAPTURE_LIMIT = MAX_PAGE;
+    private static final int CAPTURE_LIMIT = MAX_AWARD_ITEMS;
 
     private record Slot(UUID recipient, int index) {
         Slot(CampaignDelivery delivery) { this(delivery.recipient(), delivery.slot()); }
