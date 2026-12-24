@@ -22,6 +22,7 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
     static final String UNARMED = "Native repair recorded before debit admission";
     static final String ARMED = "Native repair debit admitted";
     static final String DEBIT_OBSERVED = "Exact inventory debit observed; player save remains independent";
+    private static final String CAPTURED_WORLD_DEBIT = "repair-native-debit-checkpoint-v2:";
     private static final String CAPTURED_DEBIT = "repair-native-debit-checkpoint-v1:";
     private static final String STARTUP_ROLLBACK = "repair-native-unarmed-v1:";
     static final int RESOURCE_FORMAT = 1;
@@ -131,16 +132,31 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
         return version == 2 || restored && version == 3;
     }
 
-    static String capturedDebit(Operation operation, String checkpoint) throws IOException {
-        return boundReceipt(operation, 3, CAPTURED_DEBIT + checkpoint + ":");
+    record CapturedDebit(String playerSha256, String anchorsSha256) {}
+
+    static String capturedDebit(Operation operation, String checkpoint, String anchors) throws IOException {
+        if (anchors != null && !checkpointDigest(anchors)) throw new IllegalArgumentException("Invalid repair anchor digest");
+        String prefix = anchors == null ? CAPTURED_DEBIT + checkpoint + ":"
+                : CAPTURED_WORLD_DEBIT + checkpoint + ":" + anchors + ":";
+        return boundReceipt(operation, 3, prefix);
+    }
+
+    static CapturedDebit capturedDebitProof(Operation operation) throws IOException {
+        String receipt = operation.evidence();
+        if (operation.phase() != Phase.EFFECTS_APPLIED || operation.rowVersion() != 3) return null;
+        boolean world = receipt.startsWith(CAPTURED_WORLD_DEBIT);
+        String prefix = world ? CAPTURED_WORLD_DEBIT : CAPTURED_DEBIT;
+        if (!receipt.startsWith(prefix) || receipt.length() != prefix.length() + (world ? 194 : 129)) return null;
+        int start = prefix.length();
+        String checkpoint = receipt.substring(start, start + 64);
+        String anchors = world ? receipt.substring(start + 65, start + 129) : null;
+        return checkpointDigest(checkpoint) && (!world || checkpointDigest(anchors))
+                && receipt.equals(capturedDebit(operation, checkpoint, anchors)) ? new CapturedDebit(checkpoint, anchors) : null;
     }
 
     static String capturedDebitHash(Operation operation) throws IOException {
-        String receipt = operation.evidence();
-        if (operation.phase() != Phase.EFFECTS_APPLIED || operation.rowVersion() != 3
-                || !receipt.startsWith(CAPTURED_DEBIT) || receipt.length() != CAPTURED_DEBIT.length() + 129) return null;
-        String checkpoint = receipt.substring(CAPTURED_DEBIT.length(), CAPTURED_DEBIT.length() + 64);
-        return checkpointDigest(checkpoint) && receipt.equals(capturedDebit(operation, checkpoint)) ? checkpoint : null;
+        var proof = capturedDebitProof(operation);
+        return proof == null ? null : proof.playerSha256();
     }
 
     static String nativeReceipt(Operation operation, boolean restored, long version, String checkpoint) throws IOException {

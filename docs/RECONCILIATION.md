@@ -102,6 +102,16 @@ Paper can save a debit before the owner rechecks the menu, permissions, protecti
 | Verified version-4 `ROLLED_BACK` row 4 after a saved debit and restoration, with `REFUNDED / NOT_APPLIED` escrow and matching custody | Keep the original HP. The source was already restored. Do not issue a second refund. |
 | Other supported terminal receipts with matching escrow and custody | Retain the recorded outcome without repeating inventory actions. |
 
+For the supported single-tower stationary repair, the live runtime can also
+retain an anchor digest alongside the debit checkpoint. It independently
+checks and syncs already-written Paper region records off the owner thread
+before and after the debit. Only already-loaded, ticketed current and historical
+chunks participate. Conflicting Paper events invalidate the passive witness
+without vetoing the events. Missing or changed anchor proof leaves normal
+live settlement available. On restart, an operation with an anchor digest
+requires that exact anchor set together with the player save. Captured
+artifacts still require matched custody and current recovery authorization.
+
 An otherwise verified award cohort can resume after rolling back unarmed
 repairs and recoverable pickups together. Startup retains the contributors’
 and holders’ login fences and the chunk tickets. A refused recheck holds

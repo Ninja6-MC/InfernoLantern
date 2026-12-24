@@ -87,7 +87,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private record Expected(Path holderFile, ResourceBytes item, Path destinationFile,
                             List<SavedRepairWorld.Target> repairWorld) {}
     private record RepairCapture(String databaseSha256, String contributorSha256, String placerSha256,
-                                 List<SavedRepairWorld.Evidence> anchors) {}
+                                 String anchorsSha256) {}
     private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected,
                                     String databaseSha256, String saveHash, String placerSaveHash, RepairCapture repairCapture) {}
     private record CheckedChunk(Chunk chunk, List<Footprint> footprints, Placed placement, State current, Ground drop,
@@ -315,19 +315,16 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         String debit = contributor.get().sha256();
         if (repair.capturedDebit() != null && !repair.capturedDebit().equals(debit)) return null;
         var capture = inspectRepairCapture(expected.repairWorld(), databaseSha256, debit, placerSha256);
+        if (repair.capturedAnchors() != null && (capture == null
+                || !repair.capturedAnchors().equals(capture.anchorsSha256()))) return null;
         return new ObservedRecovery(checkpoint, expected, databaseSha256, debit, placerSha256, capture);
     }
 
     private static RepairCapture inspectRepairCapture(List<SavedRepairWorld.Target> targets, String databaseSha256,
                                                       String contributorSha256, String placerSha256) {
         if (targets.isEmpty() || databaseSha256.isEmpty()) return null;
-        var anchors = new ArrayList<SavedRepairWorld.Evidence>();
-        for (var target : targets) {
-            var evidence = SavedRepairWorld.observe(target);
-            if (evidence.isEmpty()) return null;
-            anchors.add(evidence.get());
-        }
-        return new RepairCapture(databaseSha256, contributorSha256, placerSha256, List.copyOf(anchors));
+        return SavedRepairWorld.capture(targets, false)
+                .map(anchors -> new RepairCapture(databaseSha256, contributorSha256, placerSha256, anchors)).orElse(null);
     }
 
     private boolean matchesSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
@@ -363,6 +360,22 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     private CompletableFuture<Expected> inspect(NativePortableCustody.Checkpoint checkpoint) {
+        return inspect(checkpoint, false);
+    }
+
+    CompletableFuture<List<SavedRepairWorld.Target>> retainLiveRepair(NativePortableCustody.Checkpoint checkpoint) {
+        if (checkpoint.interruptedRepair() == null || checkpoint.interruptedRepair().debitObserved()
+                || checkpoint.placed() == null) return CompletableFuture.completedFuture(List.of());
+        return inspect(checkpoint, true).thenApply(expected -> expected == null ? List.of() : expected.repairWorld());
+    }
+
+    boolean recheckLiveRepair(List<SavedRepairWorld.Target> targets, UUID tower) {
+        return !closed && !targets.isEmpty() && recheckWorldCustody()
+                && active.stream().anyMatch(state -> state.placedState() != null && state.placedState().tower().id().equals(tower)
+                        && targets.equals(savedRepairTargets(state.pinned(), tower)));
+    }
+
+    private CompletableFuture<Expected> inspect(NativePortableCustody.Checkpoint checkpoint, boolean passive) {
         var server = plugin.getServer();
         if (closed || !playersOffline()) return CompletableFuture.completedFuture(null);
         boolean needsFile = requiresRecordedPortableSlot(checkpoint);
@@ -473,7 +486,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                     finishInspection(inspecting);
                     return CompletableFuture.completedFuture(null);
                 }
-                chunks.put(anchor, inspecting.load(world, anchor));
+                chunks.put(anchor, passive ? inspecting.loadPresent(world, anchor) : inspecting.load(world, anchor));
             }
             return inspecting.verify(chunks.values(), () -> {
                 if (closed || !server.isPrimaryThread() || !playersOffline()) return null;
@@ -494,7 +507,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                             placed == null ? null : checkpoint.tower().state()));
                     inspecting.transfer(retainHistory ? chunks.keySet() : Set.of(current));
                 }
-                if (checkpoint.interruptedRepair() != null && checkpoint.interruptedRepair().debitObserved()
+                if (checkpoint.interruptedRepair() != null && (passive || checkpoint.interruptedRepair().debitObserved())
                         && currentChunk != null && placed != null) {
                     var targets = savedRepairTargets(verified, checkpoint.tower().state().tower().id());
                     return new Expected(expected.holderFile(), expected.item(), expected.destinationFile(), targets);
@@ -539,6 +552,15 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 tickets.put(anchor, chunk);
                 return chunk;
             });
+        }
+
+        CompletableFuture<Chunk> loadPresent(World world, Anchor anchor) {
+            if (!plugin.getServer().isPrimaryThread()) throw new IllegalStateException("Paper owner required");
+            if (closed || !world.isChunkLoaded(anchor.chunkX(), anchor.chunkZ())) return CompletableFuture.completedFuture(null);
+            var chunk = world.getChunkAt(anchor.chunkX(), anchor.chunkZ());
+            if (!chunk.isEntitiesLoaded() || !chunk.addPluginChunkTicket(plugin)) return CompletableFuture.completedFuture(null);
+            tickets.put(anchor, chunk);
+            return CompletableFuture.completedFuture(chunk);
         }
 
         <T> CompletableFuture<T> verify(Collection<CompletableFuture<Chunk>> chunks, Supplier<T> check,

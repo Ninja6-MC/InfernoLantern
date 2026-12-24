@@ -20,8 +20,13 @@ import java.util.Set;
 
 /** Protects held coordinates until the Paper owner installs the gameplay projection. */
 public final class PaperHeldReservationGuard implements Listener, AutoCloseable {
+    private final Runnable onInterference;
     private Set<Cell> cells = Set.of();
     private boolean closed;
+
+    public PaperHeldReservationGuard() { this(null); }
+
+    PaperHeldReservationGuard(Runnable onInterference) { this.onInterference = onInterference; }
 
     public boolean publish(Set<Cell> verified) {
         if (closed) return false;
@@ -30,6 +35,13 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
     }
 
     public boolean reserved(Cell cell) { return cells.contains(cell); }
+
+    boolean protects(Cell cell) {
+        if (!reserved(cell)) return false;
+        if (onInterference == null) return true;
+        onInterference.run();
+        return false;
+    }
 
     private boolean reserved(Block block) {
         return !cells.isEmpty() && reserved(block.getWorld(), block.getX(), block.getY(), block.getZ());
@@ -40,7 +52,7 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
     }
 
     private boolean reserved(World world, int x, int y, int z) {
-        return reserved(new Cell(world.getUID(), x, y, z));
+        return protects(new Cell(world.getUID(), x, y, z));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

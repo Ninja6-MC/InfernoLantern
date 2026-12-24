@@ -44,9 +44,13 @@ class SavedRepairWorldTest {
         write("entities", entities(2, false, HELMET), false, 2);
         var matched = SavedRepairWorld.observe(target).orElseThrow();
         assertEquals(matched, SavedRepairWorld.observe(target).orElseThrow());
+        var passive = SavedRepairWorld.capture(List.of(target), true).orElseThrow();
+        assertEquals(passive, SavedRepairWorld.capture(List.of(target), false).orElseThrow());
+        assertTrue(SavedRepairWorld.capture(List.of(target, target), false).isEmpty());
 
         write("region", terrain(-1, "minecraft:gold_block"), false, 2);
         assertTrue(SavedRepairWorld.observe(target).isEmpty());
+        assertTrue(SavedRepairWorld.capture(List.of(target), true).isEmpty());
         write("region", terrain(0, "minecraft:iron_block"), false, 2);
         assertTrue(SavedRepairWorld.observe(target).isEmpty());
         write("region", terrain(-1, "minecraft:iron_block"), false, 2);

@@ -954,9 +954,29 @@ public final class SqliteRepository {
         },permit));
     }
 
+    /** Read the exact unarmed repair projection without widening the known native startup scope. */
+    public CompletableFuture<Optional<NativePortableCustody.Checkpoint>> inspectNativeRepair(Operation unarmed) {
+        Objects.requireNonNull(unarmed);
+        return submit(()->snapshot(()->{
+            if(!fencedNativeRepair(unarmed.intent())||unarmed.phase()!=Phase.INTENT||unarmed.rowVersion()!=0
+                    ||!RepairPayment.UNARMED.equals(unarmed.evidence()))return Optional.empty();
+            try {
+                return NativePortableCustody.read(connection,true).filter(checkpoint->checkpoint.interruptedRepair()!=null
+                        &&checkpoint.interruptedRepair().operation().equals(unarmed));
+            } catch(IOException|RepositoryException.Conflict unavailable) {
+                return Optional.empty();
+            }
+        }));
+    }
+
     /** Retain the exact independently saved debit before committing HP or releasing the slot lease. */
     public CompletableFuture<Operation> recordNativeRepairDebitSave(Operation observed, RepairPayment.SaveEvidence evidence,
             CommitPermit permit) {
+        return recordNativeRepairDebitSave(observed,evidence,permit,null);
+    }
+
+    public CompletableFuture<Operation> recordNativeRepairDebitSave(Operation observed, RepairPayment.SaveEvidence evidence,
+            CommitPermit permit, String anchorsSha256) {
         Objects.requireNonNull(observed);
         Objects.requireNonNull(evidence);
         Objects.requireNonNull(permit);
@@ -979,7 +999,7 @@ public final class SqliteRepository {
                     "Native repair debit checkpoint changed");
             require(update("UPDATE operations SET row_version=3,evidence=?"
                             +" WHERE id=? AND phase='EFFECTS_APPLIED' AND row_version=2 AND evidence=?",
-                    RepairPayment.capturedDebit(observed,evidence.sha256()),id,RepairPayment.DEBIT_OBSERVED)==1,
+                    RepairPayment.capturedDebit(observed,evidence.sha256(),anchorsSha256),id,RepairPayment.DEBIT_OBSERVED)==1,
                     "Native repair capture CAS lost");
             return loadOperation(id);
         },permit));
