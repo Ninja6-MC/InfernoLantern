@@ -22,6 +22,7 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
     static final String UNARMED = "Native repair recorded before debit admission";
     static final String ARMED = "Native repair debit admitted";
     static final String DEBIT_OBSERVED = "Exact inventory debit observed; player save remains independent";
+    private static final String CAPTURED_DEBIT = "repair-native-debit-checkpoint-v1:";
     private static final String STARTUP_ROLLBACK = "repair-native-unarmed-v1:";
     static final int RESOURCE_FORMAT = 1;
     private static final int HEADER_BYTES = 2 * Long.BYTES + 5 * Integer.BYTES + Short.BYTES;
@@ -125,9 +126,21 @@ public record RepairPayment(UUID contributor, UUID session, int slot, String res
 
     static boolean nativeTerminalVersion(Operation operation, boolean restored, long version) {
         if (operation.intent().effects().version() == FENCED_VERSION) {
-            return restored ? version >= 2 && version <= 4 : version == 3;
+            return restored ? version >= 2 && version <= 5 : version == 3 || version == 4;
         }
         return version == 2 || restored && version == 3;
+    }
+
+    static String capturedDebit(Operation operation, String checkpoint) throws IOException {
+        return boundReceipt(operation, 3, CAPTURED_DEBIT + checkpoint + ":");
+    }
+
+    static String capturedDebitHash(Operation operation) throws IOException {
+        String receipt = operation.evidence();
+        if (operation.phase() != Phase.EFFECTS_APPLIED || operation.rowVersion() != 3
+                || !receipt.startsWith(CAPTURED_DEBIT) || receipt.length() != CAPTURED_DEBIT.length() + 129) return null;
+        String checkpoint = receipt.substring(CAPTURED_DEBIT.length(), CAPTURED_DEBIT.length() + 64);
+        return checkpointDigest(checkpoint) && receipt.equals(capturedDebit(operation, checkpoint)) ? checkpoint : null;
     }
 
     static String nativeReceipt(Operation operation, boolean restored, long version, String checkpoint) throws IOException {

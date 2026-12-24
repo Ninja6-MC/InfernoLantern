@@ -93,6 +93,8 @@ Paper can save a debit before the owner rechecks the menu, permissions, protecti
 | Version 4, `INTENT` row 0, unarmed marker, reserved escrow, exact original player checkpoint and placed custody | Recheck under the writer transaction and release the reservation once. Record a rollback without an inventory write or HP change. |
 | Version 4, `INTENT` row 1, armed | Hold. The debit may already have run in memory even if the saved source still matches. |
 | Version 4, `EFFECTS_APPLIED` row 2, exact observed debit marker, reserved escrow and verified custody, saved slot matches the expected remainder | Report the matching remainder and unconfirmed settlement. Keep gameplay on hold and retain the reservation. |
+| Version 4, `EFFECTS_APPLIED` row 3, exact durable debit save checkpoint, reserved escrow | Require the same exact player save before reporting a matching remainder. This checkpoint records the pre-crash slot proof; settlement also requires complete matched world coverage and current repair authorization. |
+| Version 4, `COMPLETE` row 4 after the durable debit checkpoint | Verify the terminal escrow and HP receipt. Do not repeat the payment. |
 | Version 4, `RECONCILING` row 3 after an observed debit, saved slot still contains the remainder | Hold the reservation. The inventory may have been restored in memory before Paper saved the change. |
 | Same restoration phase, saved slot contains the original stack | Hold the reservation. The restored save can precede the refund receipt. Repeating the refund risks duplication. |
 | Missing or mismatched evidence, earlier pending formats, or other `RECONCILING` cases | Keep the hold. A missing match report cannot establish whether payment occurred. |

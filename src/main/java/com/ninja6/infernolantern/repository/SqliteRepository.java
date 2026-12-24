@@ -954,6 +954,37 @@ public final class SqliteRepository {
         },permit));
     }
 
+    /** Retain the exact independently saved debit before committing HP or releasing the slot lease. */
+    public CompletableFuture<Operation> recordNativeRepairDebitSave(Operation observed, RepairPayment.SaveEvidence evidence,
+            CommitPermit permit) {
+        Objects.requireNonNull(observed);
+        Objects.requireNonNull(evidence);
+        Objects.requireNonNull(permit);
+        return submit(()->transaction(()->{
+            var intent=observed.intent();
+            UUID id=intent.id();
+            require(fencedNativeRepair(intent)&&observed.phase()==Phase.EFFECTS_APPLIED&&observed.rowVersion()==2
+                    &&RepairPayment.DEBIT_OBSERVED.equals(observed.evidence())&&observed.equals(requireOperation(id,2)),
+                    "Native repair debit is not available for capture");
+            var tower=ownedTower(intent.towerId(),next(intent.expectedRowVersion()),id);
+            require(tower.state().equals(observed.before()),"Native repair source changed");
+            validateCells(tower);
+            var escrow=loadEscrow(id);
+            require(escrow!=null&&escrow.payment()==PaymentPhase.RESERVED&&escrow.hpPhase()==HpPhase.NOT_APPLIED
+                    &&escrow.rowVersion()==0&&escrow.towerId().equals(intent.towerId())
+                    &&escrow.deploymentRevision()==intent.expectedDeploymentRevision(),"Native repair escrow changed");
+            String source=RepairPayment.witnessedBefore(intent.effects(),escrow,loadCatalog().revision());
+            require(source!=null&&!source.equals(evidence.sha256())
+                    &&evidence.matches(id,2,RepairPayment.decode(escrow),RepairPayment.SaveStage.DEBIT),
+                    "Native repair debit checkpoint changed");
+            require(update("UPDATE operations SET row_version=3,evidence=?"
+                            +" WHERE id=? AND phase='EFFECTS_APPLIED' AND row_version=2 AND evidence=?",
+                    RepairPayment.capturedDebit(observed,evidence.sha256()),id,RepairPayment.DEBIT_OBSERVED)==1,
+                    "Native repair capture CAS lost");
+            return loadOperation(id);
+        },permit));
+    }
+
     /** Finalize exact observed debit and HP together, or mark a proved restoration without healing. */
     public CompletableFuture<Operation> settleRepair(UUID id,long operationVersion,long catalogRevision,
             boolean restored,LongSupplier clock,CommitPermit permit){
@@ -1013,7 +1044,9 @@ public final class SqliteRepository {
         if(portableWitness!=null){
             require(evidence!=null&&RepairPayment.nativeTerminalVersion(operation,restored,next(operationVersion)),
                     "Native repair settlement requires the exact witnessed phase");
-            if(fencedNativeRepair(intent)&&!restored)require(RepairPayment.DEBIT_OBSERVED.equals(operation.evidence()),
+            if(fencedNativeRepair(intent)&&!restored)require(
+                    operation.rowVersion()==2&&RepairPayment.DEBIT_OBSERVED.equals(operation.evidence())
+                    ||evidence.sha256().equals(RepairPayment.capturedDebitHash(operation)),
                     "Native repair debit was not verified");
         }
         if(!restored){

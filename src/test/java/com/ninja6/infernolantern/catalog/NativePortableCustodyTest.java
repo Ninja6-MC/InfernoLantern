@@ -490,7 +490,7 @@ class NativePortableCustodyTest {
                     assertTrue(checkpoints.stream().anyMatch(value -> retained.equals(value.tower())));
                     var recovery = checkpoints.stream().filter(value -> value.interruptedRepair() != null)
                             .findFirst().orElseThrow();
-                    assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE),
+                    assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE, null),
                             recovery.interruptedRepair());
                     assertEquals(placer, recovery.holder());
                     first.set(recovery);
@@ -586,7 +586,7 @@ class NativePortableCustodyTest {
                 }
                 @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) {
                     assertTrue(initial.stream().anyMatch(row -> row == checkpoint));
-                    assertEquals(new NativePortableCustody.InterruptedRepair(repair, PAYMENT, REPAIR_BEFORE),
+                    assertEquals(new NativePortableCustody.InterruptedRepair(repair, PAYMENT, REPAIR_BEFORE, null),
                             checkpoint.interruptedRepair());
                     assertTrue(checked.add(repair.intent().id()));
                     return checked.size() == 1 || finalGroupMatches;
@@ -2011,8 +2011,10 @@ class NativePortableCustodyTest {
             var id = armed.intent().id();
             var debit = get(initial.advanceOperation(id, armed.rowVersion(), Phase.INTENT, Phase.EFFECTS_APPLIED,
                     "Observed debit"));
-            pending = restored ? get(initial.advanceOperation(id, debit.rowVersion(), Phase.EFFECTS_APPLIED,
-                    Phase.RECONCILING, "Observed restoration")) : debit;
+            var captured = get(initial.recordNativeRepairDebitSave(debit,
+                    new SaveEvidence(id, debit.rowVersion(), PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT), permit()));
+            pending = restored ? get(initial.advanceOperation(id, captured.rowVersion(), Phase.EFFECTS_APPLIED,
+                    Phase.RECONCILING, "Observed restoration")) : captured;
             reserved = get(initial.escrow(id)).orElseThrow();
             saved = new SaveEvidence(id, pending.rowVersion(), PAYMENT, restored ? SaveStage.RESTORED : SaveStage.DEBIT,
                     restored ? REPAIR_BEFORE : REPAIR_DEBIT);
@@ -2040,7 +2042,7 @@ class NativePortableCustodyTest {
                     assertEquals(intent, receipt.intent());
                     assertEquals(pending.before(), receipt.before());
                     assertEquals(restored ? Phase.ROLLED_BACK : Phase.COMPLETE, receipt.phase());
-                    assertEquals(restored ? 4 : 3, receipt.rowVersion());
+                    assertEquals(restored ? 5 : 4, receipt.rowVersion());
                     assertTrue(receipt.evidence().startsWith("repair-native-save-v1:"
                             + (restored ? "restored:" : "debit:") + saved.sha256() + ":"));
                     terminal = receipt;
@@ -2222,8 +2224,9 @@ class NativePortableCustodyTest {
         assertTrue(checked.get());
     }
 
-    @Test
-    void observedRepairDebitRequiresCompleteRetainedAuthorityAndSettlesExactlyOnce() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void observedRepairDebitRequiresCompleteRetainedAuthorityAndSettlesExactlyOnce(boolean captured) throws Exception {
         var file = directory.resolve("authorized-interrupted-repair.db");
         var repo = open(file, checkpoint -> fail("Empty store"));
         Operation pending;
@@ -2234,8 +2237,27 @@ class NativePortableCustodyTest {
             finishRepair(repo, tower, false, false);
             completeNativeStructure(repo, expandedIntent(repo, tower, "EXPAND", false));
             var armed = get(repo.armNativeRepairDebit(beginRepair(repo, tower), permit()));
-            pending = get(repo.advanceOperation(armed.intent().id(), armed.rowVersion(), Phase.INTENT,
+            var observed = get(repo.advanceOperation(armed.intent().id(), armed.rowVersion(), Phase.INTENT,
                     Phase.EFFECTS_APPLIED, "Observed debit"));
+            if (captured) {
+                var saved = new SaveEvidence(observed.intent().id(), observed.rowVersion(), PAYMENT, SaveStage.DEBIT,
+                        REPAIR_DEBIT);
+                var unchanged = new SaveEvidence(observed.intent().id(), observed.rowVersion(), PAYMENT, SaveStage.DEBIT,
+                        REPAIR_BEFORE);
+                var revoked = permit();
+                revoked.revoke();
+                assertThrows(ExecutionException.class, () -> get(repo.recordNativeRepairDebitSave(observed, saved, revoked)));
+                assertThrows(ExecutionException.class, () -> get(repo.recordNativeRepairDebitSave(observed, unchanged, permit())));
+                assertEquals(observed, get(repo.operation(observed.intent().id())).orElseThrow());
+                pending = get(repo.recordNativeRepairDebitSave(observed, saved, permit()));
+                assertEquals(Phase.EFFECTS_APPLIED, pending.phase());
+                assertEquals(3, pending.rowVersion());
+                assertEquals(PaymentPhase.RESERVED, get(repo.escrow(pending.intent().id())).orElseThrow().payment());
+                assertEquals(observed.before(), get(repo.tower(pending.intent().towerId())).orElseThrow().state());
+                assertThrows(ExecutionException.class, () -> get(repo.recordNativeRepairDebitSave(observed, saved, permit())));
+            } else {
+                pending = observed;
+            }
         } finally {
             get(repo.closeAsync());
         }
@@ -2245,7 +2267,8 @@ class NativePortableCustodyTest {
         var incomplete = new CoverageProof(
                 Coverage.INCOMPLETE, "partial-repair-save");
         var debit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT);
-        var wrongDebit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT, REPAIR_BEFORE);
+        var wrongDebit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT,
+                captured ? "c".repeat(64) : REPAIR_BEFORE);
         var authorized = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit());
 
         for (var unproved : List.of(new NativePortableCustody.AuthorizedRepair(1, debit, incomplete, permit()),
@@ -2272,7 +2295,7 @@ class NativePortableCustodyTest {
         try {
             var operation = get(recovered.operation(pending.intent().id())).orElseThrow();
             assertEquals(Phase.COMPLETE, operation.phase());
-            assertEquals(3, operation.rowVersion());
+            assertEquals(captured ? 4 : 3, operation.rowVersion());
             var escrow = get(recovered.escrow(pending.intent().id())).orElseThrow();
             assertEquals(PaymentPhase.COMMITTED, escrow.payment());
             assertEquals(HpPhase.APPLIED, escrow.hpPhase());
@@ -2594,7 +2617,7 @@ class NativePortableCustodyTest {
         var witness = new NativePortableCustody.Witness() {
             @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
                 assertTrue(initial.compareAndSet(null, checkpoint));
-                assertEquals(new NativePortableCustody.InterruptedRepair(debit, PAYMENT, REPAIR_BEFORE),
+                assertEquals(new NativePortableCustody.InterruptedRepair(debit, PAYMENT, REPAIR_BEFORE, null),
                         checkpoint.interruptedRepair());
                 assertTrue(checkpoint.interruptedRepair().debitObserved());
                 assertEquals(debit.before(), checkpoint.tower().state());
@@ -2684,7 +2707,7 @@ class NativePortableCustodyTest {
         var repo = open(file, new NativePortableCustody.Witness() {
             @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
                 assertTrue(initial.compareAndSet(null, checkpoint));
-                assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE),
+                assertEquals(new NativePortableCustody.InterruptedRepair(pending, PAYMENT, REPAIR_BEFORE, null),
                         checkpoint.interruptedRepair());
                 assertFalse(checkpoint.interruptedRepair().debitObserved());
                 assertEquals(pending.before(), checkpoint.tower().state());
