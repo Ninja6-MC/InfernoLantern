@@ -2,8 +2,10 @@ package com.ninja6.infernolantern.recovery;
 
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Component;
+import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -26,11 +28,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.zip.DataFormatException;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
 
 import static com.ninja6.infernolantern.recovery.SavedNbt.*;
 
-/** Independent current-anchor artifacts for a repair on pinned Paper 26.3 build 249. */
+/** Independent retained-anchor artifacts for a repair on pinned Paper 26.3 build 249. */
 public final class SavedRepairWorld {
     private static final int DATA_VERSION = 5023;
     private static final int SECTOR = 4096;
@@ -40,15 +43,24 @@ public final class SavedRepairWorld {
 
     private SavedRepairWorld() {}
 
-    public record Target(Path dimension, Anchor anchor, Map<Cell, String> blocks, Component visual,
-                         UUID tower, long revision, UUID operation) {
+    public record Visual(Component component, long revision, UUID operation, ResourceBytes helmet) {
+        public Visual {
+            Objects.requireNonNull(component);
+            Objects.requireNonNull(operation);
+            Objects.requireNonNull(helmet);
+        }
+    }
+
+    public record Target(Path dimension, Anchor anchor, Map<Cell, String> blocks, Visual visual,
+                         UUID tower, Set<UUID> obsolete) {
         public Target {
             dimension = dimension.toAbsolutePath().normalize();
             Objects.requireNonNull(anchor);
             blocks = Map.copyOf(blocks);
-            Objects.requireNonNull(visual);
             Objects.requireNonNull(tower);
-            Objects.requireNonNull(operation);
+            obsolete = Set.copyOf(obsolete);
+            if (blocks.isEmpty() && visual == null && obsolete.isEmpty())
+                throw new IllegalArgumentException("Empty saved repair anchor");
         }
     }
 
@@ -174,7 +186,7 @@ public final class SavedRepairWorld {
                 || !new Nbt(INT, anchor.chunkZ()).equals(root.get("zPos"))
                 || !new Nbt(STRING, "minecraft:full").equals(root.get("Status"))) return false;
         var sections = list(root.get("sections"), COMPOUND);
-        if (sections == null || target.blocks().isEmpty()) return false;
+        if (sections == null) return false;
         var byY = new HashMap<Integer, Map<String, Nbt>>();
         for (Nbt section : sections.entries()) {
             var fields = section.compound();
@@ -225,32 +237,64 @@ public final class SavedRepairWorld {
                 .putInt(anchor.chunkX()).putInt(anchor.chunkZ()).flip()).equals(root.get("Position"))) return false;
         var entries = list(root.get("Entities"), COMPOUND);
         if (entries == null) return false;
-        var visual = target.visual();
-        if (!anchor.world().equals(visual.world()) || visual.x() >> 4 != anchor.chunkX()
-                || visual.z() >> 4 != anchor.chunkZ()) return false;
-        Nbt id = uuid(visual.entity());
+        var expected = target.visual();
+        var visual = expected == null ? null : expected.component();
+        if (visual != null && (!anchor.world().equals(visual.world()) || visual.x() >> 4 != anchor.chunkX()
+                || visual.z() >> 4 != anchor.chunkZ())) return false;
+        Nbt id = visual == null ? null : uuid(visual.entity());
+        Set<Nbt> obsolete = target.obsolete().stream().map(SavedRepairWorld::uuid)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
         Nbt expectedTower = new Nbt(STRING, target.tower().toString());
         boolean found = false;
         for (Nbt entry : entries.entries()) {
             var fields = entry.compound();
-            var tags = fields.get("BukkitValues");
-            boolean tagged = tags != null && tags.type() == COMPOUND
-                    && expectedTower.equals(tags.compound().get("infernolantern:structure_tower"));
-            if (!id.equals(fields.get("UUID"))) {
-                if (tagged) return false;
+            if (id == null || !id.equals(fields.get("UUID"))) {
+                if (containsCustody(entry, obsolete, expectedTower)) return false;
                 continue;
             }
-            if (found || !tagged || !new Nbt(STRING, visual.entityType()).equals(fields.get("id"))
-                    || !new Nbt(LONG, target.revision()).equals(tags.compound().get("infernolantern:structure_revision"))
-                    || !new Nbt(STRING, target.operation().toString()).equals(tags.compound().get("infernolantern:structure_operation"))
+            var tags = fields.get("BukkitValues");
+            if (found || obsolete.contains(id) || tags == null || tags.type() != COMPOUND
+                    || !expectedTower.equals(tags.compound().get("infernolantern:structure_tower"))
+                    || !new Nbt(STRING, visual.entityType()).equals(fields.get("id"))
+                    || !new Nbt(LONG, expected.revision()).equals(tags.compound().get("infernolantern:structure_revision"))
+                    || !new Nbt(STRING, expected.operation().toString()).equals(tags.compound().get("infernolantern:structure_operation"))
                     || !new Nbt(LONG, anchor.world().getMostSignificantBits()).equals(fields.get("WorldUUIDMost"))
                     || !new Nbt(LONG, anchor.world().getLeastSignificantBits()).equals(fields.get("WorldUUIDLeast"))
                     || !TRUE.equals(fields.get("Marker")) || !TRUE.equals(fields.get("Invisible"))
                     || !TRUE.equals(fields.get("Invulnerable")) || !TRUE.equals(fields.get("NoGravity"))
-                    || !matchesPosition(fields.get("Pos"), visual)) return false;
+                    || !matchesPosition(fields.get("Pos"), visual) || !matchesHelmet(fields.get("equipment"), expected.helmet())
+                    || containsCustody(fields.get("Passengers"), obsolete, expectedTower)) return false;
             found = true;
         }
-        return found;
+        return visual == null || found;
+    }
+
+    private static boolean containsCustody(Nbt entry, Set<Nbt> obsolete, Nbt tower) {
+        if (entry == null) return false;
+        if (entry.type() == COMPOUND) {
+            var fields = entry.compound();
+            return fields.containsKey("UUID") && obsolete.contains(fields.get("UUID"))
+                    || tower.equals(fields.get("infernolantern:structure_tower"))
+                    || tower.equals(fields.get("infernolantern:item_tower"))
+                    || fields.values().stream().anyMatch(child -> containsCustody(child, obsolete, tower));
+        }
+        return entry.value() instanceof NbtList list
+                && list.entries().stream().anyMatch(child -> containsCustody(child, obsolete, tower));
+    }
+
+    private static boolean matchesHelmet(Nbt equipment, ResourceBytes expected) {
+        if (equipment == null || equipment.type() != COMPOUND || expected.size() == 0) return false;
+        var saved = equipment.compound().get("head");
+        if (saved == null || saved.type() != COMPOUND) return false;
+        try (var gzip = new GZIPInputStream(new ByteArrayInputStream(expected.copy()))) {
+            byte[] bytes = gzip.readNBytes(MAX_NBT + 1);
+            if (bytes.length > MAX_NBT) return false;
+            var fields = new HashMap<>(SavedNbt.readRoot(bytes).compound());
+            return new Nbt(INT, DATA_VERSION).equals(fields.remove("DataVersion"))
+                    && fields.equals(saved.compound());
+        } catch (IOException unavailable) {
+            return false;
+        }
     }
 
     private static boolean matchesPosition(Nbt pos, Component visual) {

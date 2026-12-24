@@ -200,25 +200,32 @@ public final class PaperAwardSaveWitness {
 
     /** Prove that the stopped placer no longer carries any copy of the placed lantern. */
     public static boolean matchesSavedAbsence(Path file, UUID player, UUID tower) {
-        return matchesSavedAbsence(file, player, tower, -1);
+        return inspectSavedAbsence(file, player, tower).isPresent();
     }
 
     /** Prove the interrupted pickup's exact destination is empty and no copy is in the player's save. */
     public static boolean matchesSavedEmptyDestination(Path file, UUID player, int slot, UUID tower) {
-        return slot >= 0 && slot < 36 && matchesSavedAbsence(file, player, tower, slot);
+        return slot >= 0 && slot < 36 && inspectSavedAbsence(file, player, tower, slot).isPresent();
     }
 
-    private static boolean matchesSavedAbsence(Path file, UUID player, UUID tower, int emptySlot) {
+    public static Optional<SlotCheckpoint> inspectSavedAbsence(Path file, UUID player, UUID tower) {
+        return inspectSavedAbsence(file, player, tower, -1);
+    }
+
+    private static Optional<SlotCheckpoint> inspectSavedAbsence(Path file, UUID player, UUID tower, int emptySlot) {
         byte[] bytes = readPlayerSave(file, player, false);
-        if (bytes == null) return false;
+        if (bytes == null) return Optional.empty();
         try {
             Nbt saved = readRoot(bytes);
             Map<String, Nbt> root = saved.compound();
             var items = inventory(root);
-            if (!validPlayer(root, player) || items == null || containsTower(saved, tower)) return false;
-            return emptySlot < 0 || items.entries().stream().noneMatch(stack -> slotIndex(stack.compound()) == emptySlot);
+            if (!validPlayer(root, player) || items == null || containsTower(saved, tower)
+                    || emptySlot >= 0 && items.entries().stream().anyMatch(stack -> slotIndex(stack.compound()) == emptySlot))
+                return Optional.empty();
+            UUID world = new UUID((Long) root.get("WorldUUIDMost").value(), (Long) root.get("WorldUUIDLeast").value());
+            return Optional.of(new SlotCheckpoint(world, sha256(bytes)));
         } catch (IOException | DataFormatException unavailable) {
-            return false;
+            return Optional.empty();
         }
     }
 

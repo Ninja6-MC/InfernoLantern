@@ -84,9 +84,12 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         this.portableProvider = portableProvider;
     }
 
-    private record Expected(Path holderFile, ResourceBytes item, Path destinationFile, SavedRepairWorld.Target repairWorld) {}
-    private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected, String saveHash,
-                                    SavedRepairWorld.Evidence repairWorld) {}
+    private record Expected(Path holderFile, ResourceBytes item, Path destinationFile,
+                            List<SavedRepairWorld.Target> repairWorld) {}
+    private record RepairCapture(String databaseSha256, String contributorSha256, String placerSha256,
+                                 List<SavedRepairWorld.Evidence> anchors) {}
+    private record ObservedRecovery(NativePortableCustody.Checkpoint checkpoint, Expected expected,
+                                    String databaseSha256, String saveHash, String placerSaveHash, RepairCapture repairCapture) {}
     private record CheckedChunk(Chunk chunk, List<Footprint> footprints, Placed placement, State current, Ground drop,
                                 Set<Cell> otherCurrentCells, Map<Cell, String> restoredTerrain, boolean unarmedPlacement) {
         boolean matches(ResourceBytes stack, GroundPolicy groundPolicy) {
@@ -124,7 +127,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         if (needsPortableProvider(checkpoint)) {
             return acquirePortableLease(databaseSha256, List.of(portableAward(checkpoint, expected)));
         }
-        var observed = observeSaves(checkpoint, expected);
+        var observed = observeSaves(checkpoint, expected, databaseSha256);
         if (observed == null) return false;
         if (recoveryActor(checkpoint) != null) observedRecoveries = Map.of(checkpoint.tower().state().tower().id(), observed);
         return !closed;
@@ -174,7 +177,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             if (needsPortableProvider(checkpoint)) {
                 portable.add(portableAward(checkpoint, expected));
             } else {
-                var observed = observeSaves(checkpoint, expected);
+                var observed = observeSaves(checkpoint, expected, databaseSha256);
                 if (observed == null) return false;
                 if (recoveryActor(checkpoint) != null) recoveries.put(checkpoint.tower().state().tower().id(), observed);
             }
@@ -254,10 +257,18 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         for (var checkpoint : checkpoints) {
             var observed = retained.get(checkpoint.tower().state().tower().id());
             if (observed == null || !observed.checkpoint().equals(checkpoint)
-                    || !observed.equals(observeSaves(checkpoint, observed.expected()))) return false;
+                    || !observed.equals(observeSaves(checkpoint, observed.expected(), observed.databaseSha256()))) return false;
         }
         return awaitOwner(() -> CompletableFuture.completedFuture(
-                !closed && active.stream().anyMatch(Active::recovering) && recheckWorldCustody()));
+                !closed && active.stream().anyMatch(Active::recovering) && recheckWorldCustody()
+                        && retained.values().stream().allMatch(this::retainsRepairTargets)));
+    }
+
+    private boolean retainsRepairTargets(ObservedRecovery recovery) {
+        if (recovery.repairCapture() == null) return true;
+        UUID tower = recovery.checkpoint().tower().state().tower().id();
+        return active.stream().anyMatch(state -> state.placedState() != null && state.placedState().tower().id().equals(tower)
+                && recovery.expected().repairWorld().equals(savedRepairTargets(state.pinned(), tower)));
     }
 
     private <T> T awaitOwner(Supplier<CompletableFuture<T>> check) throws Exception {
@@ -275,29 +286,47 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         return expected.get(30, TimeUnit.SECONDS);
     }
 
-    private ObservedRecovery observeSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
+    private ObservedRecovery observeSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected,
+                                            String databaseSha256) {
         var placement = checkpoint.interruptedPlacement();
         if (placement != null) {
             var source = placement.source();
             return PaperAwardSaveWitness.syncPortablePlacementSlot(expected.holderFile(), source.actor(),
                             source.slot(), expected.item())
                     .filter(save -> save.world().equals(placement.placement().intent().after().tower().position().world()))
-                    .map(save -> new ObservedRecovery(checkpoint, expected, save.sha256(), null)).orElse(null);
+                    .map(save -> new ObservedRecovery(checkpoint, expected, databaseSha256, save.sha256(), null, null)).orElse(null);
         }
         var repair = checkpoint.interruptedRepair();
         if (repair == null || !repair.debitObserved()) {
-            return matchesSaves(checkpoint, expected) ? new ObservedRecovery(checkpoint, expected, null, null) : null;
+            return matchesSaves(checkpoint, expected) ? new ObservedRecovery(checkpoint, expected, databaseSha256, null, null, null) : null;
         }
         var payment = repair.payment();
         var tower = checkpoint.tower().state().tower();
-        if (!checkpoint.holder().equals(payment.contributor())
-                && !PaperAwardSaveWitness.matchesSavedAbsence(expected.holderFile(), checkpoint.holder(), tower.id()))
-            return null;
-        return PaperAwardSaveWitness.inspectRepairRemainder(expected.destinationFile(), payment.contributor(),
+        String placerSha256 = null;
+        if (!checkpoint.holder().equals(payment.contributor())) {
+            var placer = PaperAwardSaveWitness.inspectSavedAbsence(expected.holderFile(), checkpoint.holder(), tower.id());
+            if (placer.isEmpty()) return null;
+            placerSha256 = placer.get().sha256();
+        }
+        var contributor = PaperAwardSaveWitness.inspectRepairRemainder(expected.destinationFile(), payment.contributor(),
                         payment.slot(), payment.remainder(), tower.id())
-                .filter(save -> save.world().equals(tower.position().world()) && !save.sha256().equals(repair.sourceCheckpoint()))
-                .map(save -> new ObservedRecovery(checkpoint, expected, save.sha256(),
-                        expected.repairWorld() == null ? null : SavedRepairWorld.observe(expected.repairWorld()).orElse(null))).orElse(null);
+                .filter(save -> save.world().equals(tower.position().world()) && !save.sha256().equals(repair.sourceCheckpoint()));
+        if (contributor.isEmpty()) return null;
+        String debit = contributor.get().sha256();
+        var capture = inspectRepairCapture(expected.repairWorld(), databaseSha256, debit, placerSha256);
+        return new ObservedRecovery(checkpoint, expected, databaseSha256, debit, placerSha256, capture);
+    }
+
+    private static RepairCapture inspectRepairCapture(List<SavedRepairWorld.Target> targets, String databaseSha256,
+                                                      String contributorSha256, String placerSha256) {
+        if (targets.isEmpty() || databaseSha256.isEmpty()) return null;
+        var anchors = new ArrayList<SavedRepairWorld.Evidence>();
+        for (var target : targets) {
+            var evidence = SavedRepairWorld.observe(target);
+            if (evidence.isEmpty()) return null;
+            anchors.add(evidence.get());
+        }
+        return new RepairCapture(databaseSha256, contributorSha256, placerSha256, List.copyOf(anchors));
     }
 
     private boolean matchesSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
@@ -369,7 +398,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
             var intent = intended.placement().intent();
             footprints.add(new Footprint(intent.expectedRowVersion(), intent.after(), null));
         }
-        var expected = new Expected(file, item, destinationFile, null);
+        var expected = new Expected(file, item, destinationFile, List.of());
         if (footprints.isEmpty() && placement == null) return CompletableFuture.completedFuture(expected);
 
         if (placement != null && (dropped != null || !placement.current().equals(placement.placement()))) {
@@ -466,8 +495,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 }
                 if (checkpoint.interruptedRepair() != null && checkpoint.interruptedRepair().debitObserved()
                         && currentChunk != null && placed != null) {
-                    var target = savedRepairTarget(currentChunk.chunk(), checkpoint.tower().state(), placed);
-                    return new Expected(expected.holderFile(), expected.item(), expected.destinationFile(), target);
+                    var targets = savedRepairTargets(verified, checkpoint.tower().state().tower().id());
+                    return new Expected(expected.holderFile(), expected.item(), expected.destinationFile(), targets);
                 }
                 return expected;
             }, () -> finishInspection(inspecting));
@@ -596,21 +625,30 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         return matchesFootprints(footprints, null, null, null, null, chunk, GroundPolicy.DEFAULT, Set.of(), Map.of());
     }
 
-    private static SavedRepairWorld.Target savedRepairTarget(Chunk chunk, State state, Placed placed) {
-        var blocks = new LinkedHashMap<Cell, String>();
-        Component visual = null;
-        for (var component : state.components()) {
-            if (component.kind() == ComponentKind.BLOCK) {
+    private record FootprintProjection(Map<Cell, String> terrain, List<Component> clearance, Set<UUID> removed,
+                                       Component visual, UUID tower) {}
+
+    private static List<SavedRepairWorld.Target> savedRepairTargets(List<CheckedChunk> retained, UUID tower) {
+        var targets = new ArrayList<SavedRepairWorld.Target>();
+        for (var checked : retained) {
+            var chunk = checked.chunk();
+            var anchor = new Anchor(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
+            var projection = projectFootprints(checked.footprints(), checked.current(), anchor,
+                    checked.otherCurrentCells(), checked.restoredTerrain());
+            if (projection == null || !tower.equals(projection.tower()) || checked.drop() != null) return List.of();
+            var blocks = new LinkedHashMap<>(projection.terrain());
+            for (var component : projection.clearance()) {
                 var cell = new Cell(component.world(), component.x(), component.y(), component.z());
                 blocks.put(cell, chunk.getBlock(cell.x() & 15, cell.y(), cell.z() & 15).getBlockData().getAsString());
-            } else {
-                visual = component;
             }
+            var visual = projection.visual() == null ? null : new SavedRepairWorld.Visual(projection.visual(),
+                    checked.current().tower().deploymentRevision(), checked.placement().current().intent().id(),
+                    checked.placement().helmet());
+            if (blocks.isEmpty() && visual == null && projection.removed().isEmpty()) return List.of();
+            targets.add(new SavedRepairWorld.Target(chunk.getWorld().getWorldPath(), anchor, blocks, visual,
+                    tower, projection.removed()));
         }
-        if (visual == null || blocks.isEmpty()) return null;
-        var tower = state.tower();
-        return new SavedRepairWorld.Target(chunk.getWorld().getWorldPath(), anchor(state), blocks, visual, tower.id(),
-                tower.deploymentRevision(), placed.current().intent().id());
+        return List.copyOf(targets);
     }
 
     static boolean matchesFootprints(List<Footprint> footprints, Placed placed, State current, Ground drop,
@@ -618,20 +656,58 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                                              Map<Cell, String> restoredTerrain) {
         if (chunk == null || !chunk.isLoaded()) return false;
         var anchor = new Anchor(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
+        var projection = projectFootprints(footprints, current, anchor, otherCurrentCells, restoredTerrain);
+        if (projection == null) return false;
+        var visual = projection.visual();
+        String tower = projection.tower().toString();
+        if (drop != null && !anchor.equals(new Anchor(drop.world(), drop.chunkX(), drop.chunkZ()))) return false;
+        boolean found = false;
+        for (var entity : chunk.getEntities()) {
+            if (projection.removed().contains(entity.getUniqueId())) return false;
+            if (visual != null && visual.entity().equals(entity.getUniqueId())) {
+                if (found || !PaperStructureEffects.matchesPublishedVisual(entity, visual, current.tower(),
+                        placed.current().intent().id(), placed.helmet())) return false;
+                found = true;
+            } else if (drop != null && drop.entity().equals(entity.getUniqueId())) {
+                if (found || !(entity instanceof Item item) || !matchesDrop(item, drop, stack, groundPolicy)) return false;
+                found = true;
+            } else if (tower.equals(entity.getPersistentDataContainer().get(STRUCTURE_TOWER, PersistentDataType.STRING))
+                    || entity instanceof Item item && tower.equals(item.getItemStack().getPersistentDataContainer()
+                            .get(ITEM_TOWER, PersistentDataType.STRING))) return false;
+        }
+        if ((visual != null || drop != null) && !found) return false;
+        for (var component : projection.clearance()) {
+            var actual = chunk.getBlock(component.x() & 15, component.y(), component.z() & 15).getBlockData();
+            if (!PaperCompactLanterns.matchesTerrain(component, actual)) return false;
+        }
+        for (var entry : projection.terrain().entrySet()) {
+            Cell cell = entry.getKey();
+            String actual = chunk.getBlock(cell.x() & 15, cell.y(), cell.z() & 15).getBlockData().getAsString();
+            if (!actual.equals(entry.getValue())) return false;
+        }
+        return true;
+    }
+
+    private static boolean changedBlock(Component component) {
+        return component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState());
+    }
+
+    private static FootprintProjection projectFootprints(List<Footprint> footprints, State current, Anchor anchor,
+            Set<Cell> otherCurrentCells, Map<Cell, String> restoredTerrain) {
         var terrain = new LinkedHashMap<Cell, String>();
         var clearance = new ArrayList<Component>();
         var removed = new HashSet<UUID>();
-        String tower = (current == null ? footprints.getFirst().placed() : current).tower().id().toString();
+        UUID tower = (current == null ? footprints.getFirst().placed() : current).tower().id();
         for (var footprint : footprints) {
-            if (!anchor.equals(footprint.anchor())) return false;
+            if (!anchor.equals(footprint.anchor())) return null;
             var retrieved = footprint.drop();
             if (retrieved != null) {
-                if (!anchor.equals(new Anchor(retrieved.world(), retrieved.chunkX(), retrieved.chunkZ()))) return false;
+                if (!anchor.equals(new Anchor(retrieved.world(), retrieved.chunkX(), retrieved.chunkZ()))) return null;
                 removed.add(retrieved.entity());
             }
             for (var component : footprint.placed().components()) {
                 if (!anchor.world().equals(component.world())
-                        || component.x() >> 4 != anchor.chunkX() || component.z() >> 4 != anchor.chunkZ()) return false;
+                        || component.x() >> 4 != anchor.chunkX() || component.z() >> 4 != anchor.chunkZ()) return null;
                 if (changedBlock(component)) {
                     var cell = new Cell(component.world(), component.x(), component.y(), component.z());
                     // The current owner of a shared historical cell proves its own terrain.
@@ -645,7 +721,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         }
         Component visual = null;
         if (current != null) {
-            if (!anchor.equals(anchor(current))) return false;
+            if (!anchor.equals(anchor(current))) return null;
             for (var component : current.components()) {
                 if (component.kind() == ComponentKind.BLOCK) {
                     var cell = new Cell(component.world(), component.x(), component.y(), component.z());
@@ -659,38 +735,9 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                     visual = component;
                 }
             }
-            if (visual == null) return false;
+            if (visual == null) return null;
         }
-        if (drop != null && !anchor.equals(new Anchor(drop.world(), drop.chunkX(), drop.chunkZ()))) return false;
-        boolean found = false;
-        for (var entity : chunk.getEntities()) {
-            if (removed.contains(entity.getUniqueId())) return false;
-            if (visual != null && visual.entity().equals(entity.getUniqueId())) {
-                if (found || !PaperStructureEffects.matchesPublishedVisual(entity, visual, current.tower(),
-                        placed.current().intent().id(), placed.helmet())) return false;
-                found = true;
-            } else if (drop != null && drop.entity().equals(entity.getUniqueId())) {
-                if (found || !(entity instanceof Item item) || !matchesDrop(item, drop, stack, groundPolicy)) return false;
-                found = true;
-            } else if (tower.equals(entity.getPersistentDataContainer().get(STRUCTURE_TOWER, PersistentDataType.STRING))
-                    || entity instanceof Item item && tower.equals(item.getItemStack().getPersistentDataContainer()
-                            .get(ITEM_TOWER, PersistentDataType.STRING))) return false;
-        }
-        if ((visual != null || drop != null) && !found) return false;
-        for (var component : clearance) {
-            var actual = chunk.getBlock(component.x() & 15, component.y(), component.z() & 15).getBlockData();
-            if (!PaperCompactLanterns.matchesTerrain(component, actual)) return false;
-        }
-        for (var entry : terrain.entrySet()) {
-            Cell cell = entry.getKey();
-            String actual = chunk.getBlock(cell.x() & 15, cell.y(), cell.z() & 15).getBlockData().getAsString();
-            if (!actual.equals(entry.getValue())) return false;
-        }
-        return true;
-    }
-
-    private static boolean changedBlock(Component component) {
-        return component.kind() == ComponentKind.BLOCK && !component.originalState().equals(component.expectedState());
+        return new FootprintProjection(terrain, clearance, removed, visual, tower);
     }
 
     private static boolean matchesDrop(Item item, Ground drop, ResourceBytes stack, GroundPolicy groundPolicy) {

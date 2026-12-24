@@ -223,13 +223,15 @@ public final class NativePortableCustody {
         }
     }
 
-    record Match(Checkpoint checkpoint, boolean worldCustody, AwardCohort cohort) {
+    record Match(Checkpoint checkpoint, boolean worldCustody, AwardCohort cohort, Path file, String databaseSha256) {
         List<Checkpoint> recoveries() {
             if (cohort != null) return cohort.checkpoints().stream().filter(Checkpoint::interrupted).toList();
             return checkpoint != null && checkpoint.interrupted() ? List.of(checkpoint) : List.of();
         }
 
         boolean recheck(Connection connection, Witness witness) throws Exception {
+            if (checkpoint != null && checkpoint.interruptedRepair() != null && checkpoint.interruptedRepair().debitObserved()
+                    && !databaseSha256.equals(java.util.HexFormat.of().formatHex(fingerprint(file)))) return false;
             return cohort == null ? read(connection, true).filter(checkpoint::equals).isPresent()
                     : cohort.equals(readAwardCohort(connection, witness, true));
         }
@@ -251,7 +253,7 @@ public final class NativePortableCustody {
                         && Arrays.equals(before, fingerprint(file))) {
                     boolean worldCustody = checkpoints.stream().anyMatch(checkpoint -> hasWorldCustody(checkpoint)
                             || !checkpoint.cycles().isEmpty() || !checkpoint.rollbacks().isEmpty());
-                    return Optional.of(new Match(null, worldCustody || witness.hasAdditionalCustody(), cohort));
+                    return Optional.of(new Match(null, worldCustody || witness.hasAdditionalCustody(), cohort, file, databaseSha256));
                 }
                 return Optional.empty();
             }
@@ -264,7 +266,8 @@ public final class NativePortableCustody {
                     return Optional.empty();
             }
             if (Arrays.equals(before, fingerprint(file)))
-                return Optional.of(new Match(checkpoint, checkpoint != null && (hasWorldCustody(checkpoint) || witness.hasAdditionalCustody()), null));
+                return Optional.of(new Match(checkpoint, checkpoint != null && (hasWorldCustody(checkpoint)
+                        || witness.hasAdditionalCustody()), null, file, databaseSha256));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception unavailable) { /* Preserve an unrecognized or unavailable checkpoint. */ }

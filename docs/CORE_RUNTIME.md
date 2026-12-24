@@ -259,12 +259,14 @@ review. The native startup writer can settle one observed debit when a trusted
 witness retains complete matched save coverage and current authorization for
 that exact repair through the commit. It rechecks the proof, reservations, and
 repair policy before committing escrow and HP together. On the pinned Paper
-build, startup independently reads the saved terrain and entity chunk records
-at that repair's current anchor when they are available. It retains the
-observed terrain and owned visual evidence with the slot witness and can
-detect changes on recheck. That anchor covers only part of the required world
-scope. Settlement still requires a common matched capture, complete scope and
-current authorization.
+build, startup independently reads the terrain and entity records for every
+retained repair anchor. It checks restored blocks, obsolete entity absence
+and the current saved visual and helmet. The same guarded observation binds
+those records to the inspected database fingerprint and exact player saves
+for the contributor and the placer, when distinct. Missing or changed
+records cannot support settlement. The retained anchors cover the recorded
+footprint and its history. Complete custody beyond those anchors, common
+capture provenance and current authorization remain required.
 Right-click an expanded base to open its controls. Light and defence preferences
 are independent and unavailable actions are hidden. Compact bases emit no light.
 A variant with lighting enabled must declare a light voxel separate from its solid base.
