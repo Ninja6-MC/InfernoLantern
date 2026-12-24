@@ -258,18 +258,30 @@ public final class RepairService {
     private CompletableFuture<Outcome> commit(Preview p, Operation operation, SaveEvidence saved) {
         return scheduler.supply(anchor(p.observed.state().tower()), () -> authorize(p, true))
                 .handle((admission,failure) -> failure == null ? admission : null)
-                .thenCompose(admission -> admission == null ? restore(p, operation)
-                        : settle(p, operation, false, admission.permit(), saved)
-                                .handle((receipt,failure) -> {
+                .thenCompose(admission -> {
+                    if (admission == null) return restore(p, operation);
+                    if (repository.requiresNativeRepairDebitFence() && operation.rowVersion() == 2) {
+                        return repository.recordNativeRepairDebitSave(operation, saved, admission.permit())
+                                .handle((captured, failure) -> {
                                     if (failure != null) return knownRejection(failure)
                                             ? restore(p, operation) : quarantine(p.operation);
-                                    try {
-                                        p.access.committed(receipt);
-                                    } catch (RuntimeException unavailable) {
-                                        // The operation is already durable. A receipt callback cannot change its outcome.
-                                    }
-                                    return done(Outcome.COMMITTED);
-                                }).thenCompose(result -> result));
+                                    var bound = new SaveEvidence(p.operation, captured.rowVersion(), p.payment,
+                                            SaveStage.DEBIT, saved.sha256());
+                                    return commit(p, captured, bound);
+                                }).thenCompose(result -> result);
+                    }
+                    return settle(p, operation, false, admission.permit(), saved)
+                            .handle((receipt,failure) -> {
+                                if (failure != null) return knownRejection(failure)
+                                        ? restore(p, operation) : quarantine(p.operation);
+                                try {
+                                    p.access.committed(receipt);
+                                } catch (RuntimeException unavailable) {
+                                    // The operation is already durable. A receipt callback cannot change its outcome.
+                                }
+                                return done(Outcome.COMMITTED);
+                            }).thenCompose(result -> result);
+                });
     }
 
     private CompletableFuture<Outcome> restore(Preview p, Operation operation) {

@@ -313,6 +313,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 .filter(save -> save.world().equals(tower.position().world()) && !save.sha256().equals(repair.sourceCheckpoint()));
         if (contributor.isEmpty()) return null;
         String debit = contributor.get().sha256();
+        if (repair.capturedDebit() != null && !repair.capturedDebit().equals(debit)) return null;
         var capture = inspectRepairCapture(expected.repairWorld(), databaseSha256, debit, placerSha256);
         return new ObservedRecovery(checkpoint, expected, databaseSha256, debit, placerSha256, capture);
     }

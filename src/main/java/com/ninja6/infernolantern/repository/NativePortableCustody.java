@@ -117,11 +117,13 @@ public final class NativePortableCustody {
             return coverage.coverage() == Coverage.MATCHED_COMPLETE && repair.debitObserved()
                     && debit.matches(repair.operation().intent().id(), repair.operation().rowVersion(),
                             repair.payment(), RepairPayment.SaveStage.DEBIT)
-                    && !debit.sha256().equals(repair.sourceCheckpoint());
+                    && !debit.sha256().equals(repair.sourceCheckpoint())
+                    && (repair.capturedDebit() == null || repair.capturedDebit().equals(debit.sha256()));
         }
     }
 
-    public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint) {
+    public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint,
+                                    String capturedDebit) {
         public boolean debitObserved() { return operation.phase() == Phase.EFFECTS_APPLIED; }
     }
 
@@ -1675,16 +1677,18 @@ public final class NativePortableCustody {
 
     private static InterruptedRepair verifyInterruptedRepair(Connection connection, Operation repair) throws Exception {
         require(repair.intent().effects().version() == RepairPayment.FENCED_VERSION);
+        String capturedDebit = RepairPayment.capturedDebitHash(repair);
         require(switch (repair.phase()) {
             case INTENT -> repair.rowVersion() == 0 && RepairPayment.UNARMED.equals(repair.evidence());
-            case EFFECTS_APPLIED -> repair.rowVersion() == 2 && RepairPayment.DEBIT_OBSERVED.equals(repair.evidence());
+            case EFFECTS_APPLIED -> repair.rowVersion() == 2 && RepairPayment.DEBIT_OBSERVED.equals(repair.evidence())
+                    || capturedDebit != null;
             default -> false;
         });
         var escrow = verifiedRepairEscrow(connection, repair, 0, PaymentPhase.RESERVED, HpPhase.NOT_APPLIED);
         var payment = RepairPayment.decode(escrow);
         String checkpoint = RepairPayment.witnessedBefore(repair.intent().effects(), escrow);
-        require(checkpoint != null);
-        return new InterruptedRepair(repair, payment, checkpoint);
+        require(checkpoint != null && !checkpoint.equals(capturedDebit));
+        return new InterruptedRepair(repair, payment, checkpoint, capturedDebit);
     }
 
     private static Escrow verifiedRepairEscrow(Connection connection, Operation repair, long version,
