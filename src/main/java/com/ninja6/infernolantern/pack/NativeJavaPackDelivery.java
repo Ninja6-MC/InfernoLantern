@@ -21,6 +21,7 @@ import org.bukkit.plugin.Plugin;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -33,6 +34,7 @@ public final class NativeJavaPackDelivery implements Listener, AutoCloseable {
     private final BiConsumer<Runnable, Long> schedule;
     private final PaperPackSessions sessions;
     private final CombinedJavaPackReadiness combined;
+    private UUID heldRecipient;
     private boolean started;
     private boolean blocked;
     private boolean closed;
@@ -51,6 +53,20 @@ public final class NativeJavaPackDelivery implements Listener, AutoCloseable {
         this.schedule = schedule;
         sessions = new PaperPackSessions(this::topologyAllowsDelivery, pack.availability());
         combined = combinedProvider == null ? null : new CombinedJavaPackReadiness(server, pack.plan(), combinedProvider);
+    }
+
+    public boolean startHeld(Consumer<Listener> register, UUID recipient) {
+        if (started || closed || combined != null || recipient == null) return false;
+        heldRecipient = recipient;
+        start(register);
+        return started && !closed;
+    }
+
+    /** Publish general pack delivery without replacing the contributor's already acknowledged attempt. */
+    public void releaseHeld() {
+        if (heldRecipient == null) return;
+        heldRecipient = null;
+        if (started && !closed) List.copyOf(server.getOnlinePlayers()).forEach(this::offer);
     }
 
     public void start(Consumer<Listener> register) {
@@ -114,6 +130,7 @@ public final class NativeJavaPackDelivery implements Listener, AutoCloseable {
     }
 
     private void offer(Player player) {
+        if (heldRecipient != null && !heldRecipient.equals(player.getUniqueId())) return;
         if (!sessions.admitDelivery() || !player.isOnline() || sessions.hasAttempt(player)) return;
         var attempt = sessions.open(player, pack.plan());
         try {

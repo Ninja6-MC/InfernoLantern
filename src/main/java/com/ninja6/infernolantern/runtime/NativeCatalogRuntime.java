@@ -1,12 +1,16 @@
 package com.ninja6.infernolantern.runtime;
 
 import com.ninja6.infernolantern.catalog.CatalogService;
+import com.ninja6.infernolantern.catalog.CatalogCodec;
+import com.ninja6.infernolantern.catalog.CatalogConfig;
+import com.ninja6.infernolantern.catalog.CatalogYaml;
 import com.ninja6.infernolantern.pack.PackPlan;
 import com.ninja6.infernolantern.prototype.PrototypeLedger.CleanupInspection;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
+import com.ninja6.infernolantern.repository.RepositoryRecords.CatalogSnapshot;
 import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.repository.SqliteRepository.HeldReservations;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
@@ -164,12 +168,13 @@ public final class NativeCatalogRuntime implements AutoCloseable {
 
     private synchronized void reservationsPublished(HeldReservations held, boolean installed) {
         if (heldReservations != held) return;
-        held.confirmGuardInstallation(installed);
         if (!installed) {
+            held.confirmGuardInstallation(false);
             releaseReservations();
             return;
         }
         reservationStatus = held.cells().isEmpty() ? ReservationStatus.EMPTY : ReservationStatus.GUARDED;
+        held.confirmGuardInstallation(true);
     }
 
     private void releaseReservations() {
@@ -186,6 +191,24 @@ public final class NativeCatalogRuntime implements AutoCloseable {
         var packs = validation.join();
         var plan = packs.javaPlan(url, overrideUrl, required);
         return plan == null ? null : new JavaPack(plan, CommitPermit.allOf(lifetime), overrideUrl != null && packs.localOverride());
+    }
+
+    /** Verify the exact saved policy against current configuration off the owner thread. */
+    public boolean matchesHeldRepairCatalog(CatalogSnapshot saved) {
+        if (state != State.REPAIR_BLOCKED) return false;
+        try {
+            return saved.configuration().equals(CatalogCodec.candidate(CatalogConfig.parse(CatalogYaml.read(read(lifetime)))));
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    /** Pack readiness for the guarded repair session only. The catalog remains unpublished. */
+    public synchronized JavaPack heldRepairPack(URI url, boolean required) {
+        if (state != State.REPAIR_BLOCKED || heldReservations == null
+                || !heldReservations.repairAuthorityPending() || reservationStatus != ReservationStatus.GUARDED) return null;
+        var plan = validation.join().javaPlan(url, null, required);
+        return plan == null ? null : new JavaPack(plan, CommitPermit.allOf(lifetime), false);
     }
 
     public synchronized JavaPack javaCombinedPack() {

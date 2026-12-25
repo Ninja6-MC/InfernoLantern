@@ -1194,7 +1194,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 && (source.matches(player) || player.getInventory().getItem(source.slot()) == null);
     }
 
-    private static boolean reachable(Player player, Position target) {
+    static boolean reachable(Player player, Position target) {
         if (!player.isConnected() || !player.isOnline()) return false;
         if (player.getGameMode() != GameMode.SURVIVAL && player.getGameMode() != GameMode.CREATIVE) return false;
         World world = player.getWorld();

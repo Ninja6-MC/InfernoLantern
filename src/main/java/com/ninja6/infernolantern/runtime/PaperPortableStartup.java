@@ -1,6 +1,8 @@
 package com.ninja6.infernolantern.runtime;
 
+import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.award.PaperAwardSaveWitness;
+import com.ninja6.infernolantern.pack.PackPlan;
 import com.ninja6.infernolantern.catalog.LightReconciler;
 import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemLifecycle;
@@ -8,6 +10,9 @@ import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.recovery.RecoveryEnvelope;
 import com.ninja6.infernolantern.recovery.SavedRepairWorld;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
+import com.ninja6.infernolantern.repository.CommitPermit;
+import com.ninja6.infernolantern.repository.NativePortableCustody.AuthorizedRepair;
+import com.ninja6.infernolantern.repository.RepositoryRecords.CatalogSnapshot;
 import com.ninja6.infernolantern.repository.NativePortableCustody;
 import com.ninja6.infernolantern.repository.NativePortableCustody.Placed;
 import com.ninja6.infernolantern.repository.NativePortableCustody.SettledDrop;
@@ -24,6 +29,7 @@ import org.bukkit.Chunk;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.entity.Item;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
@@ -48,6 +54,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Verifies offline inventory custody and the current and historical structure footprints during startup. */
@@ -58,6 +67,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     private final JavaPlugin plugin;
     private final PaperHeldReservationGuard guard;
     private final GroundPolicy groundPolicy;
+    private volatile PaperHeldRepair heldRepair;
+    private volatile boolean repairOffered;
     private final String portableProvider;
     private volatile PortableAwardCapture.Held portableLease;
     private volatile Set<UUID> fencedPlayers = Set.of();
@@ -82,6 +93,62 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         this.guard = guard;
         this.groundPolicy = groundPolicy;
         this.portableProvider = portableProvider;
+    }
+
+    public void enableHeldRepair(OverrideSessions sessions, Predicate<CatalogSnapshot> catalogCurrent,
+            Predicate<UUID> startPack, BiFunction<Player, PackPlan.Models, CommitPermit> readiness) {
+        heldRepair = new PaperHeldRepair(plugin.getServer(), listener -> plugin.getServer().getPluginManager().registerEvents(listener, plugin),
+                sessions, catalogCurrent, startPack, readiness, this::recheckWorldCustody, PaperCompactLanterns::reachable);
+    }
+
+    /** Retain historical anchors when the native owner publishes its current reservation projection. */
+    public Set<Cell> heldRepairCells(Set<Cell> reservations) {
+        if (!repairOffered || guardedCells.isEmpty()) return reservations;
+        var all = new HashSet<>(reservations);
+        all.addAll(guardedCells);
+        return Set.copyOf(all);
+    }
+
+    @Override
+    public boolean offersRepairAuthority(NativePortableCustody.Checkpoint checkpoint, CatalogSnapshot catalog) {
+        var repair = checkpoint.interruptedRepair();
+        var observed = observedRecoveries.get(checkpoint.tower().state().tower().id());
+        if (heldRepair == null || closed || cohort || observed == null || !observed.checkpoint().equals(checkpoint)
+                || observed.repairCapture() == null || repair == null || repair.capturedAnchors() == null
+                || !checkpoint.holder().equals(repair.payment().contributor())
+                || checkpoint.tower().state().tower().form() != Form.EXPANDED) return false;
+        repairOffered = true;
+        return true;
+    }
+
+    @Override
+    public void requestRepairAuthority(NativePortableCustody.Checkpoint checkpoint, CatalogSnapshot catalog,
+            CommitPermit retainedOwner, Consumer<Boolean> complete) {
+        try {
+            var observed = observedRecoveries.get(checkpoint.tower().state().tower().id());
+            if (!repairOffered || closed || observed == null || !heldRepair.catalogCurrent(catalog)
+                    || !observed.equals(observeSaves(checkpoint, observed.expected(), observed.databaseSha256()))
+                    || !awaitOwner(() -> CompletableFuture.completedFuture(!closed && recheckWorldCustody()
+                            && heldRepair.open(checkpoint, catalog, observed.databaseSha256(), retainedOwner, complete)))) {
+                complete.accept(false);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            complete.accept(false);
+        } catch (Exception unavailable) {
+            complete.accept(false);
+        }
+    }
+
+    @Override
+    public AuthorizedRepair authorizedRepair(NativePortableCustody.Checkpoint checkpoint) throws Exception {
+        if (closed || !repairOffered) return null;
+        var observed = observedRecoveries.get(checkpoint.tower().state().tower().id());
+        if (observed == null || !observed.equals(observeSaves(checkpoint, observed.expected(), observed.databaseSha256())))
+            return null;
+        var catalog = awaitOwner(() -> CompletableFuture.completedFuture(heldRepair.authorizedCatalog(checkpoint)));
+        if (catalog == null || !heldRepair.catalogCurrent(catalog)) return null;
+        return awaitOwner(() -> CompletableFuture.completedFuture(heldRepair.authorized(checkpoint)));
     }
 
     private record Expected(Path holderFile, ResourceBytes item, Path destinationFile,
@@ -356,7 +423,10 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     }
 
     private boolean playersOffline() {
-        return fencedPlayers.stream().noneMatch(player -> plugin.getServer().getPlayer(player) != null);
+        return fencedPlayers.stream().allMatch(player -> {
+            var online = plugin.getServer().getPlayer(player);
+            return online == null || heldRepair != null && heldRepair.permitsOnline(online);
+        });
     }
 
     private CompletableFuture<Expected> inspect(NativePortableCustody.Checkpoint checkpoint) {
@@ -840,7 +910,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     @EventHandler(priority = EventPriority.HIGHEST)
     public void login(PlayerLoginEvent event) {
-        if (fencedPlayers.contains(event.getPlayer().getUniqueId())) {
+        if (event.getResult() == PlayerLoginEvent.Result.ALLOWED && fencedPlayers.contains(event.getPlayer().getUniqueId())
+                && (heldRepair == null || !heldRepair.admitLogin(event.getPlayer()))) {
             event.disallow(PlayerLoginEvent.Result.KICK_OTHER, net.kyori.adventure.text.Component.text(
                     "Lantern custody is being checked. Please reconnect shortly."));
         }
@@ -859,6 +930,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
     public void close() {
         closed = true;
         try {
+            if (heldRepair != null) heldRepair.close();
             fencedPlayers = Set.of();
             observedRecoveries = Map.of();
             expiredDuringStartup.clear();

@@ -118,8 +118,16 @@ repair authority. This wait retains the same storage owner and keeps normal
 startup unpublished. The witness can request the actor only after the held
 reservations are installed. The writer rechecks the original database,
 receipt and owner permit before settlement, and closure revokes the attempt.
-Stock Paper still reports a hold while the held repair interaction and its
-current actor checks are unavailable.
+An authenticated direct Java connection can complete this one repair with
+stock Paper protection and the bundled Java pack. After the guard is installed,
+the original contributor can join, load the pack and right-click the affected
+lantern from normal interaction range. Current REPAIR permissions, the
+controller or authorized override, and stock spawn protection still apply.
+Startup fences that contributor’s inventory until the attempt ends. The
+writer applies HP using the existing debit and never charges for it again.
+A changed save, lost authority or unsupported delivery mode leaves startup
+on hold. Named protection, combined or override packs, proxied connections
+and Bedrock remain outside this recovery route.
 
 An otherwise verified award cohort can resume after rolling back unarmed
 repairs and recoverable pickups together. Startup retains the contributors’
