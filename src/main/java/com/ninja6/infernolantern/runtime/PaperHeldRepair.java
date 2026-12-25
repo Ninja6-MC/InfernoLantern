@@ -57,6 +57,7 @@ import org.bukkit.inventory.EquipmentSlot;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
@@ -90,7 +91,7 @@ final class PaperHeldRepair implements Listener, AutoCloseable {
                     BiFunction<Player, PackPlan.Models, CommitPermit> readiness, BooleanSupplier worldCurrent,
                     BiPredicate<Player, Position> reachable) {
         this.register = register;
-        this.sessions = sessions;
+        this.sessions = Objects.requireNonNull(sessions);
         this.protection = PaperNamedProtection.stockPaper(server);
         this.catalogCurrent = catalogCurrent;
         this.startPack = startPack;

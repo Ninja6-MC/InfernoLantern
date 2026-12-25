@@ -73,17 +73,26 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        if (!startRuntime(getConfig().getBoolean("native-catalog.enabled"), ignored -> startNativeCatalog(
-                new PaperItemFreeze(this::gameplayReady)), this::startPrototypes)) return;
+        startRuntime(getConfig().getBoolean("native-catalog.enabled"), this::startAccess,
+                this::startNativeCatalog, this::startPrototypes, this::gameplayReady);
+    }
+
+    private void startAccess() {
         override = new OverrideSessions();
         override.start(getServer().getOnlinePlayers());
         getServer().getPluginManager().registerEvents(override, this);
         awards = new CampaignAwardCommand(getServer(), override, task -> getServer().getScheduler().runTask(this, task));
     }
 
-    static boolean startRuntime(boolean useNativeCatalog, Consumer<PaperItemFreeze> nativeStartup, BooleanSupplier prototypeStartup) {
-        if (!useNativeCatalog) return prototypeStartup.getAsBoolean();
-        nativeStartup.accept(new PaperItemFreeze());
+    static boolean startRuntime(boolean useNativeCatalog, Runnable startAccess, Consumer<PaperItemFreeze> nativeStartup,
+                                BooleanSupplier prototypeStartup, BooleanSupplier gameplayReady) {
+        if (useNativeCatalog) {
+            startAccess.run();
+            nativeStartup.accept(new PaperItemFreeze(gameplayReady));
+            return true;
+        }
+        if (!prototypeStartup.getAsBoolean()) return false;
+        startAccess.run();
         return true;
     }
 
