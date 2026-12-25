@@ -16,6 +16,7 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 
+import java.util.Collection;
 import java.util.Set;
 
 /** Protects held coordinates until the Paper owner installs the gameplay projection. */
@@ -82,6 +83,10 @@ public final class PaperHeldReservationGuard implements Listener, AutoCloseable 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void explode(EntityExplodeEvent event) {
         if (!cells.isEmpty()) event.blockList().removeIf(this::reserved);
+    }
+
+    void observe(Collection<Block> affected) {
+        for (var block : affected) reserved(block);
     }
 
     @Override public void close() {

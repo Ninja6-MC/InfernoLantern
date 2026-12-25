@@ -1,8 +1,12 @@
 package com.ninja6.infernolantern.runtime;
 
+import com.ninja6.infernolantern.repository.CommitPermit;
+import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Cell;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
+import com.ninja6.infernolantern.structure.PaperPistonGuard;
 
+import org.bukkit.ExplosionResult;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
@@ -12,6 +16,9 @@ import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Directional;
 import org.bukkit.block.data.Levelled;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockDispenseEvent;
 import org.bukkit.event.block.BlockFormEvent;
@@ -24,6 +31,10 @@ import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.plugin.EventExecutor;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginManager;
+import org.bukkit.plugin.RegisteredListener;
 import org.bukkit.util.Vector;
 import org.junit.jupiter.api.Test;
 
@@ -44,6 +55,58 @@ class PaperHeldReservationGuardTest {
     private final Cell reserved = new Cell(world, 4, 70, 4);
     private final Cell neighbor = new Cell(world, 5, 70, 4);
     private final Player player = proxy(Player.class, name -> { throw new AssertionError(name); });
+
+    @Test void passiveCaptureKeepsStockBlastOrderingAndNeverEditsExplosion() throws Exception {
+        var permit = new CommitPermit();
+        var witness = new PaperHeldReservationGuard(permit::revoke);
+        var explosion = new AtomicReference<RegisteredListener>();
+        var plugin = proxy(Plugin.class, name -> {
+            if (name.equals("isEnabled")) return true;
+            throw new AssertionError(name);
+        });
+        var manager = (PluginManager) Proxy.newProxyInstance(PluginManager.class.getClassLoader(),
+                new Class<?>[]{PluginManager.class}, (ignored, method, args) -> {
+                    assertEquals("registerEvent", method.getName());
+                    assertEquals(EventPriority.MONITOR, args[2]);
+                    if (args[0] == BlockExplodeEvent.class) {
+                        explosion.set(new RegisteredListener((Listener) args[1], (EventExecutor) args[3],
+                                (EventPriority) args[2], (Plugin) args[4], (boolean) args[5]));
+                    }
+                    return null;
+                });
+        try {
+            PaperRepairAnchorCapture.registerMutationObservers(manager, plugin, witness,
+                    new PaperFluidGuard(witness::protects), new PaperPistonGuard(witness::protects));
+            var monitor = explosion.get();
+            assertNotNull(monitor);
+
+            var stock = new Listener() {};
+            var other = new Listener() {};
+            EventExecutor noEffect = (ignored, event) -> {};
+            var initial = new RegisteredListener(stock, noEffect, EventPriority.LOWEST, plugin, false);
+            var finalMutation = new RegisteredListener(stock, noEffect, EventPriority.HIGHEST, plugin, false);
+            var laterVeto = new RegisteredListener(other, noEffect, EventPriority.HIGHEST, plugin, false);
+
+            assertTrue(PaperStockBlast.hasFinalBlockEvidence(
+                    new RegisteredListener[]{initial, finalMutation, monitor}, stock));
+            assertFalse(PaperStockBlast.hasFinalBlockEvidence(
+                    new RegisteredListener[]{initial, finalMutation, laterVeto, monitor}, stock));
+
+            witness.publish(Set.of(reserved));
+            var unrelated = List.of(block(neighbor));
+            var ordinary = new BlockExplodeEvent(block(neighbor), state(neighbor), unrelated, 1, ExplosionResult.DESTROY);
+            monitor.callEvent(ordinary);
+            permit.requireValid();
+            var affected = List.of(block(reserved));
+            var intersects = new BlockExplodeEvent(block(neighbor), state(neighbor), affected, 1, ExplosionResult.DESTROY);
+            monitor.callEvent(intersects);
+            assertThrows(RepositoryException.CommitRevoked.class, permit::requireValid);
+            assertFalse(intersects.isCancelled());
+            assertSame(affected, intersects.blockList());
+        } finally {
+            witness.close();
+        }
+    }
 
     @Test void coverageStartsOnlyOnPublicationAndUsesWorldIdentity() {
         var guard = new PaperHeldReservationGuard();

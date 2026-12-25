@@ -10,6 +10,25 @@ import com.ninja6.infernolantern.repository.SqliteRepository;
 import com.ninja6.infernolantern.structure.PaperFluidGuard;
 import com.ninja6.infernolantern.structure.PaperPistonGuard;
 import org.bukkit.event.HandlerList;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockDispenseEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockFormEvent;
+import org.bukkit.event.block.BlockFromToEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.FluidLevelChangeEvent;
+import org.bukkit.event.block.SpongeAbsorbEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.player.PlayerBucketEmptyEvent;
+import org.bukkit.event.player.PlayerBucketFillEvent;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.HashSet;
@@ -17,6 +36,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Passive saved-world capture for the stationary native repair path. */
@@ -47,9 +67,7 @@ final class PaperRepairAnchorCapture implements RepairService.AnchorCapture, Aut
         active.add(lease);
         try {
             var manager = plugin.getServer().getPluginManager();
-            manager.registerEvents(lease.guard, plugin);
-            manager.registerEvents(lease.fluids, plugin);
-            manager.registerEvents(lease.pistons, plugin);
+            registerMutationObservers(manager, plugin, lease.guard, lease.fluids, lease.pistons);
             manager.registerEvents(lease.custody, plugin);
             return lease.custody.retainLiveRepair(checkpoint).thenCompose(targets -> {
                 lease.targets = targets;
@@ -65,6 +83,31 @@ final class PaperRepairAnchorCapture implements RepairService.AnchorCapture, Aut
             lease.close();
             return CompletableFuture.completedFuture(null);
         }
+    }
+
+    static void registerMutationObservers(PluginManager manager, Plugin plugin, PaperHeldReservationGuard guard,
+            PaperFluidGuard fluids, PaperPistonGuard pistons) {
+        // Passive predicates revoke proof and return false. These callbacks are never stock mutation listeners.
+        observe(manager, plugin, BlockBreakEvent.class, guard, guard::breakBlock);
+        observe(manager, plugin, BlockPlaceEvent.class, guard, guard::place);
+        observe(manager, plugin, EntityChangeBlockEvent.class, guard, guard::entityChange);
+        observe(manager, plugin, BlockExplodeEvent.class, guard, event -> guard.observe(event.blockList()));
+        observe(manager, plugin, EntityExplodeEvent.class, guard, event -> guard.observe(event.blockList()));
+        observe(manager, plugin, PlayerBucketEmptyEvent.class, fluids, fluids::empty);
+        observe(manager, plugin, PlayerBucketFillEvent.class, fluids, fluids::fill);
+        observe(manager, plugin, BlockDispenseEvent.class, fluids, fluids::dispense);
+        observe(manager, plugin, BlockFromToEvent.class, fluids, fluids::flow);
+        observe(manager, plugin, FluidLevelChangeEvent.class, fluids, fluids::level);
+        observe(manager, plugin, BlockFormEvent.class, fluids, fluids::form);
+        observe(manager, plugin, SpongeAbsorbEvent.class, fluids, fluids::absorb);
+        observe(manager, plugin, BlockPistonExtendEvent.class, pistons, pistons::extend);
+        observe(manager, plugin, BlockPistonRetractEvent.class, pistons, pistons::retract);
+    }
+
+    private static <E extends Event> void observe(PluginManager manager, Plugin plugin, Class<E> type, Listener listener,
+                                                Consumer<E> action) {
+        manager.registerEvent(type, listener, EventPriority.MONITOR,
+                (ignored, observed) -> action.accept(type.cast(observed)), plugin, true);
     }
 
     private <T> CompletableFuture<T> owner(Supplier<T> action) {
