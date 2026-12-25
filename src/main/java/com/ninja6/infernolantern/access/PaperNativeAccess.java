@@ -8,6 +8,7 @@ import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Form;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Operation;
+import com.ninja6.infernolantern.repository.RepositoryRecords.Phase;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Position;
 import com.ninja6.infernolantern.repository.RepositoryRecords.State;
 import com.ninja6.infernolantern.repository.RepositoryRecords.Tower;
@@ -67,7 +68,12 @@ public final class PaperNativeAccess {
 
     private Decision eligibility(OverrideSessions.Session actor, CatalogService.Snapshot settings,
                                  Action action, State state, Position target, long now) {
-        if (!sessions.current(actor) || !catalog.isPublished(settings) || now < 0) return Decision.DENIED;
+        return catalog.isPublished(settings) ? eligibility(sessions, actor, settings, action, state, target, now) : Decision.DENIED;
+    }
+
+    private static Decision eligibility(OverrideSessions sessions, OverrideSessions.Session actor,
+                                        CatalogService.Snapshot settings, Action action, State state, Position target, long now) {
+        if (!sessions.current(actor) || now < 0) return Decision.DENIED;
         Player player = actor.player();
         Tower tower = state.tower();
         if (!player.getWorld().getUID().equals(target.world())
@@ -255,6 +261,22 @@ public final class PaperNativeAccess {
                     }
                 }, menu == null ? actor.commitPermit(decision.bypassed())
                         : CommitPermit.allOf(actor.commitPermit(decision.bypassed()), menu));
+    }
+
+    /** Current authority for the original contributor of an exact, still-owned repair. */
+    public static CommitPermit heldRepair(OverrideSessions sessions, OverrideSessions.Session actor,
+            CatalogService.Snapshot settings, TowerSnapshot row, Operation operation, long now, PhysicalAccess physical) {
+        sessions.requireOwner();
+        var tower = row.state().tower();
+        var position = tower.position();
+        if (actor == null || position == null || operation.phase() != Phase.EFFECTS_APPLIED
+                || !"repair-payment".equals(operation.intent().kind())
+                || !operation.intent().id().equals(row.activeOperation()) || !operation.before().equals(row.state())
+                || operation.intent().expectedRowVersion() + 1 != row.rowVersion()) return null;
+        var decision = eligibility(sessions, actor, settings, Action.REPAIR, row.state(), position, now);
+        if (!decision.allowed() || !physical.allowed(actor.player(), Action.REPAIR, row.state(), position, false)
+                || eligibility(sessions, actor, settings, Action.REPAIR, row.state(), position, now) != decision) return null;
+        return actor.commitPermit(decision.bypassed());
     }
 
     /** Repair routing supplies current payment, protection and physical checks separately. */

@@ -98,7 +98,7 @@ public final class CatalogService implements AutoCloseable {
         try{return Objects.requireNonNull(reconciler.reconcile(snapshot)).handle((ignored,error)->{effectsReady=error==null&&!closed;return new Reload(true,effectsReady,snapshot);});}
         catch(RuntimeException failed){return CompletableFuture.completedFuture(new Reload(true,false,snapshot));}
     }
-    static Snapshot decodeStored(CatalogSnapshot stored){
+    public static Snapshot decodeStored(CatalogSnapshot stored){
         if(stored.revision()==0){if(!stored.variants().isEmpty())throw new IllegalArgumentException("Unpublished catalog has definitions");return new Snapshot(0,Map.of());}
         Candidate candidate=CatalogCodec.candidate(stored.configuration());var entries=new TreeMap<String,Entry>();var active=new HashSet<String>();
         for(Variant variant:stored.variants()){

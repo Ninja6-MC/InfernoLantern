@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern;
 
+import com.ninja6.infernolantern.access.OverrideSessions;
 import com.ninja6.infernolantern.item.PaperItemFreeze;
 import com.ninja6.infernolantern.item.PaperItemIdentity;
 import com.ninja6.infernolantern.item.GroundPolicy;
@@ -28,6 +29,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -60,8 +62,11 @@ class NativeStartupTest {
                 () -> InfernoLanternPlugin.parseCompactGroundPolicy(Map.of("despawn", false)));
     }
 
-    @Test void nativeStartupKeepsMarkedTokensFrozenAndNeverStartsPrototypes() {
-        assertTrue(InfernoLanternPlugin.startRuntime(true, freeze -> {
+    @Test void nativeStartupRegistersAccessBeforeBindingCustodyAndKeepsMarkedTokensFrozen() {
+        var listeners = new ArrayList<Listener>();
+        var sessions = new OverrideSessions();
+        assertTrue(InfernoLanternPlugin.startRuntime(true, () -> listeners.add(sessions), freeze -> {
+            assertEquals(List.of(sessions), listeners);
             var marked = interact(true);
             freeze.use(marked);
             assertEquals(Result.DENY, marked.useItemInHand());
@@ -69,12 +74,16 @@ class NativeStartupTest {
             var unrelated = interact(false);
             freeze.use(unrelated);
             assertEquals(Result.DEFAULT, unrelated.useItemInHand());
-        }, () -> fail("Native mode may not start prototypes, even when native startup stays unavailable")));
+        }, () -> fail("Native mode may not start prototypes, even when native startup stays unavailable"), () -> false));
     }
 
-    @Test void disabledNativeModeStartsOnlyExistingPrototypePath() {
-        assertTrue(InfernoLanternPlugin.startRuntime(false, freeze -> fail("Native mode was disabled"), () -> true));
-        assertFalse(InfernoLanternPlugin.startRuntime(false, freeze -> fail("Native mode was disabled"), () -> false));
+    @Test void disabledNativeModeStartsAccessOnlyAfterSuccessfulPrototypeStartup() {
+        var started = new ArrayList<String>();
+        assertTrue(InfernoLanternPlugin.startRuntime(false, () -> started.add("access"),
+                freeze -> fail("Native mode was disabled"), () -> started.add("prototype"), () -> false));
+        assertEquals(List.of("prototype", "access"), started);
+        assertFalse(InfernoLanternPlugin.startRuntime(false, () -> fail("Prototype startup failed"),
+                freeze -> fail("Native mode was disabled"), () -> false, () -> false));
     }
 
     @Test void nativeStartupProtectsCommittedCellsAcrossChunkLoadWithoutRecovery(@TempDir Path data) throws Exception {
@@ -90,12 +99,12 @@ class NativeStartupTest {
         byte[] before = Files.readAllBytes(manifest);
 
         var listeners = new ArrayList<Listener>();
-        assertTrue(InfernoLanternPlugin.startRuntime(true, freeze -> {
+        assertTrue(InfernoLanternPlugin.startRuntime(true, () -> {}, freeze -> {
             var cleanup = InfernoLanternPlugin.installNativePreservation(data, freeze, listeners::add);
             assertFalse(cleanup.complete());
             assertTrue(cleanup.cellsKnown());
             assertEquals(Set.of(cell), cleanup.cells());
-        }, () -> fail("Native startup cannot trigger prototype recovery")));
+        }, () -> fail("Native startup cannot trigger prototype recovery"), () -> false));
         assertEquals(3, listeners.size());
         var guard = assertInstanceOf(PrototypeCellGuard.class, listeners.get(1));
         var bucket = assertInstanceOf(PrototypeBucketGuard.class, listeners.get(2));

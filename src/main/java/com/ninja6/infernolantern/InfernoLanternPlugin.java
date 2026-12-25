@@ -73,17 +73,26 @@ public final class InfernoLanternPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        if (!startRuntime(getConfig().getBoolean("native-catalog.enabled"), ignored -> startNativeCatalog(
-                new PaperItemFreeze(this::gameplayReady)), this::startPrototypes)) return;
+        startRuntime(getConfig().getBoolean("native-catalog.enabled"), this::startAccess,
+                this::startNativeCatalog, this::startPrototypes, this::gameplayReady);
+    }
+
+    private void startAccess() {
         override = new OverrideSessions();
         override.start(getServer().getOnlinePlayers());
         getServer().getPluginManager().registerEvents(override, this);
         awards = new CampaignAwardCommand(getServer(), override, task -> getServer().getScheduler().runTask(this, task));
     }
 
-    static boolean startRuntime(boolean useNativeCatalog, Consumer<PaperItemFreeze> nativeStartup, BooleanSupplier prototypeStartup) {
-        if (!useNativeCatalog) return prototypeStartup.getAsBoolean();
-        nativeStartup.accept(new PaperItemFreeze());
+    static boolean startRuntime(boolean useNativeCatalog, Runnable startAccess, Consumer<PaperItemFreeze> nativeStartup,
+                                BooleanSupplier prototypeStartup, BooleanSupplier gameplayReady) {
+        if (useNativeCatalog) {
+            startAccess.run();
+            nativeStartup.accept(new PaperItemFreeze(gameplayReady));
+            return true;
+        }
+        if (!prototypeStartup.getAsBoolean()) return false;
+        startAccess.run();
         return true;
     }
 
@@ -115,10 +124,16 @@ public final class InfernoLanternPlugin extends JavaPlugin {
             else getServer().getScheduler().runTask(this, task);
         });
         catalogDispatch = dispatch;
+        if (custodyStartup != null && getServer().getOnlineMode() && compactSettings.protectionProvider().isEmpty()
+                && javaPackConfig != null
+                && javaPackConfig.combinedProvider() == null && javaPackConfig.overrideUrl() == null && !javaPackConfig.localOverride()) {
+            custodyStartup.enableHeldRepair(override, catalog -> nativeCatalog != null && nativeCatalog.matchesHeldRepairCatalog(catalog),
+                    this::startHeldRepairPack, (player, models) -> javaPacks == null ? null : javaPacks.readiness(player, models));
+        }
         nativeCatalog = new NativeCatalogRuntime(directory, cleanup, catalogIo, nativeScheduler,
                 javaPackConfig != null && javaPackConfig.localOverride(),
                 cells -> dispatch.check(() -> {
-                    boolean published = heldGuard.publish(cells);
+                    boolean published = heldGuard.publish(custodyStartup == null ? cells : custodyStartup.heldRepairCells(cells));
                     if (published) retryStartupFluidTicks();
                     return published;
                 }), custodyStartup);
@@ -314,12 +329,29 @@ public final class InfernoLanternPlugin extends JavaPlugin {
         return url;
     }
 
+    private boolean startHeldRepairPack(java.util.UUID contributor) {
+        if (javaPacks != null || javaPackConfig == null || nativeCatalog == null) return false;
+        var pack = nativeCatalog.heldRepairPack(javaPackConfig.url(), javaPackConfig.required());
+        if (pack == null) return false;
+        javaPacks = new NativeJavaPackDelivery(getServer(), pack,
+                (task, delay) -> getServer().getScheduler().runTaskLater(this, task, delay));
+        try {
+            if (javaPacks.startHeld(listener -> getServer().getPluginManager().registerEvents(listener, this), contributor)) return true;
+        } catch (RuntimeException unavailable) {
+            getLogger().warning("Held repair Java pack delivery could not start.");
+        }
+        stopJavaPacks();
+        return false;
+    }
+
     private void updateJavaPacks(NativeCatalogRuntime.Result result) {
         if (javaPackConfig == null) return;
         if (result == NativeCatalogRuntime.Result.UNAVAILABLE) {
             javaPackStatus = "catalog unavailable";
             stopJavaPacks();
-        } else if (result == NativeCatalogRuntime.Result.PUBLISHED && javaPacks == null) {
+        } else if (result == NativeCatalogRuntime.Result.PUBLISHED && javaPacks != null) {
+            javaPacks.releaseHeld();
+        } else if (result == NativeCatalogRuntime.Result.PUBLISHED) {
             String provider = javaPackConfig.combinedProvider();
             var pack = provider == null
                     ? nativeCatalog.javaPack(javaPackConfig.url(), javaPackConfig.overrideUrl(), javaPackConfig.required())
