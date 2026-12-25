@@ -153,6 +153,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
             return;
         }
         heldReservations = held;
+        if (held.repairAuthorityPending()) setState(State.REPAIR_BLOCKED);
         try {
             publishReservations.apply(held.cells()).whenComplete((installed, failure) ->
                     reservationsPublished(held, failure == null && Boolean.TRUE.equals(installed)));
@@ -163,6 +164,7 @@ public final class NativeCatalogRuntime implements AutoCloseable {
 
     private synchronized void reservationsPublished(HeldReservations held, boolean installed) {
         if (heldReservations != held) return;
+        held.confirmGuardInstallation(installed);
         if (!installed) {
             releaseReservations();
             return;

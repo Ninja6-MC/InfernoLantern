@@ -112,6 +112,15 @@ live settlement available. On restart, an operation with an anchor digest
 requires that exact anchor set together with the player save. Captured
 artifacts still require matched custody and current recovery authorization.
 
+For an exact anchored debit whose contributor is also the recorded placer,
+the native startup owner can wait for a recovery witness to obtain current
+repair authority. This wait retains the same storage owner and keeps normal
+startup unpublished. The witness can request the actor only after the held
+reservations are installed. The writer rechecks the original database,
+receipt and owner permit before settlement, and closure revokes the attempt.
+Stock Paper still reports a hold while the held repair interaction and its
+current actor checks are unavailable.
+
 An otherwise verified award cohort can resume after rolling back unarmed
 repairs and recoverable pickups together. Startup retains the contributors’
 and holders’ login fences and the chunk tickets. A refused recheck holds

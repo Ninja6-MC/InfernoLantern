@@ -51,24 +51,40 @@ public final class SqliteRepository {
     public static final class HeldReservations {
         private final Set<Cell> cells;
         private final CompletableFuture<Void> release = new CompletableFuture<>();
+        private final CompletableFuture<Boolean> guarded = new CompletableFuture<>();
         private final CompletableFuture<Void> closed;
+        private final boolean repairAuthorityPending;
+        private final CommitPermit retainedOwner = new CommitPermit();
 
-        private HeldReservations(Set<Cell> cells, CompletableFuture<Void> closed) {
+        private HeldReservations(Set<Cell> cells, CompletableFuture<Void> closed, boolean repairAuthorityPending) {
             this.cells = cells;
             this.closed = closed;
+            this.repairAuthorityPending = repairAuthorityPending;
         }
 
         public Set<Cell> cells() { return cells; }
 
+        public boolean repairAuthorityPending() { return repairAuthorityPending; }
+
+        public void confirmGuardInstallation(boolean installed) {
+            if (!installed) retainedOwner.revoke();
+            guarded.complete(installed);
+        }
+
         public CompletableFuture<Void> closeAsync() {
+            retainedOwner.revoke();
+            guarded.complete(false);
             release.complete(null);
             return closed.copy();
         }
     }
 
     private record ExistingHold(NativeStartupHold failure, Set<Cell> cells) {}
-    private record StartupRecovery(NativePortableCustody.Match custody, NativePortableCustody.AuthorizedRepair repair) {}
-    private record StartupInspection(ExistingHold hold, StartupRecovery recovery) {}
+    private record StartupRecovery(NativePortableCustody.Match custody, NativePortableCustody.AuthorizedRepair repair,
+                                   CommitPermit retainedOwner) {}
+    private record DeferredRepair(NativePortableCustody.Match custody, CatalogSnapshot catalog) {}
+    private record DeferredAuthority(HeldReservations reservations, CompletableFuture<Boolean> signal) {}
+    private record StartupInspection(ExistingHold hold, StartupRecovery recovery, DeferredRepair deferredRepair) {}
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
     }
@@ -113,6 +129,7 @@ public final class SqliteRepository {
         Path registeredOwner=null;
         try {
             StartupRecovery recovery=null;
+            HeldReservations deferredReservations=null;
             Path parent=file.getParent();
             boolean existingNative=nativeStore&&NativeStoreFiles.checkStartupPaths(file);
             if(parent!=null)Files.createDirectories(parent);
@@ -128,16 +145,30 @@ public final class SqliteRepository {
                 if(existingNative&&!inspect)throw new IOException("Native database changed before inspection");
                 if(inspect){
                     var inspected=inspectNative(file);
-                    if(inspected.hold()!=null){
-                        if(inspected.hold().cells()!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
+                    var hold=inspected.hold();
+                    if(hold!=null){
+                        if(hold.cells()!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
                             throw new IOException("Native database changed during reservation inspection");
-                        retainStartupHold(inspected.hold());
+                        var deferred=offerRepairAuthority(hold,inspected.deferredRepair());
+                        if(deferred==null){
+                            retainStartupHold(hold);
+                            return;
+                        }
+                        deferredReservations=deferred.reservations();
+                        recovery=awaitRepairAuthority(file,inspected.deferredRepair(),deferred);
+                        if(recovery==null){
+                            finishDeferredHold(hold.failure(),deferredReservations);
+                            return;
+                        }
+                    }else recovery=inspected.recovery();
+                }
+                if(inspect&&portableWitness!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner)){
+                    if(deferredReservations!=null){
+                        finishDeferredHold(new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS),deferredReservations);
                         return;
                     }
-                    recovery=inspected.recovery();
-                }
-                if(inspect&&portableWitness!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
                     throw new IOException("Native database changed during startup inspection");
+                }
                 NativeStoreFiles.prepare(file,nativeOwner,candidate->{
                     try(var initialized=PrivateSqlite.open(candidate)){
                         Schema.initialize(initialized,Schema.NATIVE_APPLICATION_ID);
@@ -158,8 +189,9 @@ public final class SqliteRepository {
                 connection.close();
                 connection=null;
                 // The Paper startup witness already guarded the verified footprint.
-                retainStartupHold(new ExistingHold(new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS),
-                        onHeld==null?null:recoveryFootprint(recovery.custody())));
+                var hold=new NativeStartupHold(NativeStartupHold.Reason.PENDING_OPERATIONS);
+                if(deferredReservations!=null)finishDeferredHold(hold,deferredReservations);
+                else retainStartupHold(new ExistingHold(hold,onHeld==null?null:recoveryFootprint(recovery.custody())));
                 return;
             }
             ready.complete(this);
@@ -192,10 +224,57 @@ public final class SqliteRepository {
     }
     private void retainStartupHold(ExistingHold hold)throws NativeStartupHold{
         if(hold.cells()==null)throw hold.failure();
-        var reservations=new HeldReservations(hold.cells(),closed);
+        var reservations=new HeldReservations(hold.cells(),closed,false);
         onHeld.accept(reservations);
         ready.completeExceptionally(hold.failure());
         if(!hold.cells().isEmpty())reservations.release.join();
+    }
+
+    private DeferredAuthority offerRepairAuthority(ExistingHold hold,DeferredRepair repair){
+        if(repair==null||hold.cells()==null||hold.cells().isEmpty())return null;
+        var reservations=new HeldReservations(hold.cells(),closed,true);
+        CompletableFuture<Boolean> signal;
+        try {
+            signal=portableWitness.awaitRepairAuthority(repair.custody().checkpoint(),repair.catalog(),
+                    reservations.guarded.copy(),reservations.retainedOwner);
+        } catch(RuntimeException unavailable) {
+            return null;
+        }
+        if(signal==null)return null;
+        var guardedSignal=signal.thenApply(allowed->Boolean.TRUE.equals(allowed)
+                &&Boolean.TRUE.equals(reservations.guarded.getNow(false)));
+        onHeld.accept(reservations);
+        return new DeferredAuthority(reservations,guardedSignal);
+    }
+
+    private StartupRecovery awaitRepairAuthority(Path file,DeferredRepair repair,DeferredAuthority authority){
+        var reservations=authority.reservations();
+        try {
+            CompletableFuture.anyOf(reservations.guarded,reservations.release).join();
+            if(reservations.release.isDone()||!Boolean.TRUE.equals(reservations.guarded.getNow(false)))return null;
+            CompletableFuture.anyOf(authority.signal(),reservations.release).join();
+            if(reservations.release.isDone()||!Boolean.TRUE.equals(authority.signal().getNow(false)))return null;
+            try(var inspection=PrivateSqlite.inspectNative(file)){
+                connection=inspection;
+                if(!repair.custody().recheck(inspection,portableWitness)||!repair.catalog().equals(loadCatalog()))return null;
+                var authorization=readRepairAuthorization(repair.custody().checkpoint());
+                if(authorization==null)return null;
+                resumedWorldCustody=repair.custody().worldCustody();
+                return new StartupRecovery(repair.custody(),authorization,reservations.retainedOwner);
+            }finally{
+                connection=null;
+            }
+        } catch(InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch(Exception unavailable) {
+            return null;
+        }
+    }
+
+    private void finishDeferredHold(NativeStartupHold failure,HeldReservations reservations){
+        ready.completeExceptionally(failure);
+        reservations.release.join();
     }
 
     private StartupInspection inspectNative(Path file)throws Exception{
@@ -204,6 +283,7 @@ public final class SqliteRepository {
             try {
                 Schema.inspectNative(inspection);
             } catch(NativeStartupHold hold){
+                DeferredRepair deferred=null;
                 boolean pending=hold.reason()==NativeStartupHold.Reason.PENDING_OPERATIONS;
                 if((pending||hold.reason()==NativeStartupHold.Reason.RECORDED_STATE)&&portableWitness!=null){
                     var verified=NativePortableCustody.match(file,inspection,portableWitness,pending);
@@ -214,21 +294,25 @@ public final class SqliteRepository {
                         var authorization=debitedRepair?readRepairAuthorization(checkpoint):null;
                         if(debitedRepair&&authorization==null){
                             hold=new NativeStartupHold(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
+                            var repair=checkpoint.interruptedRepair();
+                            if(repair.capturedDebit()!=null&&repair.capturedAnchors()!=null
+                                    &&checkpoint.holder().equals(repair.payment().contributor()))
+                                deferred=new DeferredRepair(verified.get(),loadCatalog());
                         }else{
                             resumedWorldCustody=verified.get().worldCustody();
                             validateStoredRows();
                             var recovery=pending&&!verified.get().recoveries().isEmpty()
-                                    ?new StartupRecovery(verified.get(),authorization):null;
-                            return new StartupInspection(null,recovery);
+                                    ?new StartupRecovery(verified.get(),authorization,null):null;
+                            return new StartupInspection(null,recovery,null);
                         }
                     }
                 }
                 var cells=onHeld!=null&&Files.size(file)<=NativeReservationSnapshot.MAX_DATABASE_BYTES
                         ?NativeReservationSnapshot.inspect(inspection).orElse(null):null;
-                return new StartupInspection(new ExistingHold(hold,cells),null);
+                return new StartupInspection(new ExistingHold(hold,cells),null,deferred);
             }
             validateStoredRows();
-            return new StartupInspection(null,null);
+            return new StartupInspection(null,null,null);
         }finally{
             connection=null;
         }
@@ -270,6 +354,8 @@ public final class SqliteRepository {
         var match=startup.custody();
         var recoveries=match.recoveries();
         var authorization=startup.repair();
+        var permit=authorization==null?null:startup.retainedOwner()==null?authorization.permit()
+                :CommitPermit.allOf(authorization.permit(),startup.retainedOwner());
         if(authorization==null&&recoveries.stream().anyMatch(row->row.interruptedRepair()!=null
                 &&row.interruptedRepair().debitObserved()))return false;
         try {
@@ -297,7 +383,7 @@ public final class SqliteRepository {
                     else rollbackInterruptedPickup(recovery);
                 }
                 return true;
-            },authorization==null?null:authorization.permit());
+            },permit);
         } catch(RepositoryException.Conflict|RepositoryException.CatalogSuperseded|RepositoryException.CommitRevoked unavailable){
             return false;
         }
