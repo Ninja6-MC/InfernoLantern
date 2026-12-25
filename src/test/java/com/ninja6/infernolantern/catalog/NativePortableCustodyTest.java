@@ -2230,13 +2230,16 @@ class NativePortableCustodyTest {
         var file = directory.resolve("authorized-interrupted-repair.db");
         var repo = open(file, checkpoint -> fail("Empty store"));
         Operation pending;
+        String anchors = captured ? "d".repeat(64) : null;
         try {
             var tower = awardForRepair(repo, 1).tower();
             completeNativeStructure(repo, nativePlacementIntent(repo, tower, new Position(WORLD, 4, 70, 4, "NORTH"),
                     ACTIVE, ACTOR, 0));
             finishRepair(repo, tower, false, false);
             completeNativeStructure(repo, expandedIntent(repo, tower, "EXPAND", false));
-            var armed = get(repo.armNativeRepairDebit(beginRepair(repo, tower), permit()));
+            var unarmed = beginRepair(repo, tower);
+            assertEquals(unarmed, get(repo.inspectNativeRepair(unarmed)).orElseThrow().interruptedRepair().operation());
+            var armed = get(repo.armNativeRepairDebit(unarmed, permit()));
             var observed = get(repo.advanceOperation(armed.intent().id(), armed.rowVersion(), Phase.INTENT,
                     Phase.EFFECTS_APPLIED, "Observed debit"));
             if (captured) {
@@ -2249,7 +2252,8 @@ class NativePortableCustodyTest {
                 assertThrows(ExecutionException.class, () -> get(repo.recordNativeRepairDebitSave(observed, saved, revoked)));
                 assertThrows(ExecutionException.class, () -> get(repo.recordNativeRepairDebitSave(observed, unchanged, permit())));
                 assertEquals(observed, get(repo.operation(observed.intent().id())).orElseThrow());
-                pending = get(repo.recordNativeRepairDebitSave(observed, saved, permit()));
+                assertTrue(get(repo.inspectNativeRepair(unarmed)).isEmpty());
+                pending = get(repo.recordNativeRepairDebitSave(observed, saved, permit(), anchors));
                 assertEquals(Phase.EFFECTS_APPLIED, pending.phase());
                 assertEquals(3, pending.rowVersion());
                 assertEquals(PaymentPhase.RESERVED, get(repo.escrow(pending.intent().id())).orElseThrow().payment());
@@ -2269,22 +2273,28 @@ class NativePortableCustodyTest {
         var debit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT);
         var wrongDebit = new SaveEvidence(pending.intent().id(), pending.rowVersion(), PAYMENT, SaveStage.DEBIT,
                 captured ? "c".repeat(64) : REPAIR_BEFORE);
-        var authorized = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit());
+        var authorized = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit(), anchors);
 
-        for (var unproved : List.of(new NativePortableCustody.AuthorizedRepair(1, debit, incomplete, permit()),
-                new NativePortableCustody.AuthorizedRepair(1, wrongDebit, complete, permit()),
-                new NativePortableCustody.AuthorizedRepair(2, debit, complete, permit()))) {
+        for (var unproved : List.of(new NativePortableCustody.AuthorizedRepair(1, debit, incomplete, permit(), anchors),
+                new NativePortableCustody.AuthorizedRepair(1, wrongDebit, complete, permit(), anchors),
+                new NativePortableCustody.AuthorizedRepair(2, debit, complete, permit(), anchors))) {
             assertPreservedHold(file, authorizedRepairWitness(pending, () -> unproved),
                     NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
         }
 
+        if (captured) {
+            var wrongAnchors = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit(), "e".repeat(64));
+            assertPreservedHold(file, authorizedRepairWitness(pending, () -> wrongAnchors),
+                    NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED);
+        }
+
         var changed = new NativePortableCustody.AuthorizedRepair(1, debit,
-                new CoverageProof(Coverage.MATCHED_COMPLETE, "different-repair-save"), authorized.permit());
+                new CoverageProof(Coverage.MATCHED_COMPLETE, "different-repair-save"), authorized.permit(), anchors);
         var rechecked = new AtomicBoolean();
         assertPreservedHold(file, authorizedRepairWitness(pending,
                 () -> rechecked.getAndSet(true) ? changed : authorized), NativeStartupHold.Reason.PENDING_OPERATIONS);
 
-        var lost = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit());
+        var lost = new NativePortableCustody.AuthorizedRepair(1, debit, complete, permit(), anchors);
         var sawRepair = new AtomicBoolean();
         assertPreservedHold(file, authorizedRepairWitness(pending, () -> {
             if (sawRepair.getAndSet(true)) lost.permit().revoke();
@@ -2509,6 +2519,41 @@ class NativePortableCustodyTest {
         } finally {
             get(reopened.closeAsync());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unavailableOrRevokedAnchorEvidenceLeavesNormalRepairIntact(boolean revoked) throws Exception {
+        var file = directory.resolve("passive-anchor-fallback.db");
+        var owner = new Owner();
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        var catalog = new CatalogService(repo, owner, definition -> {}, published -> CompletableFuture.completedFuture(null));
+        var released = new AtomicBoolean();
+        try {
+            var before = placeRepairTarget(repo, catalog);
+            var inventory = new RepairSlot(owner);
+            var anchorPermit = permit();
+            if (revoked) anchorPermit.revoke();
+            var service = new RepairService(repo, catalog, owner, () -> 1, operation ->
+                    CompletableFuture.completedFuture(new RepairService.AnchorLease() {
+                        @Override public CompletableFuture<RepairService.AnchorEvidence> recheck() {
+                            return CompletableFuture.completedFuture(revoked
+                                    ? new RepairService.AnchorEvidence("d".repeat(64), anchorPermit) : null);
+                        }
+                        @Override public void close() { released.set(true); }
+                    }));
+            var preview = owner.drain(service.preview(catalog.current().orElseThrow(), before, inventory,
+                    (observed, now) -> new RepairService.Authorization(ACTOR, SESSION, permit()))).orElseThrow();
+            assertEquals(RepairService.Outcome.COMMITTED, owner.drain(preview.confirm()));
+            assertEquals(1, inventory.debits);
+            assertEquals(List.of(SaveStage.BEFORE, SaveStage.DEBIT), inventory.saves);
+            assertEquals(PaymentPhase.COMMITTED, get(repo.escrow(preview.operation())).orElseThrow().payment());
+            assertTrue(released.get());
+        } finally {
+            catalog.close();
+            get(repo.closeAsync());
+        }
+        get(open(file, saved -> saved.interruptedRepair() == null).closeAsync());
     }
 
     private enum RestorationCut { BEFORE_RESTORE, BEFORE_SAVE, AFTER_SAVE, SETTLED }

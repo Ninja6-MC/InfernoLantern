@@ -10,12 +10,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SecureDirectoryStream;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -23,6 +25,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -70,16 +73,38 @@ public final class SavedRepairWorld {
      */
     public record Evidence(String terrainSha256, String entitiesSha256) {}
 
-    public static Optional<Evidence> observe(Target target) {
+    public static Optional<String> capture(List<Target> targets, boolean sync) {
+        if (targets.isEmpty()) return Optional.empty();
+        var canonical = new StringBuilder("InfernoLantern/repair-anchor/v1\n");
+        var ordered = targets.stream().sorted(java.util.Comparator
+                .comparing((Target target) -> target.anchor().world())
+                .thenComparingInt(target -> target.anchor().chunkX())
+                .thenComparingInt(target -> target.anchor().chunkZ())).toList();
+        Anchor previous = null;
+        for (var target : ordered) {
+            var at = target.anchor();
+            if (at.equals(previous)) return Optional.empty();
+            previous = at;
+            var proof = observe(target, sync);
+            if (proof.isEmpty()) return Optional.empty();
+            canonical.append(at.world()).append(':').append(at.chunkX()).append(':').append(at.chunkZ()).append(':')
+                    .append(proof.get().terrainSha256()).append(':').append(proof.get().entitiesSha256()).append('\n');
+        }
+        return Optional.of(digest(canonical.toString().getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    public static Optional<Evidence> observe(Target target) { return observe(target, false); }
+
+    private static Optional<Evidence> observe(Target target, boolean sync) {
         try {
             var anchor = target.anchor();
             var terrain = target.dimension().resolve("region").resolve(regionName(anchor));
             var entities = target.dimension().resolve("entities").resolve(regionName(anchor));
-            byte[] firstTerrain = readRecord(terrain, anchor);
-            byte[] firstEntities = readRecord(entities, anchor);
+            byte[] firstTerrain = readRecord(terrain, anchor, sync);
+            byte[] firstEntities = readRecord(entities, anchor, sync);
             if (!matchesTerrain(root(firstTerrain), target) || !matchesEntities(root(firstEntities), target)
-                    || !Arrays.equals(firstTerrain, readRecord(terrain, anchor))
-                    || !Arrays.equals(firstEntities, readRecord(entities, anchor))) return Optional.empty();
+                    || !Arrays.equals(firstTerrain, readRecord(terrain, anchor, false))
+                    || !Arrays.equals(firstEntities, readRecord(entities, anchor, false))) return Optional.empty();
             return Optional.of(new Evidence(digest(firstTerrain), digest(firstEntities)));
         } catch (IOException | DataFormatException | RuntimeException unavailable) {
             return Optional.empty();
@@ -90,19 +115,19 @@ public final class SavedRepairWorld {
         return "r." + (anchor.chunkX() >> 5) + "." + (anchor.chunkZ() >> 5) + ".mca";
     }
 
-    private static byte[] readRecord(Path file, Anchor anchor) throws IOException {
+    private static byte[] readRecord(Path file, Anchor anchor, boolean sync) throws IOException {
         if (file.getNameCount() > 64) throw new IOException("Region path is too deep");
         try (var stream = Files.newDirectoryStream(file.getRoot())) {
             if (!(stream instanceof SecureDirectoryStream<Path> secure)) throw new IOException("Unsafe region path");
-            return readRecord(secure, file, 0, anchor);
+            return readRecord(secure, file, 0, anchor, sync);
         }
     }
 
-    private static byte[] readRecord(SecureDirectoryStream<Path> directory, Path file, int depth, Anchor anchor)
+    private static byte[] readRecord(SecureDirectoryStream<Path> directory, Path file, int depth, Anchor anchor, boolean sync)
             throws IOException {
         if (depth + 1 < file.getNameCount()) {
             try (var child = directory.newDirectoryStream(file.getName(depth), LinkOption.NOFOLLOW_LINKS)) {
-                return readRecord(child, file, depth + 1, anchor);
+                return readRecord(child, file, depth + 1, anchor, sync);
             }
         }
         Path leaf = file.getFileName();
@@ -110,7 +135,9 @@ public final class SavedRepairWorld {
         var before = view.readAttributes();
         if (!before.isRegularFile() || before.fileKey() == null || !uniqueFile(file, before.fileKey()))
             throw new IOException("Unsafe region file");
-        try (var channel = directory.newByteChannel(leaf, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+        var options = sync ? Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+                : Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+        try (var channel = directory.newByteChannel(leaf, options)) {
             long size = channel.size();
             if (size != before.size() || size % SECTOR != 0 || size < (long) HEADER_SECTORS * SECTOR)
                 throw new IOException("Unsupported region size");
@@ -125,12 +152,23 @@ public final class SavedRepairWorld {
             if (length < 2 || length > sectors * SECTOR - Integer.BYTES)
                 throw new IOException("Invalid region record size");
             byte[] record = read(channel, length).array();
+            if (sync) {
+                force(channel);
+                try (var parent = directory.newByteChannel(Path.of("."), Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+                    force(parent);
+                }
+            }
             var after = view.readAttributes();
             if (!Objects.equals(before.fileKey(), after.fileKey()) || size != after.size()
                     || !before.lastModifiedTime().equals(after.lastModifiedTime()) || !uniqueFile(file, after.fileKey()))
                 throw new IOException("Region file changed while reading");
             return record;
         }
+    }
+
+    private static void force(SeekableByteChannel channel) throws IOException {
+        if (!(channel instanceof FileChannel file)) throw new IOException("Region sync unavailable");
+        file.force(true);
     }
 
     private static boolean uniqueFile(Path path, Object key) throws IOException {

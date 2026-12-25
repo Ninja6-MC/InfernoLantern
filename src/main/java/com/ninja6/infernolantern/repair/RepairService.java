@@ -64,6 +64,23 @@ public final class RepairService {
         void release();
     }
 
+    @FunctionalInterface
+    public interface AnchorCapture {
+        CompletableFuture<AnchorLease> retain(Operation unarmed);
+    }
+
+    public interface AnchorLease extends AutoCloseable {
+        CompletableFuture<AnchorEvidence> recheck();
+        @Override void close();
+    }
+
+    public record AnchorEvidence(String sha256, CommitPermit permit) {
+        public AnchorEvidence {
+            Objects.requireNonNull(sha256);
+            Objects.requireNonNull(permit);
+        }
+    }
+
     public record Details(String resource, int items, double currentHp, double maximumHp, double resultingHp,
                           BigDecimal hpGain, boolean partialFinalItem, double expansionPercent,
                           BigDecimal hpToExpansion, Map<String,Double> rates) {}
@@ -90,6 +107,7 @@ public final class RepairService {
         private final boolean witnessed;
         private final Details details;
         private final CommitPermit menuPermit = new CommitPermit();
+        private AnchorLease anchors;
         private final AtomicBoolean decided = new AtomicBoolean();
         private final CompletableFuture<Outcome> completion = new CompletableFuture<>();
 
@@ -111,7 +129,10 @@ public final class RepairService {
         public CompletableFuture<Outcome> confirm() {
             if (!decided.compareAndSet(false,true)) return done(Outcome.REJECTED);
             CompletableFuture.completedFuture(this).thenCompose(RepairService.this::confirmPreview)
-                    .whenComplete((result, failure) -> inventory.release())
+                    .whenComplete((result, failure) -> {
+                        if (anchors != null) anchors.close();
+                        inventory.release();
+                    })
                     .whenComplete((result, failure) -> {
                         if (failure != null) completion.completeExceptionally(failure);
                         else completion.complete(result);
@@ -170,7 +191,15 @@ public final class RepairService {
     private final WorldScheduler scheduler;
     private final LongSupplier clock;
 
+    private final AnchorCapture anchorCapture;
+
     public RepairService(SqliteRepository repository, CatalogService catalog, WorldScheduler scheduler, LongSupplier clock) {
+        this(repository, catalog, scheduler, clock, operation -> CompletableFuture.completedFuture(null));
+    }
+
+    public RepairService(SqliteRepository repository, CatalogService catalog, WorldScheduler scheduler, LongSupplier clock,
+                         AnchorCapture anchorCapture) {
+        this.anchorCapture = Objects.requireNonNull(anchorCapture);
         this.repository = Objects.requireNonNull(repository);
         this.catalog = Objects.requireNonNull(catalog);
         this.scheduler = Objects.requireNonNull(scheduler);
@@ -220,9 +249,18 @@ public final class RepairService {
                                 : repository.beginRepair(p.operation, p.observed, p.settings.revision(), p.payment,
                                         admission.now(), admission.permit()))
                         .handle((operation,failure) -> {
-                            if (failure == null) return armDebit(p, operation);
+                            if (failure == null) return prepareAnchors(p, operation);
                             return knownRejection(failure) ? done(Outcome.REJECTED) : quarantine(p.operation);
                         }).thenCompose(result -> result));
+    }
+
+    private CompletableFuture<Outcome> prepareAnchors(Preview p, Operation operation) {
+        if (!repository.requiresNativeRepairDebitFence()) return armDebit(p, operation);
+        return CompletableFuture.completedFuture(operation).thenCompose(anchorCapture::retain)
+                .handle((lease, failure) -> failure == null ? lease : null).thenCompose(lease -> {
+                    p.anchors = lease;
+                    return armDebit(p, operation);
+                });
     }
 
     private CompletableFuture<Outcome> armDebit(Preview p, Operation operation) {
@@ -256,13 +294,25 @@ public final class RepairService {
     }
 
     private CompletableFuture<Outcome> commit(Preview p, Operation operation, SaveEvidence saved) {
+        if (p.anchors == null || operation.rowVersion() != 2) return commit(p, operation, saved, null);
+        return CompletableFuture.completedFuture(p.anchors).thenCompose(AnchorLease::recheck)
+                .handle((proof, failure) -> failure == null ? proof : null)
+                .thenCompose(proof -> commit(p, operation, saved, proof));
+    }
+
+    private CompletableFuture<Outcome> commit(Preview p, Operation operation, SaveEvidence saved, AnchorEvidence anchors) {
         return scheduler.supply(anchor(p.observed.state().tower()), () -> authorize(p, true))
                 .handle((admission,failure) -> failure == null ? admission : null)
                 .thenCompose(admission -> {
                     if (admission == null) return restore(p, operation);
                     if (repository.requiresNativeRepairDebitFence() && operation.rowVersion() == 2) {
-                        return repository.recordNativeRepairDebitSave(operation, saved, admission.permit())
+                        var permit = anchors == null ? admission.permit() : CommitPermit.allOf(admission.permit(), anchors.permit());
+                        return repository.recordNativeRepairDebitSave(operation, saved, permit,
+                                        anchors == null ? null : anchors.sha256())
                                 .handle((captured, failure) -> {
+                                    if (anchors != null && rejectedBeforeArm(failure) && anchorRevoked(anchors)) {
+                                        return commit(p, operation, saved, null);
+                                    }
                                     if (failure != null) return knownRejection(failure)
                                             ? restore(p, operation) : quarantine(p.operation);
                                     var bound = new SaveEvidence(p.operation, captured.rowVersion(), p.payment,
@@ -350,6 +400,11 @@ public final class RepairService {
                 && (t.form() == Form.COMPACT || t.form() == Form.EXPANDED && t.hp() > 0)
                 && t.hp() < t.maximumHp() && entry != null && entry.status() == VariantStatus.ACTIVE
                 && entry.definition().repair() != null && catalog.isPublished(settings);
+    }
+
+    private static boolean anchorRevoked(AnchorEvidence evidence) {
+        try { evidence.permit().requireValid(); return false; }
+        catch (RepositoryException.CommitRevoked revoked) { return true; }
     }
 
     private static boolean rejectedBeforeArm(Throwable failure) {

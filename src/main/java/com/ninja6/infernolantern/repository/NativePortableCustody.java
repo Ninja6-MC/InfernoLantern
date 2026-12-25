@@ -105,7 +105,12 @@ public final class NativePortableCustody {
     /** Only an unarmed intent can roll back. An observed debit is evidence for inspection only. */
     /** Exact saved debit under current authorization retained through startup settlement. */
     public record AuthorizedRepair(long catalogRevision, RepairPayment.SaveEvidence debit, CoverageProof coverage,
-                                   CommitPermit permit) {
+                                   CommitPermit permit, String anchorsSha256) {
+        public AuthorizedRepair(long catalogRevision, RepairPayment.SaveEvidence debit, CoverageProof coverage,
+                                CommitPermit permit) {
+            this(catalogRevision, debit, coverage, permit, null);
+        }
+
         public AuthorizedRepair {
             if (catalogRevision < 0) throw new IllegalArgumentException("Catalog revision");
             Objects.requireNonNull(debit);
@@ -118,12 +123,16 @@ public final class NativePortableCustody {
                     && debit.matches(repair.operation().intent().id(), repair.operation().rowVersion(),
                             repair.payment(), RepairPayment.SaveStage.DEBIT)
                     && !debit.sha256().equals(repair.sourceCheckpoint())
-                    && (repair.capturedDebit() == null || repair.capturedDebit().equals(debit.sha256()));
+                    && (repair.capturedDebit() == null || repair.capturedDebit().equals(debit.sha256()))
+                    && (repair.capturedAnchors() == null || repair.capturedAnchors().equals(anchorsSha256));
         }
     }
 
     public record InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint,
-                                    String capturedDebit) {
+                                    String capturedDebit, String capturedAnchors) {
+        public InterruptedRepair(Operation operation, RepairPayment payment, String sourceCheckpoint, String capturedDebit) {
+            this(operation, payment, sourceCheckpoint, capturedDebit, null);
+        }
         public boolean debitObserved() { return operation.phase() == Phase.EFFECTS_APPLIED; }
     }
 
@@ -1677,7 +1686,8 @@ public final class NativePortableCustody {
 
     private static InterruptedRepair verifyInterruptedRepair(Connection connection, Operation repair) throws Exception {
         require(repair.intent().effects().version() == RepairPayment.FENCED_VERSION);
-        String capturedDebit = RepairPayment.capturedDebitHash(repair);
+        var capture = RepairPayment.capturedDebitProof(repair);
+        String capturedDebit = capture == null ? null : capture.playerSha256();
         require(switch (repair.phase()) {
             case INTENT -> repair.rowVersion() == 0 && RepairPayment.UNARMED.equals(repair.evidence());
             case EFFECTS_APPLIED -> repair.rowVersion() == 2 && RepairPayment.DEBIT_OBSERVED.equals(repair.evidence())
@@ -1688,7 +1698,7 @@ public final class NativePortableCustody {
         var payment = RepairPayment.decode(escrow);
         String checkpoint = RepairPayment.witnessedBefore(repair.intent().effects(), escrow);
         require(checkpoint != null && !checkpoint.equals(capturedDebit));
-        return new InterruptedRepair(repair, payment, checkpoint, capturedDebit);
+        return new InterruptedRepair(repair, payment, checkpoint, capturedDebit, capture == null ? null : capture.anchorsSha256());
     }
 
     private static Escrow verifiedRepairEscrow(Connection connection, Operation repair, long version,

@@ -14,6 +14,7 @@ import com.ninja6.infernolantern.combat.PaperZombieWorld;
 import com.ninja6.infernolantern.combat.ZombieCombat;
 import com.ninja6.infernolantern.health.TargetHealth;
 import com.ninja6.infernolantern.health.TowerHealth;
+import com.ninja6.infernolantern.item.GroundPolicy;
 import com.ninja6.infernolantern.item.ItemLifecycle;
 import com.ninja6.infernolantern.item.ItemToken;
 import com.ninja6.infernolantern.item.PaperGroundItems;
@@ -147,6 +148,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
         }
     }
     private final Map<UUID, LightWork> lightWork = new HashMap<>();
+    private final PaperRepairAnchorCapture repairAnchors;
     private final PaperCompactRepairView repairView;
     private final PaperGroundItems ground;
     private final BiPredicate<Player, String> javaReady;
@@ -180,7 +182,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 BiPredicate<Player, String> javaReady,
                                 Function<String, PaperAwardInventory.Appearance> appearance,
                                 PaperNamedProtection protection, BooleanSupplier paymentAvailable,
-                                PaperRepairSlotProvider slots, Executor io) {
+                                PaperRepairSlotProvider slots, GroundPolicy groundPolicy, Executor io) {
         this.plugin = Objects.requireNonNull(plugin);
         this.repository = Objects.requireNonNull(repository);
         this.scheduler = Objects.requireNonNull(scheduler);
@@ -223,6 +225,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                 this::healthTarget, (target, row) -> observed(target.base(), row)
                         && !moving.contains(target.tower()) && intact(plugin.getServer().getWorld(target.base().world()), row, null)
                         && javaReady.test(target.viewer(), row.state().tower().variantId()));
+        this.repairAnchors = new PaperRepairAnchorCapture(plugin, repository, groundPolicy, io);
         this.repairView = new PaperCompactRepairView(plugin, repository, catalog, sessions, ground.identity(),
                 this::canInspectRepair, this::canTransition, this::transition, this::authorizeRepair,
                 new PaperCompactRepairView.Switches() {
@@ -246,7 +249,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 })).thenCompose(result -> result);
                     }
                 },
-                new RepairService(repository, catalog, scheduler, System::currentTimeMillis), paymentAvailable, slots, io);
+                new RepairService(repository, catalog, scheduler, System::currentTimeMillis, repairAnchors), paymentAvailable, slots, io);
     }
 
     /** Register the native interaction routes and guard marked item use. */
@@ -1558,6 +1561,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
     @Override public void close() {
         requireOwner();
         closed = true;
+        repairAnchors.close();
         repairView.close();
         targetHealth.close();
         zombieWorld.close();
