@@ -2319,6 +2319,125 @@ class NativePortableCustodyTest {
                 .closeAsync());
     }
 
+    private enum DeferredRepairCase { ACCEPT, GUARDED_REFUSAL, REVOKED, CLOSED }
+
+    @ParameterizedTest
+    @EnumSource(DeferredRepairCase.class)
+    void deferredRepairKeepsSameOwnerAndWaitsForInstalledGuards(DeferredRepairCase scenario) throws Exception {
+        var file = directory.resolve("deferred-repair.db");
+        var initial = open(file, checkpoint -> fail("Empty store"));
+        var anchors = "d".repeat(64);
+        Operation pending;
+        try {
+            var tower = awardForRepair(initial, 1).tower();
+            completeNativeStructure(initial, nativePlacementIntent(initial, tower, new Position(WORLD, 4, 70, 4, "NORTH"),
+                    ACTIVE, ACTOR, 0));
+            finishRepair(initial, tower, false, false);
+            completeNativeStructure(initial, expandedIntent(initial, tower, "EXPAND", false));
+            var intent = beginRepair(initial, tower);
+            var armed = get(initial.armNativeRepairDebit(intent, permit()));
+            var observed = get(initial.advanceOperation(armed.intent().id(), armed.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Observed debit"));
+            pending = get(initial.recordNativeRepairDebitSave(observed,
+                    new SaveEvidence(observed.intent().id(), 2, PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT), permit(), anchors));
+        } finally {
+            get(initial.closeAsync());
+        }
+
+        byte[] bytes = Files.readAllBytes(file);
+        var installed = new AtomicBoolean();
+        var request = new CompletableFuture<java.util.function.Consumer<Boolean>>();
+        var current = new AtomicReference<NativePortableCustody.AuthorizedRepair>();
+        var heldFuture = new CompletableFuture<SqliteRepository.HeldReservations>();
+        var witness = new NativePortableCustody.Witness() {
+            @Override public boolean matches(NativePortableCustody.Checkpoint checkpoint) {
+                return checkpoint.interruptedRepair().operation().equals(pending);
+            }
+
+            @Override public boolean recheckInterruptedRepair(NativePortableCustody.Checkpoint checkpoint) {
+                return matches(checkpoint);
+            }
+
+            @Override public NativePortableCustody.AuthorizedRepair authorizedRepair(NativePortableCustody.Checkpoint checkpoint) {
+                return matches(checkpoint) ? current.get() : null;
+            }
+
+            @Override public boolean offersRepairAuthority(NativePortableCustody.Checkpoint checkpoint, CatalogSnapshot catalog) {
+                assertTrue(matches(checkpoint));
+                assertEquals(anchors, checkpoint.interruptedRepair().capturedAnchors());
+                assertEquals(1, catalog.revision());
+                return true;
+            }
+
+            @Override public void requestRepairAuthority(NativePortableCustody.Checkpoint checkpoint, CatalogSnapshot catalog,
+                    CommitPermit retainedOwner, java.util.function.Consumer<Boolean> complete) {
+                assertTrue(installed.get());
+                assertTrue(matches(checkpoint));
+                assertEquals(1, catalog.revision());
+                retainedOwner.requireValid();
+                request.complete(complete);
+            }
+        };
+
+        var opening = SqliteRepository.openNativePortable(file, 8, heldFuture::complete, witness);
+        var held = get(heldFuture);
+        assertTrue(held.repairAuthorityPending());
+        assertTrue(held.cells().contains(new Cell(WORLD, 4, 70, 4)));
+        assertFalse(opening.isDone());
+        var guardCallback = new AtomicReference<Runnable>();
+        var published = CompletableFuture.completedFuture(scenario != DeferredRepairCase.GUARDED_REFUSAL);
+        var installation = published.thenAcceptAsync(success -> {
+            installed.set(success);
+            held.confirmGuardInstallation(success);
+        }, guardCallback::set);
+        assertTrue(published.isDone());
+        assertFalse(installation.isDone());
+        assertFalse(request.isDone());
+        var competingOpen = SqliteRepository.openNativePortable(file, 8, null, witness);
+        assertThrows(ExecutionException.class, () -> get(competingOpen));
+        assertArrayEquals(bytes, Files.readAllBytes(file));
+
+        if (scenario == DeferredRepairCase.CLOSED) {
+            get(held.closeAsync());
+            assertThrows(ExecutionException.class, () -> get(opening));
+            assertArrayEquals(bytes, Files.readAllBytes(file));
+            return;
+        }
+
+        var authorization = new NativePortableCustody.AuthorizedRepair(1,
+                new SaveEvidence(pending.intent().id(), 3, PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT),
+                new CoverageProof(Coverage.MATCHED_COMPLETE, "retained-anchored-repair"), permit(), anchors);
+        current.set(authorization);
+        guardCallback.get().run();
+        get(installation);
+        if (scenario != DeferredRepairCase.GUARDED_REFUSAL) {
+            var finish = get(request);
+            if (scenario == DeferredRepairCase.REVOKED) authorization.permit().revoke();
+            finish.accept(true);
+        }
+
+        if (scenario != DeferredRepairCase.ACCEPT) {
+            var failure = assertThrows(ExecutionException.class, () -> get(opening));
+            assertEquals(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED,
+                    assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
+            assertArrayEquals(bytes, Files.readAllBytes(file));
+            if (scenario == DeferredRepairCase.GUARDED_REFUSAL) assertFalse(request.isDone());
+            get(held.closeAsync());
+            return;
+        }
+
+        var resumed = get(opening);
+        try {
+            assertEquals(Phase.COMPLETE, get(resumed.operation(pending.intent().id())).orElseThrow().phase());
+            assertEquals(PaymentPhase.COMMITTED, get(resumed.escrow(pending.intent().id())).orElseThrow().payment());
+            assertEquals(pending.intent().after(), get(resumed.tower(pending.intent().towerId())).orElseThrow().state());
+        } finally {
+            get(resumed.closeAsync());
+        }
+        get(open(file, checkpoint->checkpoint.interruptedRepair()==null
+                &&checkpoint.tower().state().equals(pending.intent().after())).closeAsync());
+    }
+
     private static NativePortableCustody.Witness authorizedRepairWitness(Operation pending,
             Supplier<NativePortableCustody.AuthorizedRepair> authorization) {
         return new NativePortableCustody.Witness() {

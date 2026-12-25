@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -220,6 +221,17 @@ public final class NativePortableCustody {
          * Revoke the permit before losing coverage, changing authorization or releasing a fence.
          */
         default AuthorizedRepair authorizedRepair(Checkpoint checkpoint) throws Exception { return null; }
+
+        /** A read-only capability check. It must not admit a player or open an authority route. */
+        default boolean offersRepairAuthority(Checkpoint checkpoint, CatalogSnapshot catalog) { return false; }
+
+        /**
+         * Called for the exact held repair after guards are installed. Signal true to request
+         * the usual exact recheck, or false to leave the startup hold. The signal conveys no
+         * authority. The retained owner permit is revoked if the hold closes.
+         */
+        default void requestRepairAuthority(Checkpoint checkpoint, CatalogSnapshot catalog, CommitPermit retainedOwner,
+                Consumer<Boolean> complete) { complete.accept(false); }
 
         default boolean recheckInterruptedPlacement(Checkpoint checkpoint) throws Exception { return false; }
 
