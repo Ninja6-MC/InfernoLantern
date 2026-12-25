@@ -30,7 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -222,14 +222,16 @@ public final class NativePortableCustody {
          */
         default AuthorizedRepair authorizedRepair(Checkpoint checkpoint) throws Exception { return null; }
 
+        /** A read-only capability check. It must not admit a player or open an authority route. */
+        default boolean offersRepairAuthority(Checkpoint checkpoint, CatalogSnapshot catalog) { return false; }
+
         /**
-         * An optional owner-side ingress for the exact held repair. It may request a current
-         * actor only after guard installation succeeds. Resolve true to request the usual exact
-         * recheck, or false to leave the startup hold. The signal conveys no authority. The
-         * retained owner permit is revoked when the guard publication fails or the hold closes.
+         * Called for the exact held repair after guards are installed. Signal true to request
+         * the usual exact recheck, or false to leave the startup hold. The signal conveys no
+         * authority. The retained owner permit is revoked if the hold closes.
          */
-        default CompletableFuture<Boolean> awaitRepairAuthority(Checkpoint checkpoint, CatalogSnapshot catalog,
-                CompletableFuture<Boolean> guardsInstalled, CommitPermit retainedOwner) { return null; }
+        default void requestRepairAuthority(Checkpoint checkpoint, CatalogSnapshot catalog, CommitPermit retainedOwner,
+                Consumer<Boolean> complete) { complete.accept(false); }
 
         default boolean recheckInterruptedPlacement(Checkpoint checkpoint) throws Exception { return false; }
 

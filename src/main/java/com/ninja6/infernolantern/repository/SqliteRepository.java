@@ -83,7 +83,6 @@ public final class SqliteRepository {
     private record StartupRecovery(NativePortableCustody.Match custody, NativePortableCustody.AuthorizedRepair repair,
                                    CommitPermit retainedOwner) {}
     private record DeferredRepair(NativePortableCustody.Match custody, CatalogSnapshot catalog) {}
-    private record DeferredAuthority(HeldReservations reservations, CompletableFuture<Boolean> signal) {}
     private record StartupInspection(ExistingHold hold, StartupRecovery recovery, DeferredRepair deferredRepair) {}
     private record Job<T>(Callable<T> action, CompletableFuture<T> future) {
         void run() { try { future.complete(action.call()); } catch(Throwable e) { future.completeExceptionally(e); if(e instanceof Error error)throw error; } }
@@ -149,13 +148,12 @@ public final class SqliteRepository {
                     if(hold!=null){
                         if(hold.cells()!=null&&!NativeStoreFiles.inspectExisting(file,nativeOwner))
                             throw new IOException("Native database changed during reservation inspection");
-                        var deferred=offerRepairAuthority(hold,inspected.deferredRepair());
-                        if(deferred==null){
+                        deferredReservations=offerRepairAuthority(hold,inspected.deferredRepair());
+                        if(deferredReservations==null){
                             retainStartupHold(hold);
                             return;
                         }
-                        deferredReservations=deferred.reservations();
-                        recovery=awaitRepairAuthority(file,inspected.deferredRepair(),deferred);
+                        recovery=awaitRepairAuthority(file,inspected.deferredRepair(),deferredReservations);
                         if(recovery==null){
                             finishDeferredHold(hold.failure(),deferredReservations);
                             return;
@@ -230,30 +228,30 @@ public final class SqliteRepository {
         if(!hold.cells().isEmpty())reservations.release.join();
     }
 
-    private DeferredAuthority offerRepairAuthority(ExistingHold hold,DeferredRepair repair){
+    private HeldReservations offerRepairAuthority(ExistingHold hold,DeferredRepair repair){
         if(repair==null||hold.cells()==null||hold.cells().isEmpty())return null;
-        var reservations=new HeldReservations(hold.cells(),closed,true);
-        CompletableFuture<Boolean> signal;
         try {
-            signal=portableWitness.awaitRepairAuthority(repair.custody().checkpoint(),repair.catalog(),
-                    reservations.guarded.copy(),reservations.retainedOwner);
+            if(!portableWitness.offersRepairAuthority(repair.custody().checkpoint(),repair.catalog()))return null;
         } catch(RuntimeException unavailable) {
             return null;
         }
-        if(signal==null)return null;
-        var guardedSignal=signal.thenApply(allowed->Boolean.TRUE.equals(allowed)
-                &&Boolean.TRUE.equals(reservations.guarded.getNow(false)));
+        var reservations=new HeldReservations(hold.cells(),closed,true);
         onHeld.accept(reservations);
-        return new DeferredAuthority(reservations,guardedSignal);
+        return reservations;
     }
 
-    private StartupRecovery awaitRepairAuthority(Path file,DeferredRepair repair,DeferredAuthority authority){
-        var reservations=authority.reservations();
+    private StartupRecovery awaitRepairAuthority(Path file,DeferredRepair repair,HeldReservations reservations){
         try {
             CompletableFuture.anyOf(reservations.guarded,reservations.release).join();
             if(reservations.release.isDone()||!Boolean.TRUE.equals(reservations.guarded.getNow(false)))return null;
-            CompletableFuture.anyOf(authority.signal(),reservations.release).join();
-            if(reservations.release.isDone()||!Boolean.TRUE.equals(authority.signal().getNow(false)))return null;
+            reservations.retainedOwner.requireValid();
+            // Allocate the one-shot signal only after guard installation. An earlier result
+            // or delayed future callback cannot supply this attempt's completion.
+            var signal=new CompletableFuture<Boolean>();
+            portableWitness.requestRepairAuthority(repair.custody().checkpoint(),repair.catalog(),
+                    reservations.retainedOwner,signal::complete);
+            CompletableFuture.anyOf(signal,reservations.release).join();
+            if(reservations.release.isDone()||!Boolean.TRUE.equals(signal.getNow(false)))return null;
             try(var inspection=PrivateSqlite.inspectNative(file)){
                 connection=inspection;
                 if(!repair.custody().recheck(inspection,portableWitness)||!repair.catalog().equals(loadCatalog()))return null;

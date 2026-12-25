@@ -2319,7 +2319,7 @@ class NativePortableCustodyTest {
                 .closeAsync());
     }
 
-    private enum DeferredRepairCase { ACCEPT, EARLY_SIGNAL, REVOKED, CLOSED }
+    private enum DeferredRepairCase { ACCEPT, GUARDED_REFUSAL, REVOKED, CLOSED }
 
     @ParameterizedTest
     @EnumSource(DeferredRepairCase.class)
@@ -2345,8 +2345,8 @@ class NativePortableCustodyTest {
         }
 
         byte[] bytes = Files.readAllBytes(file);
-        var guard = new AtomicReference<CompletableFuture<Boolean>>();
-        var pendingAuthority = new CompletableFuture<Boolean>();
+        var installed = new AtomicBoolean();
+        var request = new CompletableFuture<java.util.function.Consumer<Boolean>>();
         var current = new AtomicReference<NativePortableCustody.AuthorizedRepair>();
         var heldFuture = new CompletableFuture<SqliteRepository.HeldReservations>();
         var witness = new NativePortableCustody.Witness() {
@@ -2362,13 +2362,20 @@ class NativePortableCustodyTest {
                 return matches(checkpoint) ? current.get() : null;
             }
 
-            @Override public CompletableFuture<Boolean> awaitRepairAuthority(NativePortableCustody.Checkpoint checkpoint,
-                    CatalogSnapshot catalog, CompletableFuture<Boolean> guardsInstalled, CommitPermit retainedOwner) {
+            @Override public boolean offersRepairAuthority(NativePortableCustody.Checkpoint checkpoint, CatalogSnapshot catalog) {
                 assertTrue(matches(checkpoint));
                 assertEquals(anchors, checkpoint.interruptedRepair().capturedAnchors());
                 assertEquals(1, catalog.revision());
-                guard.set(guardsInstalled);
-                return pendingAuthority;
+                return true;
+            }
+
+            @Override public void requestRepairAuthority(NativePortableCustody.Checkpoint checkpoint, CatalogSnapshot catalog,
+                    CommitPermit retainedOwner, java.util.function.Consumer<Boolean> complete) {
+                assertTrue(installed.get());
+                assertTrue(matches(checkpoint));
+                assertEquals(1, catalog.revision());
+                retainedOwner.requireValid();
+                request.complete(complete);
             }
         };
 
@@ -2377,7 +2384,15 @@ class NativePortableCustodyTest {
         assertTrue(held.repairAuthorityPending());
         assertTrue(held.cells().contains(new Cell(WORLD, 4, 70, 4)));
         assertFalse(opening.isDone());
-        assertFalse(guard.get().isDone());
+        var guardCallback = new AtomicReference<Runnable>();
+        var published = CompletableFuture.completedFuture(scenario != DeferredRepairCase.GUARDED_REFUSAL);
+        var installation = published.thenAcceptAsync(success -> {
+            installed.set(success);
+            held.confirmGuardInstallation(success);
+        }, guardCallback::set);
+        assertTrue(published.isDone());
+        assertFalse(installation.isDone());
+        assertFalse(request.isDone());
         var competingOpen = SqliteRepository.openNativePortable(file, 8, null, witness);
         assertThrows(ExecutionException.class, () -> get(competingOpen));
         assertArrayEquals(bytes, Files.readAllBytes(file));
@@ -2393,17 +2408,20 @@ class NativePortableCustodyTest {
                 new SaveEvidence(pending.intent().id(), 3, PAYMENT, SaveStage.DEBIT, REPAIR_DEBIT),
                 new CoverageProof(Coverage.MATCHED_COMPLETE, "retained-anchored-repair"), permit(), anchors);
         current.set(authorization);
-        if (scenario == DeferredRepairCase.EARLY_SIGNAL) pendingAuthority.complete(true);
-        held.confirmGuardInstallation(true);
-        assertTrue(get(guard.get()));
-        if (scenario == DeferredRepairCase.REVOKED) authorization.permit().revoke();
-        pendingAuthority.complete(true);
+        guardCallback.get().run();
+        get(installation);
+        if (scenario != DeferredRepairCase.GUARDED_REFUSAL) {
+            var finish = get(request);
+            if (scenario == DeferredRepairCase.REVOKED) authorization.permit().revoke();
+            finish.accept(true);
+        }
 
         if (scenario != DeferredRepairCase.ACCEPT) {
             var failure = assertThrows(ExecutionException.class, () -> get(opening));
             assertEquals(NativeStartupHold.Reason.REPAIR_REMAINDER_MATCHED,
                     assertInstanceOf(NativeStartupHold.class, failure.getCause()).reason());
             assertArrayEquals(bytes, Files.readAllBytes(file));
+            if (scenario == DeferredRepairCase.GUARDED_REFUSAL) assertFalse(request.isDone());
             get(held.closeAsync());
             return;
         }
