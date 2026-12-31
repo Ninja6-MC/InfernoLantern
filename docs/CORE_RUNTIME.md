@@ -208,8 +208,12 @@ Clean restart admission covers settled compact or expanded placement, a
 settled structure-break, blast or expanded recovery drop, and verified portable
 custody. An independently acknowledged initial award may move before its first
 placement. Stock startup uses its durable delivery receipt and does not require
-the original player slot. Later portable custody after pickup or a compensated
-placement still requires its exact recorded slot on stock Paper. For a placed
+the original player slot. After a pickup, Paper requests a player save and
+independently checks the exact destination slot and item. Once that pickup's
+save receipt is recorded, the same generation may move while restart still
+checks the restored terrain and absence of old drops and visuals. Older
+pickups, unconfirmed saves and later compensated placements still require
+the exact recorded slot on stock Paper. For a placed
 lantern, startup checks the
 reservations, recorded footprint and exact saved visual and helmet. The placer’s saved inventory must have no copy of that lantern. The
 startup uses the saved catalog configuration and rechecks the placed evidence

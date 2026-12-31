@@ -187,7 +187,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         UUID holder = checkpoint.holder();
         UUID actor = recoveryActor(checkpoint);
         if (actor == null) actor = holder;
-        fencedPlayers = usesConfirmedAwardHandoff(checkpoint) ? Set.of()
+        fencedPlayers = usesConfirmedPortableHandoff(checkpoint) ? Set.of()
                 : holder.equals(actor) ? Set.of(holder) : Set.of(holder, actor);
         Expected expected = awaitOwner(() -> inspect(checkpoint));
         if (closed || expected == null) return false;
@@ -222,7 +222,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
         for (var checkpoint : checkpoints) {
             UUID actor = recoveryActor(checkpoint);
             if (actor != null) holders.add(actor);
-            if (!usesConfirmedAwardHandoff(checkpoint)) holders.add(checkpoint.holder());
+            if (!usesConfirmedPortableHandoff(checkpoint)) holders.add(checkpoint.holder());
             if (checkpoint.placed() != null) {
                 var tower = checkpoint.tower().state();
                 for (var component : tower.components()) {
@@ -268,8 +268,8 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
                 && checkpoint.placed() == null && checkpoint.dropped() == null && checkpoint.interruptedPlacement() == null;
     }
 
-    private boolean usesConfirmedAwardHandoff(NativePortableCustody.Checkpoint checkpoint) {
-        return portableProvider.isEmpty() && checkpoint.confirmedInitialAward();
+    private boolean usesConfirmedPortableHandoff(NativePortableCustody.Checkpoint checkpoint) {
+        return portableProvider.isEmpty() && (checkpoint.confirmedInitialAward() || checkpoint.confirmedPickup());
     }
 
     private static PaperPortableAwardProvider.Expected portableAward(NativePortableCustody.Checkpoint checkpoint,
@@ -396,7 +396,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     private boolean matchesSaves(NativePortableCustody.Checkpoint checkpoint, Expected expected) {
         if (checkpoint.placed() == null && checkpoint.dropped() == null) {
-            return usesConfirmedAwardHandoff(checkpoint)
+            return usesConfirmedPortableHandoff(checkpoint)
                     || PaperAwardSaveWitness.matchesSavedSlot(expected.holderFile(), checkpoint.holder(),
                     checkpoint.slot(), expected.item());
         }
@@ -885,7 +885,7 @@ public final class PaperPortableStartup implements NativePortableCustody.Witness
 
     @Override
     public boolean requiresRecordedPortableSlot(NativePortableCustody.Checkpoint checkpoint) {
-        return !needsPortableProvider(checkpoint) && !usesConfirmedAwardHandoff(checkpoint);
+        return !needsPortableProvider(checkpoint) && !usesConfirmedPortableHandoff(checkpoint);
     }
 
     @Override public boolean hasAdditionalCustody() { return portableLease != null; }

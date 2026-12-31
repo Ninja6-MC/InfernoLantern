@@ -74,6 +74,7 @@ public final class NativePortableCustody {
     static final String PICKUP_INTENT = "Native pickup recorded before effect admission";
     static final String PICKUP_ARMED = "Native pickup effects admitted";
     static final String PICKUP_EFFECTS_APPLIED = "Native pickup effects verified by the owner";
+    static final String SAVED_PICKUP = "Native pickup saved sha256=";
     static final String PICKUP_COMPLETE = "Native pickup committed after verified effects";
     static final String PICKUP_ROLLBACK = "Startup verified the original drop and empty pickup destination";
     private static final String ITEM_LOSS = "item-loss";
@@ -161,6 +162,15 @@ public final class NativePortableCustody {
 
         boolean interrupted() {
             return interruptedPickup != null || interruptedRepair != null || interruptedPlacement != null;
+        }
+
+        /** An exact saved handoff is valid only until the next physical placement attempt. */
+        public boolean confirmedPickup() {
+            if (cycles.isEmpty() || tower.state().tower().form() != Form.PORTABLE || interrupted()) return false;
+            Operation pickup = cycles.getLast().pickup();
+            return pickup.rowVersion() == 4 && pickup.evidence().matches(SAVED_PICKUP + "[0-9a-f]{64}")
+                    && pickup.intent().after().tower().generation() == tower.state().tower().generation()
+                    && rollbacks.stream().noneMatch(op -> op.intent().expectedRowVersion() > pickup.intent().expectedRowVersion());
         }
 
         public boolean retrieved() {
@@ -1619,6 +1629,7 @@ public final class NativePortableCustody {
                     require((noWrite || pickupRollback || index + rollbacks.size() < MAX_PHYSICAL_HISTORY)
                             && kind.equals(rows.getObject("kind"))
                             && tower.state().tower().id().equals(uuid(rows, "tower_id")));
+                    boolean savedPickup = ITEM_PICKUP.equals(kind) && receiptVersion == 4 && !pickupRollback;
                     boolean armedPickupReceipt = ITEM_PICKUP.equals(kind) && receiptVersion == 3 && !pickupRollback;
                     if (pickupRollback || pickupIntent) {
                         require(receiptVersion == (pickupIntent ? 0 : 2));
@@ -1628,7 +1639,7 @@ public final class NativePortableCustody {
                                         && (receiptVersion == 2 || receiptVersion == 3 || receiptVersion == 4));
                     } else {
                         require("COMPLETE".equals(rows.getObject("phase"))
-                                && (armedPickupReceipt || (index == 0 ? receiptVersion == 3 || receiptVersion == 4
+                                && (savedPickup || armedPickupReceipt || (index == 0 ? receiptVersion == 3 || receiptVersion == 4
                                             : receiptVersion == 2 || "structure-place".equals(kind) && receiptVersion == 3)));
                     }
                     var op = readOperation(connection, rows, index == 0 ? 1 : 2, expectedVersion);
@@ -1650,6 +1661,10 @@ public final class NativePortableCustody {
                     } else if (rolledBack) {
                         rollbacks.add(op);
                     } else {
+                        if (savedPickup) {
+                            require(op.evidence().matches(SAVED_PICKUP + "[0-9a-f]{64}"));
+                            verifyPickupAttempt(op, op.evidence());
+                        }
                         if (armedPickupReceipt) verifyPickupAttempt(op, PICKUP_COMPLETE);
                         operations.add(op);
                         if ("structure-place".equals(kind)) {
