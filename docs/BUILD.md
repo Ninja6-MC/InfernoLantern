@@ -2,7 +2,9 @@
 
 The build targets Java 25 and the exact Paper API `26.3.build.249-stable`, as selected in the [interface and test-target decision](INTERFACES_AND_TEST_TARGETS.md). Java 25 is a maintainer-approved repository baseline because Paper 26.3 requires it; the inherited contribution guidance's Java 21 baseline does not describe this repository. Gradle 9.9.1 is pinned through the checked-in wrapper with a distribution SHA-256. Java 25 must be installed locally; the build does not silently download a toolchain. Python 3 and Git are also required for build-contract verification and version selection. `PYTHON` can select another Python 3 executable.
 
-Run `./gradlew clean build` (`gradlew.bat clean build` on Windows). The build compiles the minimal plugin entry point, expands `plugin.yml`, runs the build-tool contract tests and verifies the actual JAR in `build/libs`. `./gradlew test` runs the Python contract suite through its `buildToolTests` prerequisite; there is no gameplay code or Java unit-test suite yet. The plugin deliberately registers no commands, permissions, listeners or gameplay systems in this scaffold. The selected future interface remains in the decision record. A successful compile/package check does not establish server or crossplay compatibility.
+Run `./gradlew clean build` (`gradlew.bat clean build` on Windows). The build runs Java and Python tests and verifies the packaged plugin in
+`build/libs`. Use the [operator guide](OPERATOR_GUIDE.md) to configure a test server.
+A successful build alone cannot establish server or crossplay compatibility.
 
 ## Source versions and artifacts
 

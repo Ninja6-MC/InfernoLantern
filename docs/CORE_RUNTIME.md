@@ -254,8 +254,8 @@ remain fenced until the runtime can prove their exact outcome. The compact runti
 when the original drop and empty destination are still independently verified.
 It can also release an unarmed repair reservation after verifying the source
 checkpoint and placed custody. A [matching saved repair remainder](RECONCILIATION.md#native-repair-recovery-matrix)
-is diagnostic only on stock Paper. The runtime keeps that repair on hold for
-review. The native startup writer can settle one observed debit when a trusted
+alone is diagnostic. See [held repair recovery](OPERATOR_GUIDE.md#if-startup-holds-a-repair-or-store)
+for the additional saved evidence and authenticated contributor checks. The native startup writer can settle one observed debit when a trusted
 witness retains complete matched save coverage and current authorization for
 that exact repair through the commit. It rechecks the proof, reservations, and
 repair policy before committing escrow and HP together. On the pinned Paper
@@ -289,8 +289,8 @@ light write remains on hold for recovery evidence.
 | --- | --- |
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
 | Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
-| Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. Combat and further piston integration remain pending. Blasts use [stock Paper block evidence or the configured exact provider](BLAST_TRANSACTIONS.md). |
-| Repair, health view and campaign awards | One Java campaign award and witnessed compact or expanded repair are available. Payment requires an exclusive slot lease. Live provider and client acceptance remain pending. |
+| Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. See [ordinary zombie combat](ZOMBIE_COMBAT.md) and [piston handling](FLUID_POLICIES.md) for their native checks and limits. Blasts use [stock Paper block evidence or the configured exact provider](BLAST_TRANSACTIONS.md). |
+| Repair, health view and campaign awards | Java campaigns support [multiple recipients and quantities](CAMPAIGN_AWARDS.md#schema-and-runtime-boundary). Compact and expanded repair support witnessed payment. Payment requires an exclusive slot lease. Live provider and client acceptance remain pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
 
