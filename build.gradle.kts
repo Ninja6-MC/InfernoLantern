@@ -192,3 +192,15 @@ tasks.register<Exec>("itemAcceptanceKit") {
         tasks.jar.get().archiveFile.get().asFile.absolutePath, "--helper",
         itemAcceptanceJar.get().archiveFile.get().asFile.absolutePath)
 }
+
+val loadProbe = sourceSets.create("loadProbe") {
+    compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
+}
+tasks.register<Jar>("loadProbeJar") {
+    group = "verification"
+    description = "Builds the separate opt-in Paper load fixture."
+    destinationDirectory.set(layout.buildDirectory.dir("load-probe"))
+    archiveBaseName.set("InfernoLanternLoadProbe")
+    from(loadProbe.output)
+}
+tasks.check { dependsOn(tasks.named(loadProbe.classesTaskName)) }
