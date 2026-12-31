@@ -3312,6 +3312,55 @@ class NativePortableCustodyTest {
         }
     }
 
+    @Test void savedPickupCanMoveWithoutDroppingItsWorldHistory() throws Exception {
+        var file = directory.resolve("pickup-handoff.db");
+        var position = new Position(WORLD, 4, 70, 4, "north");
+        var repo = open(file, checkpoint -> fail("An empty store has no native custody"));
+        UUID tower;
+        try {
+            var drop = createGround(repo, position);
+            tower = drop.tower();
+            var intent = pickupIntent(repo, drop.tower(), position, GROUND, ACTOR, 4);
+            var armed = get(repo.armNativePickupEffects(get(repo.beginIntent(intent))));
+            var applied = get(repo.advanceOperation(intent.id(), armed.rowVersion(), Phase.INTENT,
+                    Phase.EFFECTS_APPLIED, "Effect verified"));
+            get(repo.completeOperation(intent.id(), applied.rowVersion(), "Effect completed"));
+            String hash = "a".repeat(64);
+            assertThrows(ExecutionException.class, () -> get(repo.acknowledgePickupSave(intent.id(), ACTOR, 5, hash)));
+            get(repo.acknowledgePickupSave(intent.id(), ACTOR, 4, hash));
+            assertThrows(ExecutionException.class, () -> get(repo.acknowledgePickupSave(intent.id(), ACTOR, 4, hash)));
+        } finally {
+            get(repo.closeAsync());
+        }
+        var reopened = open(file, checkpoint -> {
+            assertTrue(checkpoint.confirmedPickup());
+            assertEquals(1, checkpoint.cycles().size());
+            return true;
+        });
+        UUID recipient = UUID.randomUUID();
+        try {
+            var target = new Position(WORLD, 7, 70, 4, "north");
+            var placement = nativePlacementIntent(reopened, tower, target, GROUND, recipient, 2);
+            var stale = nativePlacementIntent(reopened, tower, target, GROUND, ACTOR, 4);
+            completeNativeStructure(reopened, placement);
+            assertThrows(ExecutionException.class, () -> get(reopened.beginStructureIntent(stale, 1)));
+        } finally {
+            get(reopened.closeAsync());
+        }
+        var placed = open(file, checkpoint -> {
+            assertFalse(checkpoint.confirmedPickup());
+            assertEquals(recipient, checkpoint.holder());
+            assertEquals(2, checkpoint.slot());
+            assertNotNull(checkpoint.placed());
+            return true;
+        });
+        get(placed.closeAsync());
+        try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+            assertEquals(1, sql.executeUpdate("UPDATE operations SET evidence='invalid' WHERE kind='item-pickup'"));
+        }
+        assertPreservedHold(file, checkpoint -> fail("Malformed save receipt must not authorize a handoff"));
+    }
+
     @Test void completedLegacyAndArmedPickupsRetainPortableRestartAdmission() throws Exception {
         for (boolean legacy : List.of(false, true)) {
             var file = directory.resolve("pickup-completed-" + legacy + ".db");
@@ -3334,6 +3383,7 @@ class NativePortableCustodyTest {
             var reopened = open(file, checkpoint -> {
                 assertEquals(Form.PORTABLE, checkpoint.tower().state().tower().form());
                 assertEquals(drop.tower(), checkpoint.tower().state().tower().id());
+                assertFalse(checkpoint.confirmedPickup());
                 assertEquals(legacy ? 2 : 3, checkpoint.cycles().getFirst().pickup().rowVersion());
                 return true;
             });

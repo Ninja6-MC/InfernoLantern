@@ -874,6 +874,26 @@ public final class SqliteRepository {
         }));
     }
 
+    /** Record a witnessed player save only while the completed pickup still owns this generation. */
+    public CompletableFuture<Void> acknowledgePickupSave(UUID id, UUID actor, int slot, String sha256) {
+        return submit(() -> transaction(() -> {
+            Operation op = loadOperation(id);
+            require(op != null && nativePickup(op.intent().kind()) && op.phase() == Phase.COMPLETE
+                    && op.rowVersion() == 3 && NativePortableCustody.PICKUP_COMPLETE.equals(op.evidence())
+                    && sha256.matches("[0-9a-f]{64}"), "Pickup receipt changed");
+            var destination = RecoveryEnvelope.decode(op.intent().effects())
+                    .orElseThrow().inventory();
+            require(destination != null && actor.equals(destination.actor()) && destination.slot() == slot,
+                    "Pickup destination changed");
+            var tower = ownedTower(op.intent().towerId(), next(next(op.intent().expectedRowVersion())), null);
+            require(tower.state().equals(op.intent().after()), "Pickup custody changed");
+            require(update("UPDATE operations SET row_version=4,evidence=? WHERE id=? AND row_version=3 AND phase=?",
+                    NativePortableCustody.SAVED_PICKUP + sha256, id, Phase.COMPLETE.name()) == 1,
+                    "Pickup save receipt changed");
+            return null;
+        }));
+    }
+
     private boolean nativePickup(String kind){return requiresPickupEffectFence()&&NativePortableCustody.ITEM_PICKUP.equals(kind);}
 
     public CompletableFuture<Operation> beginCatalogIntent(Intent intent,long catalogRevision){if(catalogRevision<0)throw new IllegalArgumentException("Catalog revision");return beginIntent(intent,false,catalogRevision,false);}

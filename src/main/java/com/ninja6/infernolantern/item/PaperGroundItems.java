@@ -1,5 +1,6 @@
 package com.ninja6.infernolantern.item;
 
+import com.ninja6.infernolantern.award.PaperAwardSaveWitness;
 import com.ninja6.infernolantern.repository.*;
 import com.ninja6.infernolantern.repository.NativePortableCustody.GroundLossPolicy;
 import com.ninja6.infernolantern.scheduling.WorldScheduler;
@@ -17,6 +18,8 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import static com.ninja6.infernolantern.repository.RepositoryRecords.*;
 
@@ -35,6 +38,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     private final Map<UUID, PendingDamage> damageReads = new HashMap<>();
     private final ArrayDeque<UUID> physics = new ArrayDeque<>();
     private final Set<UUID> known = new HashSet<>();
+    private final Executor saveReader;
     private final BukkitTask pulse;
     private boolean closed;
     public PaperGroundItems(JavaPlugin plugin, SqliteRepository repository, ItemLifecycle lifecycle, WorldScheduler scheduler,
@@ -44,6 +48,11 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
     /** When registration is deferred, the native interaction router owns the use guard. */
     public PaperGroundItems(JavaPlugin plugin, SqliteRepository repository, ItemLifecycle lifecycle, WorldScheduler scheduler,
                             Function<String, GroundPolicy> policies, boolean registerListener) {
+        this(plugin, repository, lifecycle, scheduler, policies, registerListener, null);
+    }
+    public PaperGroundItems(JavaPlugin plugin, SqliteRepository repository, ItemLifecycle lifecycle, WorldScheduler scheduler,
+                            Function<String, GroundPolicy> policies, boolean registerListener, Executor saveReader) {
+        this.saveReader = saveReader;
         this.plugin = Objects.requireNonNull(plugin); this.lifecycle = Objects.requireNonNull(lifecycle);
         this.repository = Objects.requireNonNull(repository);
         this.scheduler = Objects.requireNonNull(scheduler); this.policies = Objects.requireNonNull(policies);
@@ -275,6 +284,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
         ItemToken token = parsed.get();
         var request = new ItemLifecycle.Request(operation, ItemLifecycle.Action.PICKUP, token, 1, entityId, anchor(item), null,
                 evidence("pickup", player.getUniqueId(), session, slot, bytes));
+        var delivered = new AtomicReference<ResourceBytes>();
         lifecycle.execute(request, checked(claim -> {
             // Recheck external providers at the effect boundary without allowing vanilla mutation.
             if (!sameSession(player, session) || !item.isValid() || !exact(item.getItemStack(), bytes)
@@ -283,6 +293,7 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
             if (!providerAllowsPickup(player, item, PickupValidationContext.Stage.EFFECT) || !item.isValid() || !exact(item.getItemStack(), bytes)
                     || player.getInventory().getItem(slot) != null || !sameSession(player, session)) return false;
             ItemStack portable = identity.create(item.getItemStack(), claim.resultingToken(), policy(token));
+            delivered.set(new ResourceBytes(portable.serializeAsBytes()));
             player.getInventory().setItem(slot, portable);
             removeOwned(item);
             return exact(player.getInventory().getItem(slot), portable.serializeAsBytes()) && !item.isValid();
@@ -290,9 +301,36 @@ public final class PaperGroundItems implements Listener, AutoCloseable {
                 && identity.read(player.getInventory().getItem(slot)).filter(claim.resultingToken()::equals).isPresent())).thenAccept(result -> scheduler.supply(request.anchor(), () -> {
             busy.remove(entityId);
             if (result.outcome() != ItemLifecycle.Outcome.COMMITTED && sameSession(player, session)) privateRejection(player);
+            if (result.outcome() == ItemLifecycle.Outcome.COMMITTED && saveReader != null && delivered.get() != null)
+                witnessPickup(request, player, session, slot, delivered.get());
             return true;
         }));
     }
+    // A failed observation retains the ordinary exact-slot restart requirement. Never replay the pickup.
+    private void witnessPickup(ItemLifecycle.Request request, Player player, UUID session, int slot, ResourceBytes expected) {
+        if (!sameSession(player, session) || !exact(player.getInventory().getItem(slot), expected.copy())) return;
+        UUID actor = player.getUniqueId();
+        UUID world = player.getWorld().getUID();
+        var file = PaperAwardSaveWitness.playerDataFile(plugin.getServer(), actor).orElse(null);
+        if (file == null) return;
+        try {
+            player.saveData();
+            CompletableFuture.supplyAsync(() -> PaperAwardSaveWitness.syncPortablePlacementSlot(file, actor, slot, expected),
+                    saveReader).thenCompose(saved -> scheduler.supply(request.anchor(), () -> {
+                if (saved.isEmpty() || !world.equals(saved.get().world()) || !sameSession(player, session)
+                        || !world.equals(player.getWorld().getUID())
+                        || !exact(player.getInventory().getItem(slot), expected.copy()))
+                    return CompletableFuture.<Void>completedFuture(null);
+                return repository.acknowledgePickupSave(request.operation(), actor, slot, saved.get().sha256());
+            })).thenCompose(Function.identity()).exceptionally(failure -> {
+                plugin.getLogger().fine("Pickup save unconfirmed; retaining recorded-slot recovery.");
+                return null;
+            });
+        } catch (RuntimeException unavailable) {
+            plugin.getLogger().fine("Pickup save unavailable; retaining recorded-slot recovery.");
+        }
+    }
+
     private EntityPickupItemEvent validationPickup;
     private boolean providerAllowsPickup(Player player, Item item, PickupValidationContext.Stage stage) {
         EntityPickupItemEvent check = new EntityPickupItemEvent(player, item, 0);
