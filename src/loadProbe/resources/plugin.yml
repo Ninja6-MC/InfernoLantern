@@ -1,0 +1,6 @@
+name: InfernoLanternLoadProbe
+version: '1'
+main: com.ninja6.infernolantern.load.LoadProbe
+api-version: '26.3'
+depend: [InfernoLantern]
+description: Opt-in disposable combat and SQLite workload.
