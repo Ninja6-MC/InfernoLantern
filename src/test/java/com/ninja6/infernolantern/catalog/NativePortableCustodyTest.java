@@ -2952,12 +2952,14 @@ class NativePortableCustodyTest {
     @Test void matchedVersionFiveNativeStoreMigratesWithoutReplayingPlacement() throws Exception {
         var file = directory.resolve("stock-migration.db");
         var old = open(file, checkpoint -> fail("Empty store"));
-        TowerSnapshot placed;
+        TowerSnapshot repaired;
+        Escrow escrow;
         try {
             var delivery = awardForRepair(old);
             completeNativeStructure(old, nativePlacementIntent(old, delivery.tower(),
                     new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
-            placed = get(old.tower(delivery.tower())).orElseThrow();
+            escrow = finishRepair(old, delivery.tower(), false, true);
+            repaired = get(old.tower(delivery.tower())).orElseThrow();
         } finally {
             get(old.closeAsync());
         }
@@ -2968,10 +2970,18 @@ class NativePortableCustodyTest {
         }
         var migrated = open(file, checkpoint -> checkpoint.placed() != null);
         try {
-            assertEquals(placed, get(migrated.tower(placed.state().tower().id())).orElseThrow());
+            assertEquals(repaired, get(migrated.tower(repaired.state().tower().id())).orElseThrow());
+            assertEquals(escrow, get(migrated.escrow(escrow.operation())).orElseThrow());
             assertTrue(get(migrated.stockRepairDeposit(ACTOR)).isEmpty());
         } finally {
             get(migrated.closeAsync());
+        }
+        var reopened = open(file, checkpoint -> checkpoint.placed() != null);
+        try {
+            assertEquals(repaired, get(reopened.tower(repaired.state().tower().id())).orElseThrow());
+            assertEquals(escrow, get(reopened.escrow(escrow.operation())).orElseThrow());
+        } finally {
+            get(reopened.closeAsync());
         }
     }
 
