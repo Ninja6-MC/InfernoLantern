@@ -14,6 +14,18 @@ import static org.junit.jupiter.api.Assertions.*;
 class CampaignMigrationTest {
     @TempDir Path directory;
 
+    @Test void nativeSchemaSixRetainsReleasedChecksums() {
+        var released = java.util.List.of(
+                "0764c223982d3103cea0088c05e8d877225f448b9b25f3be9bccb0b6498c8257",
+                "6b328ddb2114c183cf405b98390af56a3d1de99330e736b33816f0010185704f",
+                "01ecc9f1d6780c3d027627e1819882aa8e66f56f32d78827874ad6aba9a57508",
+                "b81762ed1b0756525fece9136f9bd5297bc22e62fb047d76a3a0d595975b87e2",
+                "0d34e184b71e1ac946e912474022ba67b07e8b147eb8fa31ce91e581ed0a96af");
+        for (int index = 0; index < released.size(); index++) {
+            assertEquals(released.get(index), Schema.checksum(index + 1));
+        }
+    }
+
     @Test void schemaFourMigratesWithoutAdoptingLegacyAward() throws Exception {
         var file=directory.resolve("schema-four.db");
         var id=UUID.randomUUID();
@@ -43,7 +55,7 @@ class CampaignMigrationTest {
             repository.closeAsync().get(10,TimeUnit.SECONDS);
         }
         try(var connection=PrivateSqlite.open(file)){
-            assertEquals(5,Schema.pragma(connection,"user_version"));
+            assertEquals(Schema.VERSION,Schema.pragma(connection,"user_version"));
         }
     }
 }

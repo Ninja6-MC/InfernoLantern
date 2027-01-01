@@ -984,6 +984,143 @@ public final class SqliteRepository {
         return loadOperation(intent.id());
     }
 
+    public CompletableFuture<Optional<StockRepairDeposit>> stockRepairDeposit(UUID contributor) {
+        return submit(() -> snapshot(() -> {
+            try (var query = statement("SELECT id FROM stock_repair_deposits WHERE contributor=?"
+                    + " AND phase IN ('DEPOSIT_PENDING','FUNDED','REFUND_PENDING','REFUND_ARMED')", contributor);
+                    var rows = query.executeQuery()) {
+                return rows.next() ? Optional.of(loadStockDeposit(uuid(rows.getString(1)))) : Optional.empty();
+            }
+        }));
+    }
+
+    public CompletableFuture<Boolean> completedStockRepairMarker(UUID contributor, String marker) {
+        if (marker == null || marker.length() > 128) return CompletableFuture.completedFuture(false);
+        String[] fields = marker.split(":", -1);
+        if (fields.length != 3) return CompletableFuture.completedFuture(false);
+        UUID id;
+        try {
+            id = UUID.fromString(fields[0]);
+        } catch (IllegalArgumentException invalid) {
+            return CompletableFuture.completedFuture(false);
+        }
+        return submit(() -> snapshot(() -> {
+            var row = loadStockDeposit(id);
+            if (row == null || !row.contributor().equals(contributor)) return false;
+            if (row.phase() == StockRepairDeposit.Phase.REFUNDED)
+                return marker.equals(row.id() + ":" + row.transfer() + ":REFUND_ARMED");
+            return (row.phase() == StockRepairDeposit.Phase.FUNDED || row.phase() == StockRepairDeposit.Phase.SPENT)
+                    && row.transfer().equals(row.id()) && marker.equals(row.id() + ":" + row.transfer() + ":DEPOSIT_PENDING");
+        }));
+    }
+
+    /** Reserve deposit custody before the owner can change the player's save. */
+    public CompletableFuture<StockRepairDeposit> beginStockRepairDeposit(UUID id, UUID contributor,
+            String resource, int quantity, ResourceBytes stack, CommitPermit permit) {
+        var pending = new StockRepairDeposit(id, contributor, resource, quantity, stack,
+                StockRepairDeposit.Phase.DEPOSIT_PENDING, id, null, null, null);
+        return submit(() -> transaction(() -> {
+            require(update("INSERT INTO stock_repair_deposits"
+                            + " (id,contributor,resource,quantity,stack,phase,transfer)"
+                            + " VALUES(?,?,?,?,?,'DEPOSIT_PENDING',?) ON CONFLICT DO NOTHING",
+                    id, contributor, resource, quantity, stack.copy(), id) == 1, "Deposit already exists");
+            if (portableWitness != null)
+                NativePortableCustody.requireFileBudget(connection, NativePortableCustody.OPTIONAL_DB_BYTES);
+            return pending;
+        }, Objects.requireNonNull(permit)));
+    }
+
+    public CompletableFuture<StockRepairDeposit> beginStockRepairRefund(StockRepairDeposit funded,
+            UUID transfer, CommitPermit permit) {
+        return submit(() -> transaction(() -> {
+            require(funded.phase() == StockRepairDeposit.Phase.FUNDED
+                    && funded.equals(loadStockDeposit(funded.id())), "Deposit is not refundable");
+            require(update("UPDATE stock_repair_deposits SET phase='REFUND_PENDING', transfer=? WHERE id=?",
+                    transfer, funded.id()) == 1, "Deposit changed");
+            return loadStockDeposit(funded.id());
+        }, Objects.requireNonNull(permit)));
+    }
+
+    public CompletableFuture<StockRepairDeposit> armStockRepairRefund(StockRepairDeposit pending, CommitPermit permit) {
+        return submit(() -> transaction(() -> {
+            require(pending.phase() == StockRepairDeposit.Phase.REFUND_PENDING
+                    && pending.equals(loadStockDeposit(pending.id())), "Refund intent changed");
+            require(update("UPDATE stock_repair_deposits SET phase='REFUND_ARMED' WHERE id=?",
+                    pending.id()) == 1, "Refund intent CAS lost");
+            return loadStockDeposit(pending.id());
+        }, Objects.requireNonNull(permit)));
+    }
+
+    /** Confirm the positive receipt, or abandon a transfer whose start the caller can exclude. */
+    public CompletableFuture<StockRepairDeposit> settleStockRepairTransfer(StockRepairDeposit pending,
+            StockRepairDeposit.TransferEvidence proof, CommitPermit permit) {
+        Objects.requireNonNull(proof);
+        return submit(() -> transaction(() -> {
+            require(pending.awaitingSave() && pending.equals(loadStockDeposit(pending.id()))
+                    && pending.contributor().equals(proof.contributor()), "Deposit transfer changed");
+            boolean applied = pending.marker().equals(proof.marker());
+            require(applied || proof.marker() == null, "Unmatched deposit transfer receipt");
+            boolean deposit = pending.phase() == StockRepairDeposit.Phase.DEPOSIT_PENDING;
+            require(deposit || applied == (pending.phase() == StockRepairDeposit.Phase.REFUND_ARMED),
+                    "Cannot infer that an armed refund had no effect");
+            String phase = deposit ? (applied ? "FUNDED" : "CANCELLED") : (applied ? "REFUNDED" : "FUNDED");
+            require(update("UPDATE stock_repair_deposits SET phase=?, deposit_save=?, refund_save=? WHERE id=?",
+                    phase, deposit ? (applied ? proof.sha256() : null) : pending.depositSave(),
+                    !deposit && applied ? proof.sha256() : null, pending.id()) == 1, "Deposit transfer CAS lost");
+            return loadStockDeposit(pending.id());
+        }, Objects.requireNonNull(permit)));
+    }
+
+    private StockRepairDeposit loadStockDeposit(UUID id) throws SQLException {
+        return readStockDeposit(connection, id);
+    }
+
+    static StockRepairDeposit readStockDeposit(Connection connection, UUID id) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT * FROM stock_repair_deposits WHERE id=?")) {
+            query.setString(1, id.toString());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return null;
+                return new StockRepairDeposit(id, uuid(row.getString("contributor")), row.getString("resource"),
+                        row.getInt("quantity"), new ResourceBytes(row.getBytes("stack")),
+                        StockRepairDeposit.Phase.valueOf(row.getString("phase")), uuid(row.getString("transfer")),
+                        row.getString("deposit_save"), row.getString("refund_save"), uuid(row.getString("spent_operation")));
+            }
+        }
+    }
+
+    /** Apply the exact quote using the deposit and commit HP in the same transaction. */
+    public CompletableFuture<Operation> spendStockRepairDeposit(StockRepairDeposit funded, TowerSnapshot expected,
+            long catalogRevision, long now, CommitPermit permit) {
+        Objects.requireNonNull(permit);
+        nonnegative(now);
+        return submit(() -> transaction(() -> {
+            Tower tower = expected.state().tower();
+            require(funded.phase() == StockRepairDeposit.Phase.FUNDED
+                    && funded.equals(loadStockDeposit(funded.id())), "Deposit is not funded");
+            require(expected.equals(ownedTower(tower.id(), expected.rowVersion(), null)) && repairable(tower, now),
+                    "Repair target or cooling changed");
+            require(loadCatalog().revision() == catalogRevision, "Catalog changed before repair");
+            Double rate = activeRepairPolicy(tower).resources().get(funded.resource());
+            require(rate != null, "Unconfigured repair resource");
+            RepairQuote quote = RepairQuote.calculate(tower.hp(), tower.maximumHp(), rate, funded.quantity()).orElse(null);
+            require(quote != null && quote.items() == funded.quantity(), "Deposit does not match the exact repair cost");
+            State after = RepairPayment.healed(expected.state(), quote.resultingHp());
+            UUID operation = UUID.randomUUID();
+            update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)", operation, tower.id(),
+                    expected.rowVersion(), tower.generation(), tower.deploymentRevision(), NativePortableCustody.DEPOSIT_REPAIR,
+                    SnapshotCodec.encode(expected.state()), SnapshotCodec.encode(after), 1,
+                    funded.id().toString(), Phase.COMPLETE.name(), NativePortableCustody.DEPOSIT_SPENT);
+            require(update("UPDATE stock_repair_deposits SET phase='SPENT', spent_operation=?"
+                            + " WHERE id=? AND phase='FUNDED'", operation, funded.id()) == 1, "Deposit spend CAS lost");
+            long version = next(expected.rowVersion());
+            invalidateObservations(tower.id());
+            writeTower(after, version, null, false, expected.rowVersion(), null);
+            if (portableWitness != null)
+                NativePortableCustody.requireFileBudget(connection, NativePortableCustody.HEALTH_DB_BYTES);
+            return loadOperation(operation);
+        }, permit));
+    }
+
     /** Admit one exact, current quote and its reserved escrow in one SQLite transaction. */
     public CompletableFuture<Operation> beginRepair(UUID id,TowerSnapshot expected,long catalogRevision,
             RepairPayment payment,long now,CommitPermit permit){

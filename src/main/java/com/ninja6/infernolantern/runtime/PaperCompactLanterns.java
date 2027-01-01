@@ -249,7 +249,7 @@ public final class PaperCompactLanterns implements Listener, AutoCloseable {
                                 })).thenCompose(result -> result);
                     }
                 },
-                new RepairService(repository, catalog, scheduler, System::currentTimeMillis, repairAnchors), paymentAvailable, slots, io);
+                new RepairService(repository, catalog, scheduler, System::currentTimeMillis, repairAnchors), paymentAvailable, slots, io, protection.isStockPaper());
     }
 
     /** Register the native interaction routes and guard marked item use. */

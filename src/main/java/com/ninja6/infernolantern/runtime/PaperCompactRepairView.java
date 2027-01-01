@@ -29,6 +29,7 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -57,6 +58,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private static final int MORE = 16;
     private static final int PREVIOUS = 19;
     private static final int PAYMENT = 22;
+    private static final int REFUND = 20;
     private static final int LIGHT_SWITCH = 11;
     private static final int DEFENCE_SWITCH = 15;
     private static final int TRANSITION = 24;
@@ -139,6 +141,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
     private final BooleanSupplier paymentAvailable;
     private final PaperRepairSlotProvider slots;
     private final Executor io;
+    private final PaperStockRepairDeposits stockDeposits;
     private final Map<UUID, Object> opening = new HashMap<>();
     private final Map<UUID, Menu> menus = new HashMap<>();
     private final Map<UUID, RepairService.Preview> confirming = new HashMap<>();
@@ -148,7 +151,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                            OverrideSessions sessions, PaperItemIdentity identity, Access access,
                            Access canTransition, Transition transition, PaymentAccess paymentAccess, Switches switches,
                            RepairService repairs, BooleanSupplier paymentAvailable,
-                           PaperRepairSlotProvider slots, Executor io) {
+                           PaperRepairSlotProvider slots, Executor io, boolean stock) {
         this.plugin = plugin;
         this.repository = repository;
         this.catalog = catalog;
@@ -163,6 +166,7 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
         this.paymentAvailable = paymentAvailable;
         this.slots = slots;
         this.io = io;
+        this.stockDeposits = stock ? new PaperStockRepairDeposits(plugin, repository, sessions, io) : null;
     }
 
     void open(Player player, UUID tower, Cell base) {
@@ -222,9 +226,14 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             owner(() -> changeSwitch(menu, action));
             return;
         }
+        if (raw == REFUND && stockDeposits != null && event.getCurrentItem() != null) {
+            menu.checking = true;
+            owner(() -> refundStockDeposit(menu.player, menu));
+            return;
+        }
         if (!menu.controls.repair()) return;
         if (raw == PAYMENT && event.getCurrentItem() != null && event.getCurrentItem().getType() == Material.EMERALD
-                && paymentAvailable.getAsBoolean() && quote(menu) != null) {
+                && (stockDeposits != null || paymentAvailable.getAsBoolean()) && quote(menu) != null) {
             menu.checking = true;
             owner(() -> beginPayment(menu));
             return;
@@ -337,6 +346,18 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             finishPayment(menu, RepairService.Outcome.REJECTED);
             return;
         }
+        if (stockDeposits != null) {
+            stockDeposits.repair(menu.player, source.slot(), source.bytes(), displayed.resource(), displayed.items(),
+                    menu.row, menu.settings.revision(), () -> stockRepairPermit(menu))
+                    .whenComplete((saved, failure) -> owner(() -> {
+                        if (current(menu)) dismiss(menu);
+                        if (menu.actor.id().equals(sessions.currentSession(menu.player))) {
+                            menu.player.sendActionBar(line(saved != null ? "Lantern repaired."
+                                    : "Repair did not complete. Use Claim repair refund to check any held deposit."));
+                        }
+                    }));
+            return;
+        }
         PaperRepairInventory.SlotLease lease = null;
         PaperRepairInventory inventory = null;
         try {
@@ -365,6 +386,34 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             else if (lease != null) lease.release();
             finishPayment(menu, RepairService.Outcome.REJECTED);
         }
+    }
+
+    private PaperStockRepairDeposits.Permission stockRepairPermit(Menu menu) {
+        if (!current(menu)) return null;
+        long now = System.currentTimeMillis();
+        var access = paymentAccess.authorize(menu.actor, menu.settings, menu.row, menu.base, menu.paymentPermit).orElse(null);
+        var authorization = access == null ? null : access.authorize(menu.row, now);
+        return authorization != null && menu.actor.actor().equals(authorization.actor())
+                && menu.actor.id().equals(authorization.session())
+                ? new PaperStockRepairDeposits.Permission(CommitPermit.allOf(authorization.permit(), menu.paymentPermit), access) : null;
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void join(PlayerJoinEvent event) {
+        if (stockDeposits != null) owner(() -> refundStockDeposit(event.getPlayer(), null));
+    }
+
+    private void refundStockDeposit(Player player, Menu menu) {
+        stockDeposits.refund(player).whenComplete((returned, failure) -> owner(() -> {
+            if (menu != null && current(menu)) {
+                menu.checking = false;
+                render(menu);
+                player.sendActionBar(line(Boolean.TRUE.equals(returned) ? "Repair deposit refunded."
+                        : "No refund was delivered. Check inventory space or retained payment evidence."));
+            } else if (Boolean.TRUE.equals(returned) && player.isConnected()) {
+                player.sendActionBar(line("Repair deposit refunded."));
+            }
+        }));
     }
 
     private void confirmPayment(Menu menu, RepairService.Preview preview, RepairService.Details displayed) {
@@ -485,6 +534,8 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
             inventory.setItem(DEFENCE_SWITCH, display(Material.SHIELD,
                     tower.defence() ? "Defence: On" : "Defence: Off", List.of("Toggle defence")));
         }
+        if (stockDeposits != null) inventory.setItem(REFUND, display(Material.CHEST, "Claim repair refund",
+                List.of("Requires an empty inventory slot.")));
         if (!menu.controls.repair()) return;
 
         var rates = rates(definition);
@@ -524,7 +575,11 @@ final class PaperCompactRepairView implements Listener, AutoCloseable {
                 ? display(Material.RED_DYE, "Offer one fewer item", List.of()) : null);
         inventory.setItem(MORE, adjustable && menu.offered < menu.selected.count()
                 ? display(Material.LIME_DYE, "Offer one more item", List.of()) : null);
-        if (!paymentAvailable.getAsBoolean()) {
+        if (stockDeposits != null) {
+            inventory.setItem(PAYMENT, details == null ? null : display(Material.EMERALD, "Deposit and repair",
+                    List.of("Deposit " + details.items() + " " + details.resource(),
+                            "Health after repair: " + number(details.resultingHp()) + " HP")));
+        } else if (!paymentAvailable.getAsBoolean()) {
             inventory.setItem(PAYMENT, display(Material.BARRIER, "Payment unavailable",
                     List.of("Your resources stay in your inventory.")));
         } else {

@@ -8,6 +8,7 @@ import com.ninja6.infernolantern.recovery.SavedNbt.NbtList;
 import com.ninja6.infernolantern.repository.CampaignDelivery;
 import com.ninja6.infernolantern.repository.CommitPermit;
 import com.ninja6.infernolantern.repository.RepositoryRecords.ResourceBytes;
+import com.ninja6.infernolantern.repository.StockRepairDeposit.TransferEvidence;
 import io.papermc.paper.ServerBuildInfo;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Server;
@@ -152,6 +153,25 @@ public final class PaperAwardSaveWitness {
             return Optional.empty();
         Path level = dimension.subpath(0, dimension.getNameCount() - OVERWORLD.getNameCount());
         return Optional.of(dimension.getRoot().resolve(level).resolve("players/data").resolve(player + ".dat"));
+    }
+
+    /** Read the transfer receipt from the same durable artifact that contains the player inventory. */
+    public static Optional<TransferEvidence> syncRepairTransfer(Path file, UUID player) {
+        byte[] bytes = readPlayerSave(file, player, true);
+        if (bytes == null) return Optional.empty();
+        try {
+            var root = readRoot(bytes).compound();
+            if (!validPlayer(root, player) || inventory(root) == null) return Optional.empty();
+            var persistent = root.get("BukkitValues");
+            if (persistent != null && persistent.type() != COMPOUND) return Optional.empty();
+            var receipt = child(persistent, "infernolantern:repair_deposit_transfer");
+            if (receipt != null && (receipt.type() != STRING || ((String) receipt.value()).length() > 128))
+                return Optional.empty();
+            return Optional.of(new TransferEvidence(
+                    player, receipt == null ? null : (String) receipt.value(), sha256(bytes)));
+        } catch (IOException | DataFormatException unavailable) {
+            return Optional.empty();
+        }
     }
 
     /** Derive a Paper serialization envelope from a stopped player's exact selected slot. */

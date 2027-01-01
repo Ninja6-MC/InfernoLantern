@@ -64,6 +64,27 @@ class PaperAwardSaveWitnessTest {
     }
 
     @Test
+    void syncRepairTransferReadsOnlyTheExactPlayerReceipt() throws Exception {
+        assumeTrue(directory.getFileSystem().supportedFileAttributeViews().contains("unix"));
+        byte[] data = player(PLAYER, DATA_VERSION, out -> {
+            inventory(out, 1);
+            slot(out, SLOT);
+            storageStack(out, 3);
+            name(out, 10, "BukkitValues");
+            name(out, 8, "infernolantern:repair_deposit_transfer");
+            out.writeUTF("fixture-transfer");
+            out.writeByte(0);
+        });
+        var saved = PaperAwardSaveWitness.syncRepairTransfer(save(data), PLAYER).orElseThrow();
+        assertEquals("fixture-transfer", saved.marker());
+        assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)), saved.sha256());
+        assertTrue(PaperAwardSaveWitness.syncRepairTransfer(save(player(PLAYER, DATA_VERSION, SLOT)), PLAYER)
+                .orElseThrow().marker() == null);
+        assertTrue(PaperAwardSaveWitness.syncRepairTransfer(save(player(PLAYER, DATA_VERSION, SLOT, SLOT)), PLAYER)
+                .isEmpty());
+    }
+
+    @Test
     void repairInspectionRequiresExactRemainderAndLanternAbsenceInTheSameSave() throws Exception {
         byte[] data = player(PLAYER, DATA_VERSION, out -> {
             inventory(out, 1);

@@ -17,6 +17,7 @@ import com.ninja6.infernolantern.repository.RepairPayment.SaveStage;
 import com.ninja6.infernolantern.repository.RepositoryException;
 import com.ninja6.infernolantern.repository.RepositoryException.NativeStartupHold;
 import com.ninja6.infernolantern.repository.SqliteRepository;
+import com.ninja6.infernolantern.repository.StockRepairDeposit;
 import com.ninja6.infernolantern.repository.SqliteTestConnections;
 import com.ninja6.infernolantern.runtime.NativeCatalogRuntime;
 import com.ninja6.infernolantern.scheduling.WorldScheduler.Anchor;
@@ -2945,6 +2946,101 @@ class NativePortableCustodyTest {
             return placedRepair(repo);
         } finally {
             get(repo.closeAsync());
+        }
+    }
+
+    @Test void matchedVersionFiveNativeStoreMigratesWithoutReplayingPlacement() throws Exception {
+        var file = directory.resolve("stock-migration.db");
+        var old = open(file, checkpoint -> fail("Empty store"));
+        TowerSnapshot repaired;
+        Escrow escrow;
+        try {
+            var delivery = awardForRepair(old);
+            completeNativeStructure(old, nativePlacementIntent(old, delivery.tower(),
+                    new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+            escrow = finishRepair(old, delivery.tower(), false, true);
+            repaired = get(old.tower(delivery.tower())).orElseThrow();
+        } finally {
+            get(old.closeAsync());
+        }
+        try (var raw = SqliteTestConnections.open(file); var sql = raw.createStatement()) {
+            sql.execute("DROP TABLE stock_repair_deposits");
+            sql.execute("DELETE FROM schema_migrations WHERE version=6");
+            sql.execute("PRAGMA user_version=5");
+        }
+        var migrated = open(file, checkpoint -> checkpoint.placed() != null);
+        try {
+            assertEquals(repaired, get(migrated.tower(repaired.state().tower().id())).orElseThrow());
+            assertEquals(escrow, get(migrated.escrow(escrow.operation())).orElseThrow());
+            assertTrue(get(migrated.stockRepairDeposit(ACTOR)).isEmpty());
+        } finally {
+            get(migrated.closeAsync());
+        }
+        var reopened = open(file, checkpoint -> checkpoint.placed() != null);
+        try {
+            assertEquals(repaired, get(reopened.tower(repaired.state().tower().id())).orElseThrow());
+            assertEquals(escrow, get(reopened.escrow(escrow.operation())).orElseThrow());
+        } finally {
+            get(reopened.closeAsync());
+        }
+    }
+
+    @Test void stockDepositRepairsOnceAndArmedRefundNeverRepeatsWithoutProof() throws Exception {
+        var file = directory.resolve("stock-deposit.db");
+        var repo = open(file, checkpoint -> fail("Empty store"));
+        var stack = new ResourceBytes(new byte[]{1, 2, 3});
+        String hash = "b".repeat(64);
+        UUID tower;
+        StockRepairDeposit armed;
+        try {
+            var delivery = awardForRepair(repo);
+            tower = delivery.tower();
+            completeNativeStructure(repo, nativePlacementIntent(repo, tower,
+                    new Position(WORLD, 4, 70, 4, "north"), ACTIVE, ACTOR, 0));
+            var before = get(repo.tower(tower)).orElseThrow();
+            var pending = get(repo.beginStockRepairDeposit(UUID.randomUUID(), ACTOR, "minecraft:iron_ingot",
+                    2, stack, new CommitPermit()));
+            assertThrows(ExecutionException.class, () -> get(repo.beginStockRepairDeposit(UUID.randomUUID(), ACTOR,
+                    "minecraft:iron_ingot", 2, stack, new CommitPermit())));
+            assertThrows(ExecutionException.class, () -> get(repo.spendStockRepairDeposit(pending, before,
+                    1, 10_000, new CommitPermit())));
+            var funded = get(repo.settleStockRepairTransfer(pending,
+                    new StockRepairDeposit.TransferEvidence(ACTOR, pending.marker(), hash), new CommitPermit()));
+            var stalePermit = new CommitPermit();
+            stalePermit.revoke();
+            assertThrows(ExecutionException.class, () -> get(repo.spendStockRepairDeposit(funded, before,
+                    1, 10_000, stalePermit)));
+            var receipt = get(repo.spendStockRepairDeposit(funded, before, 1, 10_000, new CommitPermit()));
+            var repaired = get(repo.tower(tower)).orElseThrow();
+            assertEquals(receipt.intent().after(), repaired.state());
+            assertTrue(repaired.state().tower().hp() > before.state().tower().hp());
+            assertThrows(ExecutionException.class, () -> get(repo.spendStockRepairDeposit(funded, repaired,
+                    1, 10_000, new CommitPermit())));
+            assertEquals(repaired, get(repo.tower(tower)).orElseThrow());
+            var next = get(repo.beginStockRepairDeposit(UUID.randomUUID(), ACTOR, "minecraft:iron_ingot",
+                    1, stack, new CommitPermit()));
+            var held = get(repo.settleStockRepairTransfer(next,
+                    new StockRepairDeposit.TransferEvidence(ACTOR, next.marker(), hash), new CommitPermit()));
+            var refund = get(repo.beginStockRepairRefund(held, UUID.randomUUID(), new CommitPermit()));
+            armed = get(repo.armStockRepairRefund(refund, new CommitPermit()));
+        } finally {
+            get(repo.closeAsync());
+        }
+        var after = open(file, verified -> {
+            assertNotNull(verified.placed());
+            return true;
+        });
+        try {
+            assertEquals(armed, get(after.stockRepairDeposit(ACTOR)).orElseThrow());
+            var absent = new StockRepairDeposit.TransferEvidence(ACTOR, null, hash);
+            assertThrows(ExecutionException.class, () -> get(after.settleStockRepairTransfer(armed, absent, new CommitPermit())));
+            var saved = new StockRepairDeposit.TransferEvidence(ACTOR, armed.marker(), hash);
+            assertEquals(StockRepairDeposit.Phase.REFUNDED,
+                    get(after.settleStockRepairTransfer(armed, saved, new CommitPermit())).phase());
+            assertThrows(ExecutionException.class, () -> get(after.settleStockRepairTransfer(armed, saved, new CommitPermit())));
+            assertTrue(get(after.stockRepairDeposit(ACTOR)).isEmpty());
+        } finally {
+            get(after.closeAsync());
         }
     }
 

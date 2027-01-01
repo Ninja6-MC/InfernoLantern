@@ -184,8 +184,8 @@ can be placed again, including after a clean restart.
 
 Right-click a placed base with an unmarked hand item to open its controls.
 New awards start at zero HP. Select an accepted stack, set the offered
-quantity and use **Confirm repair** to pay the quoted cost. Compact payment
-requires configured repair rates and the protection plugin's
+quantity and use **Deposit and repair** on stock Paper. With named
+protection, **Confirm repair** uses its
 [exclusive slot lease service](RESOURCE_REPAIR.md#resource-repair-and-confirmation).
 The **Expand lantern** button requires the configured HP threshold, expired
 cooldown or approved session override, current permissions and available
@@ -294,7 +294,7 @@ light write remains on hold for recovery evidence.
 | Catalog startup, status and reload | Wired through the plugin and validated against bundled assets. |
 | Item lifecycle, placement and recovery | Java mode covers compact place and break, expanded controls and recovery, pickup and settled restart. Interrupted transitions require matching save evidence. |
 | Switches and lighting | Expanded controls persist both preferences. Light updates require a loaded, protected voxel and current owner authority. See [ordinary zombie combat](ZOMBIE_COMBAT.md) and [piston handling](FLUID_POLICIES.md) for their native checks and limits. Blasts use [stock Paper block evidence or the configured exact provider](BLAST_TRANSACTIONS.md). |
-| Repair, health view and campaign awards | Java campaigns support [multiple recipients and quantities](CAMPAIGN_AWARDS.md#schema-and-runtime-boundary). Compact and expanded repair support witnessed payment. Payment requires an exclusive slot lease. Live provider and client acceptance remain pending. |
+| Repair, health view and campaign awards | Java campaigns support [multiple recipients and quantities](CAMPAIGN_AWARDS.md#schema-and-runtime-boundary). Compact and expanded repair accept stock deposits or a named provider’s witnessed slot payment. Live provider and client acceptance remain pending. |
 | Resource packs | Default and stacked Java delivery, local texture overrides, and per-connection readiness are wired for direct Java-only servers. Combined Java can consume exact receipts from a configured external owner. Geyser and full live acceptance remain open. |
 | Core release acceptance | Requires exact Paper/Geyser/Java/Bedrock tests, isolated matched saves and load measurements under #27. |
 

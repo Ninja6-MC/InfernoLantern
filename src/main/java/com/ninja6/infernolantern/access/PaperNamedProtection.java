@@ -203,6 +203,10 @@ public final class PaperNamedProtection implements PaperNativeAccess.PhysicalAcc
         physicalRegistration = new CommitPermit();
     }
 
+    public boolean isStockPaper() {
+        return stock != null;
+    }
+
     public boolean paymentAvailable() {
         return service(PaperRepairSlotProvider.class) != null;
     }
