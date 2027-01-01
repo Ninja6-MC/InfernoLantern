@@ -138,7 +138,7 @@ final class NativeStoreFiles {
             byte[] header = input.readNBytes(72);
             if (header.length != 72 || !Arrays.equals(Arrays.copyOf(header, 16), SQLITE_MAGIC)
                     || ByteBuffer.wrap(header).getInt(68) != Schema.NATIVE_APPLICATION_ID
-                    || ByteBuffer.wrap(header).getInt(60) != Schema.VERSION) {
+                    || !Schema.supportedNativeVersion(ByteBuffer.wrap(header).getInt(60))) {
                 throw new IOException("Unrecognized native database header");
             }
         }

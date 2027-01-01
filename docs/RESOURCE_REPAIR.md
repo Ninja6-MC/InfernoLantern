@@ -7,7 +7,20 @@ admin override. Select a storage stack and adjust the offered count to see the
 exact useful cost and health gain. **Confirm repair** pays the displayed quote
 through the independently witnessed transaction.
 
-The plugin named by `native-catalog.compact-gameplay.protection-provider`
+In stock Paper protection mode, **Deposit and repair** saves the exact resource
+stack into plugin custody before applying HP. One unsettled deposit can be held
+per player. A stale quote or revoked repair permission can leave a funded
+deposit. Use **Claim repair refund** with an empty storage slot, or reconnect
+to request return. A full inventory leaves the stack in plugin custody.
+
+Paper records each inventory transfer and its receipt in the same player save.
+InfernoLantern independently checks that save before spending the deposit or
+confirming a refund. An armed refund with missing or conflicting evidence remains
+held for inspection. Preserve both the SQLite and player save artifacts, since
+issuing it again could duplicate resources. A pending refund that had not armed
+can be cancelled and retried. The exact stack retains its item metadata.
+
+For a named protection configuration, the plugin named by `native-catalog.compact-gameplay.protection-provider`
 must register exactly one `PaperRepairSlotProvider` service to enable payment.
 The provider must protect the exact player storage slot from all writers and
 revoke its permit before protection ends. Vanilla event cancellation does not

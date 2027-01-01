@@ -52,6 +52,8 @@ public final class NativePortableCustody {
     static final String REPAIR_COOLING_KIND = "catalog-repair-cooling";
     static final String MAXIMUM_KIND = "catalog-maximum-hp";
     static final String HEALTH_CAPTURE = "Atomic native tower health update";
+    static final String DEPOSIT_REPAIR = "stock-deposit-repair";
+    static final String DEPOSIT_SPENT = "Exact repair deposit and HP committed";
     static final String HEALTH_EVIDENCE = "Exact native tower health committed without world effects";
     // A journal operation can hold two MAX_PAYLOAD states and a MAX_PAYLOAD recipe.
     // Leave room first for damage and fresh exits, then for already admitted settlement
@@ -1498,6 +1500,22 @@ public final class NativePortableCustody {
                         continue;
                     }
                     String actualKind = text(rows, "kind");
+                    if (DEPOSIT_REPAIR.equals(actualKind)) {
+                        var repair = readOperation(connection, rows, 1, expectedVersion);
+                        var deposit = SqliteRepository.readStockDeposit(connection,
+                                UUID.fromString(repair.intent().effects().content()));
+                        require(step == 1 && repairForm(state.tower())
+                                && (state.tower().form() == Form.COMPACT || activeExpansion != null)
+                                && deposit != null && deposit.phase() == StockRepairDeposit.Phase.SPENT
+                                && repair.intent().id().equals(deposit.spentOperation())
+                                && state.equals(repair.before()) && repair.phase() == Phase.COMPLETE
+                                && receiptVersion == 0 && DEPOSIT_SPENT.equals(repair.evidence())
+                                && repair.intent().towerId().equals(tower.state().tower().id())
+                                && RepairPayment.changesOnlyHp(state, repair.intent().after()));
+                        state = repair.intent().after();
+                        expectedVersion = Math.incrementExact(expectedVersion);
+                        continue;
+                    }
                     if (DAMAGE_KIND.equals(actualKind) || REPAIR_COOLING_KIND.equals(actualKind)
                             || MAXIMUM_KIND.equals(actualKind)) {
                         var op = readOperation(connection, rows, 1, expectedVersion);

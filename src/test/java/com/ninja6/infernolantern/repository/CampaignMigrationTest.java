@@ -43,7 +43,7 @@ class CampaignMigrationTest {
             repository.closeAsync().get(10,TimeUnit.SECONDS);
         }
         try(var connection=PrivateSqlite.open(file)){
-            assertEquals(5,Schema.pragma(connection,"user_version"));
+            assertEquals(Schema.VERSION,Schema.pragma(connection,"user_version"));
         }
     }
 }

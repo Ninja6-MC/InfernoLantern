@@ -5,10 +5,9 @@ The first run below exercises delivery, placement and pickup on a direct Java
 server. Use a disposable world. Custom Bedrock interactions remain gated until
 the exact pack stack and mappings can be confirmed for the current connection.
 
-**Plan for repair before testing expansion.** New awards have zero HP. Stock
-Paper can issue and place them. A normal repair payment requires configured
-resources and a plugin that can protect the selected inventory slot. Without
-that service a player cannot pay to reach the default 50% expansion threshold.
+**Repair before testing expansion.** New awards have zero HP. Configure at
+least one repair resource. On stock Paper, select an accepted inventory stack
+and choose **Deposit and repair**. The menu shows the exact cost and health gain.
 
 ## First lantern on stock Paper
 
@@ -21,6 +20,7 @@ that service a player cannot pay to reach the default 50% expansion threshold.
 3. Create `catalog.yml` beside `config.yml`. Copy the complete YAML example
    from [Native catalog startup](CORE_RUNTIME.md#startup-and-reload). It defines
    variant `example` with the bundled Ember models. Keep that ID for this test.
+   Under the variant, add `repair: {resources: {"minecraft:iron_ingot": 10}, cooling-ms: 3000}`.
 4. Edit the existing `native-catalog` section of `config.yml` to match the
    following settings. Replace the example URL. Keep prototype modes disabled.
 
@@ -60,8 +60,8 @@ quantity. A new campaign ID starts a separate award.
 The store reserves the entire requested quantity against its **256 registered
 units** at registration. Pending, paused and delivered units all count. A retry
 uses the original reservation. An independently confirmed initial item can
-move into storage or be gifted before first placement. After a later physical
-pickup or compensated placement, stock startup still checks the recorded slot.
+move into storage or be gifted before first placement. A later pickup can move after its own save acknowledgment. Stock startup
+checks the recorded slot for unwitnessed pickups and compensated placement.
 See [award custody and the optional location service](CAMPAIGN_AWARDS.md#saved-custody-after-a-move-or-gift).
 
 ## Who can act
@@ -106,9 +106,10 @@ cooling. Disconnect clears override.
   against the deployed versions. See [blast protection](BLAST_TRANSACTIONS.md)
   and [fluid and terrain rules](FLUID_POLICIES.md).
 - **Repair.** Configure `repair.resources` and `repair.cooling-ms` per variant.
-  The configured protection plugin must supply one `PaperRepairSlotProvider`.
-  Select a storage stack, adjust the count and verify the cost and HP gain
-  before **Confirm repair**. Reopen stale quotes. See [repair](RESOURCE_REPAIR.md)
+  On stock Paper use **Deposit and repair** and **Claim repair refund**.
+  With named protection, **Confirm repair** requires one `PaperRepairSlotProvider`.
+  Select a storage stack, adjust the count and verify the cost and HP gain.
+  Reopen stale quotes. See [repair](RESOURCE_REPAIR.md)
   and [health and cooldowns](TOWER_HEALTH.md).
 - **Defence.** Ordinary zombies are the supported combat target. Enable
   Defence and specify `mode`, `range`, `damage` and `interval-ticks` under
@@ -135,8 +136,8 @@ must also be the recorded placer. On authenticated online-mode stock Paper
 with direct bundled Java delivery, that player can load the pack and
 right-click the affected lantern under current repair permissions. Keep the
 payment slot unchanged. Successful recovery applies the recorded HP once
-without a second debit. This path is for an existing recorded debit. A new
-payment still requires the slot service described above.
+without a second debit. This path recovers an existing recorded debit. For a new stock payment, use
+**Deposit and repair**.
 
 If evidence is missing or changed, leave the hold intact. Stop the server
 before inspecting a copy. Preserve the entire native directory, including

@@ -11,7 +11,8 @@ import java.util.*;
 final class Schema {
     static final int APPLICATION_ID=0x494C4442; // ILDB
     static final int NATIVE_APPLICATION_ID=0x494C4E44; // ILND
-    static final int VERSION=5;
+    static final int VERSION=6;
+    static final int OLDEST_NATIVE_VERSION=5;
     private static final String USER_OBJECTS=" FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'";
     static final List<List<String>> MIGRATIONS=List.of(List.of(
         "CREATE TABLE variants(id TEXT PRIMARY KEY, definition_revision INTEGER NOT NULL CHECK(definition_revision>=0), status TEXT NOT NULL CHECK(status IN ('ACTIVE','RETIRED')), payload_version INTEGER NOT NULL CHECK(payload_version>0), definition TEXT NOT NULL, row_version INTEGER NOT NULL CHECK(row_version>=0))",
@@ -25,7 +26,7 @@ final class Schema {
         "CREATE TABLE manifest_components(tower_id TEXT NOT NULL REFERENCES towers(id), deployment_revision INTEGER NOT NULL CHECK(deployment_revision>=0), component_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('BLOCK','ENTITY')), world TEXT NOT NULL, x INTEGER NOT NULL,y INTEGER NOT NULL,z INTEGER NOT NULL,original_state TEXT,expected_state TEXT,entity_id TEXT,entity_type TEXT,payload_version INTEGER NOT NULL CHECK(payload_version=1),PRIMARY KEY(tower_id,component_id),CHECK((kind='BLOCK' AND original_state IS NOT NULL AND expected_state IS NOT NULL AND entity_id IS NULL AND entity_type IS NULL) OR (kind='ENTITY' AND original_state IS NULL AND expected_state IS NULL AND entity_id IS NOT NULL AND entity_type IS NOT NULL)))",
         "CREATE TABLE awards(id TEXT PRIMARY KEY, source_key TEXT NOT NULL, recipient TEXT NOT NULL, variant_id TEXT NOT NULL REFERENCES variants(id), quantity INTEGER NOT NULL CHECK(quantity>0), status TEXT NOT NULL CHECK(status IN ('PENDING','DELIVERED','PAUSED')), row_version INTEGER NOT NULL CHECK(row_version>=0), payload_version INTEGER NOT NULL CHECK(payload_version=1), UNIQUE(source_key,recipient,variant_id))",
         "CREATE TABLE award_towers(award_id TEXT NOT NULL REFERENCES awards(id), tower_id TEXT NOT NULL UNIQUE REFERENCES towers(id),PRIMARY KEY(award_id,tower_id))",
-        "CREATE TABLE repair_escrows(operation_id TEXT PRIMARY KEY REFERENCES operations(id),tower_id TEXT NOT NULL REFERENCES towers(id),deployment_revision INTEGER NOT NULL CHECK(deployment_revision>=0),contributor TEXT NOT NULL,resource_format INTEGER NOT NULL CHECK(resource_format>0),resources BLOB NOT NULL,payment TEXT NOT NULL CHECK(payment IN ('RESERVED','COMMITTED','REFUND_PENDING','REFUNDED','RECONCILING')),hp_phase TEXT NOT NULL CHECK(hp_phase IN ('NOT_APPLIED','APPLIED','RECONCILING')),row_version INTEGER NOT NULL CHECK(row_version>=0),payload_version INTEGER NOT NULL CHECK(payload_version=1))"
+        "CREATE TABLE repair_escrows(operation_id TEXT PRIMARY KEY REFERENCES operations(id),tower_id TEXT NOT NULL REFERENCES towers(id),deployment_revision INTEGER NOT NULL CHECK(deployment_revision>=0),contributor TEXT NOT NULL,resource_format INTEGER NOT NULL CHECK(resource_format>0),resources BLOB NOT NULL,payment TEXT NOT NULL CHECK(payment IN ('RESERVED','COMMITTED','REFUND_PENDING','REFUND_ARMED','REFUNDED','RECONCILING')),hp_phase TEXT NOT NULL CHECK(hp_phase IN ('NOT_APPLIED','APPLIED','RECONCILING')),row_version INTEGER NOT NULL CHECK(row_version>=0),payload_version INTEGER NOT NULL CHECK(payload_version=1))"
     ),List.of(
         "CREATE TABLE structure_cells(world TEXT NOT NULL,x INTEGER NOT NULL,y INTEGER NOT NULL,z INTEGER NOT NULL,tower_id TEXT NOT NULL REFERENCES towers(id),operation_id TEXT REFERENCES operations(id),PRIMARY KEY(world,x,y,z))",
         "CREATE INDEX structure_cells_tower ON structure_cells(tower_id)"
@@ -35,6 +36,9 @@ final class Schema {
         "CREATE TABLE catalog_award_holds(award_id TEXT PRIMARY KEY REFERENCES awards(id))"
     ),List.of(
         "CREATE TABLE campaign_progress(award_id TEXT PRIMARY KEY REFERENCES awards(id), delivered INTEGER NOT NULL CHECK(delivered>=0), next_tower TEXT UNIQUE REFERENCES towers(id), operation_id TEXT UNIQUE REFERENCES operations(id), CHECK(operation_id IS NULL OR next_tower IS NOT NULL))"
+    ),List.of(
+        "CREATE TABLE stock_repair_deposits(id TEXT PRIMARY KEY, contributor TEXT NOT NULL, resource TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 99), stack BLOB NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('DEPOSIT_PENDING','FUNDED','REFUND_PENDING','REFUND_ARMED','SPENT','REFUNDED','CANCELLED')), transfer TEXT NOT NULL UNIQUE, deposit_save TEXT, refund_save TEXT, spent_operation TEXT UNIQUE REFERENCES operations(id), CHECK((phase IN ('FUNDED','REFUND_PENDING','REFUND_ARMED','SPENT','REFUNDED'))=(deposit_save IS NOT NULL)), CHECK((phase='REFUNDED')=(refund_save IS NOT NULL)), CHECK((phase='SPENT')=(spent_operation IS NOT NULL)))",
+        "CREATE UNIQUE INDEX one_open_stock_repair_deposit ON stock_repair_deposits(contributor) WHERE phase IN ('DEPOSIT_PENDING','FUNDED','REFUND_PENDING','REFUND_ARMED')"
     ));
     private Schema(){}
     private static RepositoryRecords.State decode(byte[] bytes)throws SQLException{try{return SnapshotCodec.decode(bytes);}catch(java.io.IOException e){throw new SQLException("Invalid legacy operation snapshot",e);}}
@@ -54,6 +58,10 @@ final class Schema {
         verifyNative(c);
         try(var s=c.createStatement();var r=s.executeQuery("PRAGMA journal_mode")){
             if(!r.next()||!"wal".equalsIgnoreCase(r.getString(1)))throw new SQLException("WAL unavailable");
+        }
+        if(pragma(c,"user_version")!=VERSION){
+            initializeMatchedNative(c);
+            return;
         }
         configureDurability(c);
     }
@@ -98,11 +106,15 @@ final class Schema {
     }
     /** The immutable connection is for classification only. */
     static void verifyNative(Connection c)throws SQLException{
-        if(pragma(c,"application_id")!=NATIVE_APPLICATION_ID||pragma(c,"user_version")!=VERSION)
+        int version=pragma(c,"user_version");
+        if(pragma(c,"application_id")!=NATIVE_APPLICATION_ID||!supportedNativeVersion(version))
             throw new SQLException("Unrecognized native database schema");
-        verifyMigrations(c,VERSION);
-        verifyTables(c,VERSION);
+        verifyMigrations(c,version);
+        verifyTables(c,version);
         verifyIntegrity(c);
+    }
+    static boolean supportedNativeVersion(int version){
+        return version>=OLDEST_NATIVE_VERSION&&version<=VERSION;
     }
     static void inspectNative(Connection c)throws SQLException{
         verifyNative(c);
@@ -114,7 +126,8 @@ final class Schema {
         if(hasRecordedState(c))throw new SQLException("Native gameplay evidence needs integration review");
     }
     private static boolean hasRecordedState(Connection c)throws SQLException{
-        return exists(c,"SELECT EXISTS(SELECT 1 FROM towers) OR EXISTS(SELECT 1 FROM operations) "
+        return pragma(c,"user_version")>=6&&exists(c,"SELECT EXISTS(SELECT 1 FROM stock_repair_deposits)")
+                ||exists(c,"SELECT EXISTS(SELECT 1 FROM towers) OR EXISTS(SELECT 1 FROM operations) "
                 +"OR EXISTS(SELECT 1 FROM awards) OR EXISTS(SELECT 1 FROM ground_representations) "
                 +"OR EXISTS(SELECT 1 FROM manifest_components) OR EXISTS(SELECT 1 FROM structure_cells) "
                 +"OR EXISTS(SELECT 1 FROM award_towers) OR EXISTS(SELECT 1 FROM repair_escrows) "
